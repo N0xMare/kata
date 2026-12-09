@@ -2829,6 +2829,18 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
             "atomic freeze marking `gateway_slices.has_unknown_usage = 1` and stamping `gateway_budget_scopes.frozen_reason`; idempotent on retry after crash",
         ),
     },
+    WriterTxn {
+        scope: "operational/audit.rs::OperationalDb::append_api_audit_entry",
+        standing: Standing::NoCell(
+            "single-statement append-only `INSERT INTO api_audit_log`; no companion write a crash can split",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/repo/executions.rs::OperationalDb::set_execution_submission_principal",
+        standing: Standing::NoCell(
+            "single-statement `UPDATE execution_lifecycle SET submitted_by, principal_spend_cap_micros` recorded before runner dispatch; no companion write a crash can split",
+        ),
+    },
 ];
 
 /// Every family the crash proof names is covered by real CELLS — not merely registered.

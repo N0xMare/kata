@@ -12,7 +12,8 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use kata_crypto::{SigningKey, encode_api_token, mint_api_token};
+use kata_crypto::api_token::{ApiTokenConstraints, mint_api_token_with_constraints};
+use kata_crypto::{SigningKey, encode_api_token};
 use kata_types::config::validate_shared_secret_file_permissions;
 
 use super::types::{ApiTokenCmd, CliApiScope};
@@ -30,11 +31,17 @@ pub fn run_api_token_cmd(cmd: ApiTokenCmd) -> Result<()> {
             signing_key_file,
             issued_for,
             expires_in,
+            allow_repo,
+            allow_workflow,
+            spend_cap_usd,
         } => run_mint(
             scope,
             signing_key_file.as_deref(),
             &issued_for,
             expires_in.as_deref(),
+            &allow_repo,
+            &allow_workflow,
+            spend_cap_usd.as_deref(),
         ),
     }
 }
@@ -44,6 +51,9 @@ fn run_mint(
     signing_key_file: Option<&Path>,
     issued_for: &str,
     expires_in: Option<&str>,
+    allow_repo: &[String],
+    allow_workflow: &[String],
+    spend_cap_usd: Option<&str>,
 ) -> Result<()> {
     let signing_key = load_signing_key(signing_key_file)?;
     let encoded = mint_encoded_token(
@@ -51,6 +61,9 @@ fn run_mint(
         &signing_key,
         issued_for,
         expires_in,
+        allow_repo,
+        allow_workflow,
+        spend_cap_usd,
         chrono::Utc::now(),
     )?;
     println!("{encoded}");
@@ -59,11 +72,15 @@ fn run_mint(
 
 /// Mint + encode a scoped token to its bearer wire form. Split from
 /// [`run_mint`]'s stdout print so the mint→decode round-trip is unit-testable.
+#[allow(clippy::too_many_arguments)]
 fn mint_encoded_token(
     scope: CliApiScope,
     signing_key: &SigningKey,
     issued_for: &str,
     expires_in: Option<&str>,
+    allow_repo: &[String],
+    allow_workflow: &[String],
+    spend_cap_usd: Option<&str>,
     issued_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     refuse_an_unnormal_issued_for(issued_for)?;
@@ -71,8 +88,94 @@ fn mint_encoded_token(
         Some(spec) => Some(issued_at + parse_expires_in(spec)?),
         None => None,
     };
-    let token = mint_api_token(signing_key, scope.into(), issued_for, issued_at, expires_at);
+    let constraints = ApiTokenConstraints::from_strings(
+        parse_allowlist("--allow-repo", allow_repo)?,
+        parse_allowlist("--allow-workflow", allow_workflow)?,
+        spend_cap_usd.map(parse_spend_cap_usd).transpose()?,
+    );
+    let token = mint_api_token_with_constraints(
+        signing_key,
+        scope.into(),
+        issued_for,
+        issued_at,
+        expires_at,
+        constraints,
+    );
     Ok(encode_api_token(&token))
+}
+
+fn parse_allowlist(flag: &str, values: &[String]) -> Result<Option<Vec<String>>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for raw in values {
+        if raw.trim().is_empty() {
+            bail!("{flag} must not be blank");
+        }
+        if raw.trim() != raw {
+            bail!("{flag} {raw:?} has leading or trailing whitespace");
+        }
+        if !out.contains(raw) {
+            out.push(raw.clone());
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Parse a positive US-dollar decimal string (up to 6 fractional digits) into
+/// exact micro-USD without floating-point rounding.
+fn parse_spend_cap_usd(raw: &str) -> Result<u64> {
+    let spec = raw.trim();
+    if spec.is_empty() {
+        bail!("--spend-cap-usd must not be empty");
+    }
+    if spec.starts_with('-') || spec.starts_with('+') {
+        bail!("--spend-cap-usd '{spec}' must be a positive unsigned dollar amount");
+    }
+    let (whole_str, frac_str) = match spec.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                bail!("--spend-cap-usd '{spec}' has multiple decimal points");
+            }
+            (w, f)
+        }
+        None => (spec, ""),
+    };
+    if whole_str.is_empty() && frac_str.is_empty() {
+        bail!("--spend-cap-usd '{spec}' must contain digits");
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("--spend-cap-usd '{spec}' must be a decimal number like 5 or 12.50");
+    }
+    if frac_str.len() > 6 {
+        bail!("--spend-cap-usd '{spec}' exceeds 6 fractional digits (micro-USD precision)");
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().map_err(|_| {
+            anyhow::anyhow!("--spend-cap-usd '{spec}' overflows the representable range")
+        })?
+    };
+    let mut padded = String::with_capacity(6);
+    padded.push_str(frac_str);
+    while padded.len() < 6 {
+        padded.push('0');
+    }
+    let frac: u64 = padded.parse().expect("6 ASCII digits fit in u64");
+    let total = whole
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| {
+            anyhow::anyhow!("--spend-cap-usd '{spec}' overflows the representable micro-USD range")
+        })?;
+    if total == 0 {
+        bail!("--spend-cap-usd '{spec}' must be strictly positive");
+    }
+    Ok(total)
 }
 
 /// Refuse a `--issued-for` that is blank or carries leading or trailing whitespace.
@@ -176,13 +279,21 @@ mod tests {
             "api-token",
             "mint",
             "--scope",
-            "approve",
+            "operator",
             "--signing-key-file",
             "/tmp/api-signing-key",
             "--issued-for",
             "ci-bot",
             "--expires-in",
             "30d",
+            "--allow-repo",
+            "org/repo-a",
+            "--allow-repo",
+            "org/repo-b",
+            "--allow-workflow",
+            "ci-gate",
+            "--spend-cap-usd",
+            "12.50",
         ])
         .expect("api-token mint must parse");
         let Command::ApiToken {
@@ -192,18 +303,24 @@ mod tests {
                     signing_key_file,
                     issued_for,
                     expires_in,
+                    allow_repo,
+                    allow_workflow,
+                    spend_cap_usd,
                 },
         } = cli.command
         else {
             panic!("expected api-token mint, got {:?}", cli.command);
         };
-        assert_eq!(scope, CliApiScope::Approve);
+        assert_eq!(scope, CliApiScope::Operator);
         assert_eq!(
             signing_key_file.as_deref(),
             Some(Path::new("/tmp/api-signing-key"))
         );
         assert_eq!(issued_for, "ci-bot");
         assert_eq!(expires_in.as_deref(), Some("30d"));
+        assert_eq!(allow_repo, vec!["org/repo-a", "org/repo-b"]);
+        assert_eq!(allow_workflow, vec!["ci-gate"]);
+        assert_eq!(spend_cap_usd.as_deref(), Some("12.50"));
     }
 
     #[test]
@@ -216,7 +333,7 @@ mod tests {
 
     #[test]
     fn issued_for_defaults_and_expiry_is_optional() {
-        let cli = Cli::try_parse_from(["kata", "api-token", "mint", "--scope", "operate"])
+        let cli = Cli::try_parse_from(["kata", "api-token", "mint", "--scope", "submitter"])
             .expect("scope-only mint must parse");
         let Command::ApiToken {
             cmd:
@@ -225,30 +342,36 @@ mod tests {
                     signing_key_file,
                     issued_for,
                     expires_in,
+                    allow_repo,
+                    allow_workflow,
+                    spend_cap_usd,
                 },
         } = cli.command
         else {
             panic!("expected api-token mint");
         };
-        assert_eq!(scope, CliApiScope::Operate);
+        assert_eq!(scope, CliApiScope::Submitter);
         assert!(signing_key_file.is_none());
         assert_eq!(issued_for, "operator-cli");
         assert!(expires_in.is_none());
+        assert!(allow_repo.is_empty());
+        assert!(allow_workflow.is_empty());
+        assert!(spend_cap_usd.is_none());
     }
 
     #[test]
     fn minted_token_round_trips_and_verifies_under_paired_key() {
-        // The core property: a token minted here verifies under the
-        // PAIRED verifying key (the public half the API is configured with) and
-        // carries the requested, signature-bound scope.
         let signing_key = SigningKey::from_seed([9u8; 32]);
         let issued_at = chrono::Utc::now();
 
         let encoded = mint_encoded_token(
-            CliApiScope::Approve,
+            CliApiScope::Operator,
             &signing_key,
             "operator-cli",
             Some("1h"),
+            &["org/app".to_owned()],
+            &["ci-gate".to_owned(), "sweep".to_owned()],
+            Some("5.25"),
             issued_at,
         )
         .expect("mint must succeed");
@@ -256,7 +379,7 @@ mod tests {
         let token = decode_api_token(&encoded).expect("printed bearer wire form must decode");
         assert_eq!(
             token.scope,
-            ApiScope::Approve,
+            ApiScope::Operator,
             "scope must survive the round-trip"
         );
         assert_eq!(token.issued_for, "operator-cli");
@@ -264,6 +387,21 @@ mod tests {
             token.expires_at.is_some(),
             "an --expires-in token must carry an expiry"
         );
+        assert_eq!(
+            token
+                .allowed_repos
+                .as_deref()
+                .map(|v| v.iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>()),
+            Some(vec!["org/app"])
+        );
+        assert_eq!(
+            token
+                .allowed_workflows
+                .as_deref()
+                .map(|v| v.iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>()),
+            Some(vec!["ci-gate", "sweep"])
+        );
+        assert_eq!(token.spend_cap_micros, Some(5_250_000));
 
         verify_api_token(&signing_key.verifying_key(), &token, issued_at)
             .expect("minted token must verify under the paired verifying key");
@@ -285,9 +423,12 @@ mod tests {
         let signing_key = SigningKey::from_seed([5u8; 32]);
         for label in ["", "   ", " ci-bot", "ci-bot\t", "\nci-bot"] {
             let refusal = mint_encoded_token(
-                CliApiScope::Approve,
+                CliApiScope::Operator,
                 &signing_key,
                 label,
+                None,
+                &[],
+                &[],
                 None,
                 chrono::Utc::now(),
             )
@@ -298,9 +439,12 @@ mod tests {
             );
         }
         mint_encoded_token(
-            CliApiScope::Approve,
+            CliApiScope::Operator,
             &signing_key,
             "ci bot",
+            None,
+            &[],
+            &[],
             None,
             chrono::Utc::now(),
         )
@@ -312,16 +456,46 @@ mod tests {
         let signing_key = SigningKey::from_seed([4u8; 32]);
         let issued_at = chrono::Utc::now();
         let encoded = mint_encoded_token(
-            CliApiScope::Operate,
+            CliApiScope::Viewer,
             &signing_key,
-            "mcp-agent",
+            "observer",
+            None,
+            &[],
+            &[],
             None,
             issued_at,
         )
         .expect("mint must succeed");
         let token = decode_api_token(&encoded).unwrap();
         assert!(token.expires_at.is_none(), "no --expires-in ⇒ non-expiring");
-        assert_eq!(token.scope, ApiScope::Operate);
+        assert_eq!(token.scope, ApiScope::Viewer);
+        assert!(token.allowed_repos.is_none());
+        assert!(token.allowed_workflows.is_none());
+        assert!(token.spend_cap_micros.is_none());
+    }
+
+    #[test]
+    fn parse_spend_cap_usd_accepts_exact_decimals_and_rejects_bad() {
+        assert_eq!(parse_spend_cap_usd("5").unwrap(), 5_000_000);
+        assert_eq!(parse_spend_cap_usd("12.50").unwrap(), 12_500_000);
+        assert_eq!(parse_spend_cap_usd("0.000001").unwrap(), 1);
+        assert_eq!(parse_spend_cap_usd(".25").unwrap(), 250_000);
+        for bad in [
+            "",
+            "0",
+            "0.00",
+            "-1",
+            "+1",
+            "1.2345678",
+            "1.2.3",
+            "abc",
+            ".",
+        ] {
+            assert!(
+                parse_spend_cap_usd(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]

@@ -42,6 +42,19 @@ export interface PendingApproval {
   reason?: string | null;
 }
 
+export interface AuditEntry {
+  seq: number;
+  at_ms: number;
+  principal: string;
+  scope: string;
+  method: string;
+  route_template: string;
+  target_id?: string | null;
+  status_code: number;
+  decision: string;
+  detail: string;
+}
+
 export interface EscrowScopeSnapshot {
   scope_id: string;
   ceiling_microdollars?: number | null;
@@ -322,6 +335,23 @@ export class KataApiClient {
 
   listApprovals(): Promise<PendingApproval[]> {
     return this.request("/approvals");
+  }
+
+  listAudit(opts?: {
+    principal?: string;
+    method?: string;
+    sinceMs?: number;
+    limit?: number;
+    offset?: number;
+  }): Promise<AuditEntry[]> {
+    const params = new URLSearchParams();
+    if (opts?.principal) params.set("principal", opts.principal);
+    if (opts?.method) params.set("method", opts.method);
+    if (opts?.sinceMs != null) params.set("since_ms", String(opts.sinceMs));
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.offset != null) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return this.request(`/audit${qs ? `?${qs}` : ""}`);
   }
 
   getGraph(executionId: string): Promise<ExecutionGraph> {

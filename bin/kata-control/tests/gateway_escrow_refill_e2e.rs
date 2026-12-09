@@ -386,6 +386,7 @@ async fn chunked_escrow_ws_slice_refill_wait_for_sibling_and_cost_rates_e2e() {
                 node_id: admitted.node_id.clone(),
                 node_public_key_hex: admitted.public_key_hex.clone(),
                 node_incarnation: 1,
+                gateway_id: gw_base_url.clone(),
                 protocol: "anthropic_messages".into(),
                 login_mode: "api_key".into(),
                 scopes: vec![GatewayScopeSpec {
@@ -587,6 +588,7 @@ async fn chunked_escrow_ws_slice_refill_wait_for_sibling_and_cost_rates_e2e() {
             node_id: admitted.node_id.clone(),
             node_public_key_hex: admitted.public_key_hex.clone(),
             node_incarnation: 1,
+            gateway_id: gw_base_url.clone(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![GatewayScopeSpec {
@@ -666,6 +668,7 @@ async fn chunked_escrow_ws_slice_refill_wait_for_sibling_and_cost_rates_e2e() {
         &slice_a,
         1,
         &[NewAdoptedGatewayMark {
+            gateway_id: gw_base_url.clone(),
             gateway_generation: 1,
             mark_seq: 99,
             slice_id: slice_a.clone(),
@@ -691,6 +694,7 @@ async fn chunked_escrow_ws_slice_refill_wait_for_sibling_and_cost_rates_e2e() {
             node_id: admitted.node_id.clone(),
             node_public_key_hex: admitted.public_key_hex.clone(),
             node_incarnation: 1,
+            gateway_id: gw_base_url.clone(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![GatewayScopeSpec {

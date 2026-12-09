@@ -67,6 +67,7 @@
 mod artifacts;
 mod attempt_payload;
 mod attempt_state;
+mod audit;
 mod capsule_approval;
 pub use capsule_approval::{
     APPROVAL_ALREADY_DECIDED, APPROVAL_DECIDED_KIND, APPROVAL_DECISION_REQUIRED,
@@ -138,6 +139,10 @@ pub use artifacts::debug_artifact_columns;
 pub use artifacts::{ArtifactDeclaration, ArtifactKind, ArtifactRow};
 pub use attempt_payload::AttemptDeliverySnapshot;
 pub use attempt_state::{AttemptCustody, AttemptLifecycle, state_check_list};
+pub use audit::{
+    ApiAuditEntry, ApiAuditQuery, DEFAULT_API_AUDIT_LIMIT, MAX_API_AUDIT_DETAIL_BYTES,
+    MAX_API_AUDIT_LIMIT, NewApiAuditEntry, truncate_audit_detail,
+};
 pub(crate) use capsule_result::refuse_absent_or_mismeasured_member;
 pub use capsule_result::{
     AcceptedCapsuleOutcome, AdoptedDelta, AdoptedResult, CapsuleResultAdoption, CapsuleReuse,

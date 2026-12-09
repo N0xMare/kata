@@ -51,18 +51,19 @@ pub use ledger::{
     ReliableLedgerStream, agent_invocation_graph_from_records, invocation_status_for,
 };
 pub use operational::{
-    AdoptedGatewayMarkRecord, AdoptedMarkTerminal, ArtifactDeclaration, ArtifactKind, ArtifactRow,
-    AttemptClaimSpec, CapsuleDeclaration, CapsuleRow, CasRootOwner, CasRootSpec, ClaimOutcome,
-    CommandSpec, ControlPlaneMeta, EnvironmentDeclaration, EnvironmentRow, EscrowSliceOutcome,
+    AdoptedGatewayMarkRecord, AdoptedMarkTerminal, ApiAuditEntry, ApiAuditQuery,
+    ArtifactDeclaration, ArtifactKind, ArtifactRow, AttemptClaimSpec, CapsuleDeclaration,
+    CapsuleRow, CasRootOwner, CasRootSpec, ClaimOutcome, CommandSpec, ControlPlaneMeta,
+    DEFAULT_API_AUDIT_LIMIT, EnvironmentDeclaration, EnvironmentRow, EscrowSliceOutcome,
     EscrowSliceRequest, EventAcceptance, ExecutionLifecycleView, FireOutcome,
     GatewayBudgetScopeRow, GatewayMarkAdoptionSummary, GatewayScopeSpec, GatewaySliceCloseCommit,
     GatewaySliceRow, GatewaySliceStatus, InstallOutcome, InvocationKind, InvocationRecord,
-    InvocationView, LifecycleRow, LifecycleState, MissedFirePolicy, NewAdoptedGatewayMark,
-    OPERATIONAL_INDEXES, OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS, OPERATIONAL_TABLES,
-    OperationalDb, ProgramRecord, ProgramView, RebindOutcome, RefillEscrowOutcome,
-    RefusedFireOutcome, ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow,
-    StoredCasRoot, SubmitOutcome, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
-    refuse_newer_operational_schema,
+    InvocationView, LifecycleRow, LifecycleState, MAX_API_AUDIT_DETAIL_BYTES, MAX_API_AUDIT_LIMIT,
+    MissedFirePolicy, NewAdoptedGatewayMark, NewApiAuditEntry, OPERATIONAL_INDEXES,
+    OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS, OPERATIONAL_TABLES, OperationalDb,
+    ProgramRecord, ProgramView, RebindOutcome, RefillEscrowOutcome, RefusedFireOutcome,
+    ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow, StoredCasRoot,
+    SubmitOutcome, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY, refuse_newer_operational_schema,
 };
 pub use sqlite_immutable::inspect_optional_immutable_sqlite;
 pub use telemetry::{

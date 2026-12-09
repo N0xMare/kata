@@ -34,6 +34,15 @@ pub(super) enum AdmittingWorkspaceReadiness {
     AdmissionRefused(String),
 }
 
+/// Authenticated submitting principal persisted on `execution_lifecycle` at
+/// execution admission so gateway slice minting can attach an enclosing
+/// `principal:<submitted_by>` spend-cap budget scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmissionPrincipal {
+    pub submitted_by: String,
+    pub spend_cap_micros: Option<u64>,
+}
+
 impl WorkflowExecutor {
     /// Submit an already-compiled checked execution program.
     ///
@@ -63,22 +72,10 @@ impl WorkflowExecutor {
             // recorded; the face value is inert here.
             kata_types::params::ParamProvenance::Rest,
             None,
+            None,
         )
     }
 
-    /// Submit an already-compiled checked program, seeding checked
-    /// external-input rows AND resolving caller-supplied typed invocation params
-    /// against the program's declared param contract. This is the single
-    /// params-aware submit surface every face (REST/client/CLI/MCP/schedule/child)
-    /// funnels through; `supplied_params` is the raw `{name: value}` object the
-    /// face collected, resolved + default-filled at the admission chokepoint so
-    /// the durable input digest binds the resolved inputs identically across
-    /// faces.
-    ///
-    /// `target` is the caller's target spec, already parsed at the face; `None`
-    /// is the default trunk target. It is resolved and pinned BEFORE the
-    /// admission permit is taken, so a slow repository read holds no permit
-    /// shutdown's drain waits on.
     pub fn submit_execution_program_with_inputs(
         &self,
         execution_program: ExecutionProgram,
@@ -87,6 +84,28 @@ impl WorkflowExecutor {
         source_face: kata_types::params::ParamProvenance,
         target: Option<TargetSpec>,
     ) -> Result<String, ExecutorError> {
+        self.submit_execution_program_with_inputs_and_principal(
+            execution_program,
+            initial_external_inputs,
+            supplied_params,
+            source_face,
+            target,
+            None,
+        )
+    }
+
+    /// Submit a compiled checked program with optional authenticated submission
+    /// principal (`submitted_by`, `spend_cap_micros`) persisted durably on
+    /// `execution_lifecycle` before the workflow runner starts.
+    pub fn submit_execution_program_with_inputs_and_principal(
+        &self,
+        execution_program: ExecutionProgram,
+        initial_external_inputs: Vec<ExecutionExternalInputAppendRequest>,
+        supplied_params: serde_json::Map<String, serde_json::Value>,
+        source_face: kata_types::params::ParamProvenance,
+        target: Option<TargetSpec>,
+        principal: Option<SubmissionPrincipal>,
+    ) -> Result<String, ExecutorError> {
         self.submit_compiled_with_initial_external_inputs_as(
             Ulid::new(),
             execution_program,
@@ -94,6 +113,7 @@ impl WorkflowExecutor {
             supplied_params,
             source_face,
             target.as_ref(),
+            principal,
         )
     }
 
@@ -321,6 +341,7 @@ impl WorkflowExecutor {
             .is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_compiled_with_initial_external_inputs_as(
         &self,
         execution_id: Ulid,
@@ -329,6 +350,7 @@ impl WorkflowExecutor {
         supplied_params: serde_json::Map<String, serde_json::Value>,
         source_face: kata_types::params::ParamProvenance,
         target: Option<&TargetSpec>,
+        principal: Option<SubmissionPrincipal>,
     ) -> Result<String, ExecutorError> {
         // The ORDINARY acceptance commit: program + invocation + `admitting`
         // lifecycle + the `submitted` transition, in one FULL transaction. It
@@ -339,12 +361,22 @@ impl WorkflowExecutor {
             move |id: Ulid, program: &ExecutionProgram, invocation: &ExecutionInvocation| {
                 store
                     .admit_current_execution(id, program, invocation)
-                    .map(|()| Acceptance::Accepted)
                     .map_err(|e| {
                         ExecutorError::DurabilityFailed(format!(
                             "admit checked execution program and invocation for execution {id}: {e}"
                         ))
-                    })
+                    })?;
+                if let Some(ref p) = principal {
+                    store
+                        .db()
+                        .set_execution_submission_principal(id, &p.submitted_by, p.spend_cap_micros)
+                        .map_err(|e| {
+                            ExecutorError::DurabilityFailed(format!(
+                                "record submission principal for execution {id}: {e}"
+                            ))
+                        })?;
+                }
+                Ok(Acceptance::Accepted)
             };
         match self.submit_targeted_as(
             execution_id,

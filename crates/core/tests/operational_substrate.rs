@@ -2489,7 +2489,7 @@ fn operational_schema_declares_the_hot_path_indexes() {
     // `gateway_budget_scopes -> gateway_slice_scopes` ON DELETE CASCADE and sibling lookups.
     assert_eq!(
         OPERATIONAL_INDEXES.len(),
-        42,
+        47,
         "the declared index set changed; re-derive it from the repo query surfaces"
     );
 

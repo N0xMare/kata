@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_MAX_AGE, HeaderValue, ORIGIN, VARY,
@@ -18,12 +18,13 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use kata_core::operational::NewApiAuditEntry;
 use kata_types::config::{ApiAuthConfig, ApiConfig};
 use kata_types::error::{KataError, KataResult};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
-use crate::auth::{ApiAuthState, auth_middleware};
+use crate::auth::{ApiAuthState, AuditMetadata, auth_middleware};
 use crate::health::health_handler;
 use crate::metrics::track_request_duration;
 use crate::rest;
@@ -105,6 +106,80 @@ async fn opt_in_cors_middleware(
         let headers = resp.headers_mut();
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
         headers.insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
+fn extract_path_target_id(route_template: &str, uri_path: &str) -> Option<String> {
+    let mut tmpl_parts = route_template.split('/');
+    let mut path_parts = uri_path.split('/');
+    while let (Some(t), Some(p)) = (tmpl_parts.next(), path_parts.next()) {
+        if t == "{id}" && !p.is_empty() {
+            return Some(p.to_owned());
+        }
+    }
+    None
+}
+
+async fn audit_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let uri_path = req.uri().path().to_owned();
+    let route_template = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| uri_path.clone(), |m| m.as_str().to_owned());
+    let path_target_id = extract_path_target_id(&route_template, &uri_path);
+
+    let resp = next.run(req).await;
+    let status = resp.status();
+    let is_mutating = matches!(method, Method::POST | Method::PUT | Method::DELETE);
+    let is_auth_refusal = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+    if !(is_mutating || is_auth_refusal) {
+        return resp;
+    }
+
+    let Some(executor) = state.workflow_executor.as_ref() else {
+        return resp;
+    };
+    let meta = resp.extensions().get::<AuditMetadata>();
+    let (principal, scope, decision, detail, target_id) = match meta {
+        Some(m) => (
+            m.principal.clone(),
+            m.scope.clone(),
+            m.decision.clone(),
+            m.detail.clone(),
+            m.target_id.clone().or(path_target_id),
+        ),
+        None => (
+            "unknown".to_owned(),
+            "none".to_owned(),
+            if is_auth_refusal { "deny" } else { "allow" }.to_owned(),
+            format!("status {}", status.as_u16()),
+            path_target_id,
+        ),
+    };
+    let at_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(i64::MAX);
+    let entry = NewApiAuditEntry {
+        at_ms,
+        principal,
+        scope,
+        method: method.as_str().to_owned(),
+        route_template,
+        target_id,
+        status_code: status.as_u16(),
+        decision,
+        detail,
+    };
+    let db = executor.execution_lifecycle().db().clone();
+    match tokio::task::spawn_blocking(move || db.append_api_audit_entry(&entry)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => warn!(%error, "failed to persist api_audit_log entry"),
+        Err(join_err) => warn!(%join_err, "api_audit_log writer task failed"),
     }
     resp
 }
@@ -271,7 +346,11 @@ impl ApiServer {
                 );
                 protected.layer(middleware::from_fn(crate::auth::loopback_principal))
             }
-        };
+        }
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            audit_middleware,
+        ));
 
         let cors = CorsAllowlist::from_env();
         let router = Router::new()

@@ -26,7 +26,7 @@
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -41,7 +41,10 @@ use ulid::Ulid;
 
 use super::page::PageParams;
 use super::{err_json, parse_execution_id, require_executor};
-use crate::executor::{ExecutorError, StageOutputResult};
+use crate::auth::{
+    AuditTargetId, VerifiedApiToken, enforce_admission_constraints, forbidden_policy,
+};
+use crate::executor::{ExecutorError, StageOutputResult, SubmissionPrincipal};
 
 /// Serde status tags a listed [`kata_types::execution::ExecutionRecord`] can
 /// carry — the whitelist the `GET /executions?status=` filter validates against.
@@ -115,6 +118,7 @@ struct CreateExecutionBody {
 /// handler itself, so it takes the same confined compile and checked submit.
 pub(crate) async fn create_execution(
     State(state): State<AppState>,
+    verified_token: Option<Extension<VerifiedApiToken>>,
     Json(raw_body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let executor = match require_executor(&state, "workflow execution not available on this node") {
@@ -186,6 +190,33 @@ pub(crate) async fn create_execution(
         }
     };
 
+    let verified_token = verified_token.map(|Extension(token)| token);
+    if verified_token
+        .as_ref()
+        .is_some_and(|t| t.allowed_workflows.is_some() || t.allowed_repos.is_some())
+    {
+        let target_repo = if verified_token
+            .as_ref()
+            .is_some_and(|t| t.allowed_repos.is_some())
+        {
+            state.resolve_target_repo().await
+        } else {
+            None
+        };
+        if let Err(reason) = enforce_admission_constraints(
+            verified_token.as_ref(),
+            &execution_program.workflow_name,
+            target_repo.as_deref(),
+        ) {
+            return forbidden_policy(reason);
+        }
+    }
+
+    let submission_principal = verified_token.as_ref().map(|token| SubmissionPrincipal {
+        submitted_by: token.issued_for.to_string(),
+        spend_cap_micros: token.spend_cap_micros,
+    });
+
     // On a blocking task: resolving the target reads the repository before the
     // admission permit is taken.
     let Some(submit_executor) = state.workflow_executor.clone() else {
@@ -195,12 +226,13 @@ pub(crate) async fn create_execution(
         );
     };
     let submitted = tokio::task::spawn_blocking(move || {
-        submit_executor.submit_execution_program_with_inputs(
+        submit_executor.submit_execution_program_with_inputs_and_principal(
             execution_program,
             body.external_inputs,
             body.params,
             kata_types::params::ParamProvenance::Rest,
             target,
+            submission_principal,
         )
     })
     .await;
@@ -221,11 +253,15 @@ pub(crate) async fn create_execution(
     // `kata run`'s exit status and the MCP face's code agree. The stable `param.*` code of a rejected param set
     // rides in the error string every face surfaces verbatim.
     match submitted {
-        Ok(id) => (
-            StatusCode::ACCEPTED,
-            Json(json!({ "id": id, "status": "pending" })),
-        )
-            .into_response(),
+        Ok(id) => {
+            let mut resp = (
+                StatusCode::ACCEPTED,
+                Json(json!({ "id": id, "status": "pending" })),
+            )
+                .into_response();
+            resp.extensions_mut().insert(AuditTargetId(id));
+            resp
+        }
         Err(e) => {
             let message = e.to_string();
             let response = e.into_response();

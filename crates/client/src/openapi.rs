@@ -26,9 +26,10 @@ use serde_json::{Map, Value, json};
 
 use crate::client::VersionInfo;
 use crate::types::{
-    CockpitTimelineEvent, EscrowScopeSnapshot, EscrowSliceSnapshot, ExecutionDiffResponse,
-    ExecutionEscrowSummary, ExecutionGraph, ExecutionTimelineResponse, GraphEdge, GraphLoop,
-    GraphNode, GraphPendingApproval, GraphStats, GraphWorkspaceActions, StageLogTail, SystemStatus,
+    AuditEntry, CockpitTimelineEvent, EscrowScopeSnapshot, EscrowSliceSnapshot,
+    ExecutionDiffResponse, ExecutionEscrowSummary, ExecutionGraph, ExecutionTimelineResponse,
+    GraphEdge, GraphLoop, GraphNode, GraphPendingApproval, GraphStats, GraphWorkspaceActions,
+    StageLogTail, SystemStatus,
 };
 
 /// OpenAPI specification version emitted by [`openapi_document`].
@@ -757,7 +758,8 @@ fn collect_component_schemas() -> BTreeMap<String, Value> {
     register_schema::<ExecutionWorkspaceIdentitySchema>(&mut schemas, "ExecutionWorkspaceIdentity");
     register_schema::<ParkedExecutionSchema>(&mut schemas, "ParkedExecution");
 
-    // Workers & SSE live event stream
+    // Workers, audit log & SSE live event stream
+    register_schema::<AuditEntry>(&mut schemas, "AuditEntry");
     register_schema::<WorkerSnapshotSchema>(&mut schemas, "WorkerSnapshot");
     register_schema::<AssignmentStatusSchema>(&mut schemas, "AssignmentStatus");
     register_schema::<LedgerEventSchema>(&mut schemas, "LedgerEvent");
@@ -1004,7 +1006,7 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
         json!({
             "post": {
                 "operationId": "approveExecution",
-                "summary": "Approve a parked human-approval gate (requires Approve scope).",
+                "summary": "Approve a parked human-approval gate (requires Operator scope).",
                 "parameters": [path_id_param()],
                 "requestBody": {
                     "required": true,
@@ -1028,7 +1030,7 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
         json!({
             "post": {
                 "operationId": "rejectExecution",
-                "summary": "Reject a parked human-approval gate (requires Approve scope).",
+                "summary": "Reject a parked human-approval gate (requires Operator scope).",
                 "parameters": [path_id_param()],
                 "requestBody": {
                     "required": true,
@@ -1118,7 +1120,7 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
         json!({
             "post": {
                 "operationId": "promoteExecution",
-                "summary": "Fast-forward trunk from a validated isolated execution candidate (requires Approve scope).",
+                "summary": "Fast-forward trunk from a validated isolated execution candidate (requires Operator scope).",
                 "parameters": [path_id_param()],
                 "responses": {
                     "200": {
@@ -1140,7 +1142,7 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
         json!({
             "post": {
                 "operationId": "parkExecution",
-                "summary": "Snapshot an isolated candidate commit under refs/heads/parked/... (requires Approve scope).",
+                "summary": "Snapshot an isolated candidate commit under refs/heads/parked/... (requires Operator scope).",
                 "parameters": [path_id_param()],
                 "requestBody": {
                     "required": false,
@@ -1195,6 +1197,34 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
                         })),
                     },
                     "401": error_response("Unauthorized."),
+                },
+            }
+        }),
+    );
+
+    paths.insert(
+        "/api/v1/audit".to_owned(),
+        json!({
+            "get": {
+                "operationId": "listAudit",
+                "summary": "List durable API authorization and mutation audit log entries (requires Admin scope).",
+                "parameters": [
+                    query_param("principal", "string", "Filter by authenticated principal label."),
+                    query_param("method", "string", "Filter by HTTP method (case-insensitive)."),
+                    query_param("since_ms", "integer", "Return entries recorded at or after Unix millis."),
+                    query_param("limit", "integer", "Maximum number of rows to return (default 100, max 500)."),
+                    query_param("offset", "integer", "Number of rows to skip."),
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Audit log entries in newest-first order.",
+                        "content": json_content(json!({
+                            "type": "array",
+                            "items": ref_schema("AuditEntry"),
+                        })),
+                    },
+                    "401": error_response("Unauthorized."),
+                    "403": error_response("Admin scope required."),
                 },
             }
         }),
@@ -1257,7 +1287,7 @@ pub fn openapi_document() -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "kata-ed25519-token",
-                    "description": "Scoped Ed25519-signed API bearer token (Operate / Approve / Admin).",
+                    "description": "Scoped Ed25519-signed API bearer token (Viewer / Submitter / Operator / Admin).",
                 }
             },
             "schemas": schemas,
@@ -1350,6 +1380,7 @@ mod tests {
             "/api/v1/executions/{id}/park",
             "/api/v1/approvals",
             "/api/v1/workers",
+            "/api/v1/audit",
             "/api/v1/events",
         ] {
             assert!(
@@ -1380,6 +1411,7 @@ mod tests {
             "PendingApproval",
             "ParkedExecution",
             "WorkerSnapshot",
+            "AuditEntry",
             "LedgerEvent",
             "ProgressEvent",
             "AssignmentStatus",

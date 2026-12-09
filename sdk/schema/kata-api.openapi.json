@@ -304,6 +304,71 @@
         ],
         "title": "AssignmentStatus"
       },
+      "AuditEntry": {
+        "description": "One durable audit row returned by `GET /api/v1/audit`.",
+        "properties": {
+          "at_ms": {
+            "description": "Unix epoch timestamp in milliseconds when the event was recorded.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "decision": {
+            "description": "High-level authorization/mutation decision (`allow` or `deny`).",
+            "type": "string"
+          },
+          "detail": {
+            "description": "Bounded diagnostic detail (`<= 512` UTF-8 bytes; never bearer tokens or bodies).",
+            "type": "string"
+          },
+          "method": {
+            "description": "HTTP method (`GET`, `POST`, `PUT`, `DELETE`, ...).",
+            "type": "string"
+          },
+          "principal": {
+            "description": "Verified principal label (or `\"anonymous\"` / `\"invalid-token\"` / `\"local\"`).",
+            "type": "string"
+          },
+          "route_template": {
+            "description": "Matched Axum route template (never raw query strings or secrets).",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Scope tier associated with the request (`viewer`, `submitter`, `operator`, `admin`, or `none`).",
+            "type": "string"
+          },
+          "seq": {
+            "description": "Monotonically increasing audit sequence number.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status_code": {
+            "description": "HTTP response status code.",
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "target_id": {
+            "description": "Optional target execution or resource identifier.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at_ms",
+          "decision",
+          "detail",
+          "method",
+          "principal",
+          "route_template",
+          "scope",
+          "seq",
+          "status_code"
+        ],
+        "title": "AuditEntry",
+        "type": "object"
+      },
       "CancelExecutionRequest": {
         "description": "Optional request body for `POST /api/v1/executions/{id}/cancel`.",
         "properties": {
@@ -3049,7 +3114,7 @@
     "securitySchemes": {
       "bearerAuth": {
         "bearerFormat": "kata-ed25519-token",
-        "description": "Scoped Ed25519-signed API bearer token (Operate / Approve / Admin).",
+        "description": "Scoped Ed25519-signed API bearer token (Viewer / Submitter / Operator / Admin).",
         "scheme": "bearer",
         "type": "http"
       }
@@ -3092,6 +3157,94 @@
           }
         },
         "summary": "List all parked assignments currently awaiting operator approval."
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "operationId": "listAudit",
+        "parameters": [
+          {
+            "description": "Filter by authenticated principal label.",
+            "in": "query",
+            "name": "principal",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by HTTP method (case-insensitive).",
+            "in": "query",
+            "name": "method",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return entries recorded at or after Unix millis.",
+            "in": "query",
+            "name": "since_ms",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of rows to return (default 100, max 500).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of rows to skip.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AuditEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Audit log entries in newest-first order."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Admin scope required."
+          }
+        },
+        "summary": "List durable API authorization and mutation audit log entries (requires Admin scope)."
       }
     },
     "/api/v1/deployment/facts": {
@@ -3459,7 +3612,7 @@
             "description": "Gate conflict."
           }
         },
-        "summary": "Approve a parked human-approval gate (requires Approve scope)."
+        "summary": "Approve a parked human-approval gate (requires Operator scope)."
       }
     },
     "/api/v1/executions/{id}/cancel": {
@@ -3723,7 +3876,7 @@
             "description": "Precondition failed."
           }
         },
-        "summary": "Snapshot an isolated candidate commit under refs/heads/parked/... (requires Approve scope)."
+        "summary": "Snapshot an isolated candidate commit under refs/heads/parked/... (requires Operator scope)."
       }
     },
     "/api/v1/executions/{id}/pause": {
@@ -3871,7 +4024,7 @@
             "description": "Validation precondition failed."
           }
         },
-        "summary": "Fast-forward trunk from a validated isolated execution candidate (requires Approve scope)."
+        "summary": "Fast-forward trunk from a validated isolated execution candidate (requires Operator scope)."
       }
     },
     "/api/v1/executions/{id}/reject": {
@@ -3940,7 +4093,7 @@
             "description": "Gate conflict."
           }
         },
-        "summary": "Reject a parked human-approval gate (requires Approve scope)."
+        "summary": "Reject a parked human-approval gate (requires Operator scope)."
       }
     },
     "/api/v1/executions/{id}/resume": {

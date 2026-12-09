@@ -1,31 +1,27 @@
-//! Per-route-group authorization for the signed-token API.
+//! Per-route-group authorization, v2 token constraint enforcement, and durable
+//! `api_audit_log` proofs for the signed-token API.
 //!
-//! Asserts the full matrix:
+//! Asserts the full 4-tier RBAC matrix (`Viewer < Submitter < Operator < Admin`):
 //!
-//! * (a) an `Operate` token is REJECTED (403) on the human-gate routes
-//!   (approve / reject / cancel / answer-human-request / promote) and on a
-//!   route that fails closed to `Admin` — including the unified
-//!   `/ops/{operation}` route, where an `Operate` token cannot reach
-//!   `/ops/approve`;
-//! * (b) an `Operate` token is ACCEPTED on operate routes;
-//! * (c) an `Approve` token is accepted on the human-gate routes;
-//! * (d) a route that fails closed requires `Admin` (an `Approve` token is
-//!   rejected, an `Admin` token is accepted);
-//! * (e) the loopback `Disabled {}` path allows everything on loopback;
-//! * (f) a forged / corrupt signature is rejected (401);
-//! * (g) a deleted route answers the router's generic 404;
-//! * (h) on a NON-loopback bind the attachment handshake (`/api/v1/system/status`),
-//!   public on loopback, fails closed to `Admin`;
-//! * (i) `POST /api/v1/webhooks/github` never takes a bearer token on any bind —
-//!   its authentication is the delivery's HMAC signature — and refuses `503`
-//!   when no webhook secret is configured;
-//! * (j) `GET /api/v1/triggers` is `Operate`; registering / removing a trigger is
-//!   `Admin`.
-//!
-//! "Accepted" means the request passed authentication + authorization: it is not
-//! `401`/`403`. On a stateless test node the handler beyond the gate typically
-//! returns `200` (list reads) or `503` (mutations needing an executor) — either
-//! way the middleware let it through, which is exactly what these tests pin.
+//! * `Viewer`: read-only `GET` routes and read-only `/ops/*`, denied `403` on
+//!   all mutations and `GET /api/v1/audit`.
+//! * `Submitter`: `Viewer` + execution submit/cancel/pause/resume/external-inputs,
+//!   agent runs, memory writes, and `/ops/{run,pause,resume,cancel}`; denied `403`
+//!   on `Operator` human-gate mutations and `Admin` routes.
+//! * `Operator`: `Submitter` + human-gate approvals/rejections/promote/park/
+//!   human-request-answer/factory/discharge_stop/forge_reconcile; denied `403` on
+//!   `GET /api/v1/audit`, trigger mutations, remote `/system/status`, and
+//!   unclassified routes.
+//! * `Admin`: `Operator` + `GET /api/v1/audit`, `POST`/`DELETE /api/v1/triggers`,
+//!   remote `/system/status`, and fail-closed unclassified routes.
+//! * Per-token `allowed_workflows` and `allowed_repos` fail-closed (`403`) at
+//!   execution admission (`POST /api/v1/executions` and `POST /api/v1/ops/run`),
+//!   tampered token constraints reject `401`, and allowed submissions persist
+//!   `submitted_by` and `principal_spend_cap_micros`.
+//! * Durable `api_audit_log` persists every mutating request and `401`/`403`
+//!   refusal without leaking bearer tokens, queryable via `GET /api/v1/audit`.
+
+mod common;
 
 use std::sync::Arc;
 
@@ -33,20 +29,22 @@ use axum::body::Body;
 use axum::http::{self, Method, Request, StatusCode};
 use kata_api::server::ApiServer;
 use kata_api::state::AppState;
+use kata_core::operational::ApiAuditEntry;
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
+use kata_crypto::api_token::{ApiTokenConstraints, mint_api_token_with_constraints};
 use kata_crypto::{SigningKey, encode_api_token, mint_api_token};
 use kata_types::config::{ApiAuthConfig, ApiConfig};
 use kata_types::identity::ApiScope;
+use rusqlite::{Connection, OpenFlags};
+use smol_str::SmolStr;
 use tower::ServiceExt;
 
-/// A syntactically-valid ULID for the `{id}` path segment. Its validity is
-/// irrelevant to the authz decision (the middleware runs before the handler
-/// parses it), but a well-formed id keeps the accepted-path handler responses
-/// clean.
+kata_eval_child::eval_child_entry!();
+
+/// A syntactically-valid ULID for the `{id}` path segment.
 const EID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
-/// Deterministic home signing key. Its public half is the configured verifying
-/// key, so tokens minted with it authenticate against the built server.
+/// Deterministic home signing key.
 fn home_key() -> SigningKey {
     SigningKey::from_seed([7u8; 32])
 }
@@ -57,17 +55,6 @@ fn attacker_key() -> SigningKey {
 }
 
 fn verifying_key_file(hex_key: &str) -> std::path::PathBuf {
-    // LEAKED ON PURPOSE, into ONE PARENT. `NamedTempFile` deletes on drop and
-    // this helper RETURNS a bare path a config then holds — the file has to
-    // outlive the guard or the reader would open a path that no longer exists.
-    // `.keep()` is the API that says so out loud, which is why it is here rather
-    // than a `mem::forget`.
-    //
-    // WHERE it leaks matters: straight into the temp dir's top level, one
-    // ~64-byte file per call, `just test-crate kata-api` leaves dozens of them.
-    // The parent below corrals them so the sweep is one command —
-    // `rm -rf "${TMPDIR:-/tmp}/kata-test-verifying-keys"` — and the top-level
-    // count stops growing.
     let parent = std::env::temp_dir().join("kata-test-verifying-keys");
     std::fs::create_dir_all(&parent).expect("verifying-key parent");
     let file = tempfile::NamedTempFile::new_in(&parent).expect("create verifying-key file");
@@ -103,18 +90,29 @@ fn test_state() -> AppState {
 
 /// A `Bearer` header carrying a token minted at `scope` by the home key.
 fn bearer(scope: ApiScope) -> String {
+    bearer_for(scope, "authz-test", ApiTokenConstraints::default())
+}
+
+fn bearer_for(scope: ApiScope, issued_for: &str, constraints: ApiTokenConstraints) -> String {
     let issued_at = chrono::Utc::now() - chrono::Duration::hours(1);
-    let token = mint_api_token(&home_key(), scope, "authz-test", issued_at, None);
+    let token = mint_api_token_with_constraints(
+        &home_key(),
+        scope,
+        issued_for,
+        issued_at,
+        None,
+        constraints,
+    );
     format!("Bearer {}", encode_api_token(&token))
 }
 
-/// A `Bearer` header carrying an otherwise well-formed `Operate` token signed by
+/// A `Bearer` header carrying an otherwise well-formed `Submitter` token signed by
 /// the WRONG key — a forgery the verifying key must reject.
 fn forged_bearer() -> String {
     let issued_at = chrono::Utc::now() - chrono::Duration::hours(1);
     let token = mint_api_token(
         &attacker_key(),
-        ApiScope::Operate,
+        ApiScope::Submitter,
         "forger",
         issued_at,
         None,
@@ -142,12 +140,10 @@ async fn status(cfg: &ApiConfig, method: Method, uri: &str, bearer: Option<&str>
     router.oneshot(req).await.unwrap().status()
 }
 
-/// A matched route whose scope fails closed to `Admin`: the unified operation
-/// route with an operation name nothing classifies. No route is classified
-/// `Admin` by name; `Admin` is what an unclassified request requires.
+/// A matched route whose scope fails closed to `Admin`.
 const FAIL_CLOSED_ROUTE: &str = "/api/v1/ops/not-an-operation";
 
-/// The human-gate mutation routes, as `(method, uri)`.
+/// The human-gate mutation routes (`Operator` scope), as `(method, uri)`.
 fn human_gate_routes() -> Vec<(Method, String)> {
     vec![
         (Method::POST, format!("/api/v1/executions/{EID}/approve")),
@@ -158,47 +154,55 @@ fn human_gate_routes() -> Vec<(Method, String)> {
             Method::POST,
             format!("/api/v1/executions/{EID}/human-request-answer"),
         ),
+        (
+            Method::POST,
+            format!("/api/v1/executions/{EID}/factory/apply"),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/executions/{EID}/factory/finalize"),
+        ),
     ]
 }
 
-// (a) An OPERATE token is REJECTED (403) on every human-gate route.
+// (a) A SUBMITTER token is REJECTED (403) on every human-gate route.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn operate_token_is_forbidden_on_human_gate_routes() {
     let cfg = signed_config();
-    let operate = bearer(ApiScope::Operate);
+    let submitter = bearer(ApiScope::Submitter);
     for (method, uri) in human_gate_routes() {
-        let got = status(&cfg, method.clone(), &uri, Some(&operate)).await;
+        let got = status(&cfg, method.clone(), &uri, Some(&submitter)).await;
         assert_eq!(
             got,
             StatusCode::FORBIDDEN,
-            "{method} {uri} must 403 for an Operate token"
+            "{method} {uri} must 403 for a Submitter token"
         );
     }
 }
 
-// (a) An OPERATE token is REJECTED (403) on a route that fails closed to Admin.
+// (a) A SUBMITTER token is REJECTED (403) on a route that fails closed to Admin.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn operate_token_is_forbidden_on_a_fail_closed_route() {
     let cfg = signed_config();
-    let operate = bearer(ApiScope::Operate);
-    let got = status(&cfg, Method::POST, FAIL_CLOSED_ROUTE, Some(&operate)).await;
+    let submitter = bearer(ApiScope::Submitter);
+    let got = status(&cfg, Method::POST, FAIL_CLOSED_ROUTE, Some(&submitter)).await;
     assert_eq!(
         got,
         StatusCode::FORBIDDEN,
-        "a fail-closed route must 403 for Operate"
+        "a fail-closed route must 403 for Submitter"
     );
 }
 
-// (a)+ The unified `/ops/{operation}` route closes the escalation hole: an
-// OPERATE token cannot POST /ops/approve to resolve its own gate, but CAN
+// (a)+ The unified `/ops/{operation}` route closes the escalation hole: a
+// SUBMITTER token cannot POST /ops/approve to resolve its own gate, but CAN
 // POST /ops/run.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn operate_token_cannot_reach_approve_via_ops_route() {
     let cfg = signed_config();
-    let operate = bearer(ApiScope::Operate);
+    let submitter = bearer(ApiScope::Submitter);
 
     for op in [
         "approve",
@@ -211,17 +215,16 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
             &cfg,
             Method::POST,
             &format!("/api/v1/ops/{op}"),
-            Some(&operate),
+            Some(&submitter),
         )
         .await;
         assert_eq!(
             got,
             StatusCode::FORBIDDEN,
-            "/ops/{op} must 403 for an Operate token"
+            "/ops/{op} must 403 for a Submitter token"
         );
     }
 
-    // Operate-class operations over the SAME route are allowed through.
     for op in [
         "run",
         "wait",
@@ -236,51 +239,43 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
             &cfg,
             Method::POST,
             &format!("/api/v1/ops/{op}"),
-            Some(&operate),
+            Some(&submitter),
         )
         .await;
         assert_ne!(
             got,
             StatusCode::FORBIDDEN,
-            "/ops/{op} must not 403 for Operate"
+            "/ops/{op} must not 403 for Submitter"
         );
         assert_ne!(got, StatusCode::UNAUTHORIZED);
     }
 }
 
-// (b) An OPERATE token is ACCEPTED on operate routes. `/api/v1/system/status` is not
-// one of them: on this loopback rig it is PUBLIC and never reaches the middleware, so
-// listing it here asserted nothing (any token, or none, gets 200 —
-// `installed_discovery_status_is_public_but_non_mutating`); its scope on a remote bind is
-// `the_attachment_handshake_on_a_remote_bind_requires_admin`'s.
+// (b) A VIEWER (and SUBMITTER) token is ACCEPTED on read routes.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn operate_token_is_accepted_on_operate_routes() {
     let cfg = signed_config();
-    let operate = bearer(ApiScope::Operate);
+    let viewer = bearer(ApiScope::Viewer);
     for uri in ["/api/v1/executions", "/api/v1/workers"] {
-        let got = status(&cfg, Method::GET, uri, Some(&operate)).await;
-        assert_eq!(
-            got,
-            StatusCode::OK,
-            "GET {uri} must be accepted for Operate"
-        );
+        let got = status(&cfg, Method::GET, uri, Some(&viewer)).await;
+        assert_eq!(got, StatusCode::OK, "GET {uri} must be accepted for Viewer");
     }
     for uri in [
         format!("/api/v1/executions/{EID}/graph"),
         format!("/api/v1/executions/{EID}/timeline"),
         format!("/api/v1/executions/{EID}/diff"),
     ] {
-        let got = status(&cfg, Method::GET, &uri, Some(&operate)).await;
+        let got = status(&cfg, Method::GET, &uri, Some(&viewer)).await;
         assert_ne!(
             got,
             StatusCode::UNAUTHORIZED,
-            "GET {uri} must authenticate for Operate"
+            "GET {uri} must authenticate for Viewer"
         );
         assert_ne!(
             got,
             StatusCode::FORBIDDEN,
-            "GET {uri} must be authorized for Operate"
+            "GET {uri} must be authorized for Viewer"
         );
     }
 }
@@ -291,15 +286,6 @@ async fn installed_discovery_status_is_public_but_non_mutating() {
     assert_eq!(got, StatusCode::OK);
 }
 
-/// The attachment handshake on a NON-loopback signed-token bind. `ApiServer::build` mounts
-/// `/api/v1/system/status` behind the auth middleware there, and `required_scope` names no
-/// arm for it, so it fails closed to `Admin`: an `Operate` or `Approve` token is refused
-/// `403`, a forged token `401`, and only an `Admin` token reads it. Every attached client
-/// (`kata run …`, `kata mcp`, `kata watch`) verifies the main through this route first, so
-/// attaching to a remotely bound main takes an `Admin` token.
-///
-/// **Would red if:** the route were classified `Operate` (or `Approve`) by name, or a
-/// remote bind served it outside the middleware.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn the_attachment_handshake_on_a_remote_bind_requires_admin() {
@@ -312,7 +298,7 @@ async fn the_attachment_handshake_on_a_remote_bind_requires_admin() {
         },
     };
     let uri = "/api/v1/system/status";
-    for scope in [ApiScope::Operate, ApiScope::Approve] {
+    for scope in [ApiScope::Viewer, ApiScope::Submitter, ApiScope::Operator] {
         assert_eq!(
             status(&remote, Method::GET, uri, Some(&bearer(scope))).await,
             StatusCode::FORBIDDEN,
@@ -336,37 +322,36 @@ async fn the_attachment_handshake_on_a_remote_bind_requires_admin() {
     );
 }
 
-// (c) An APPROVE token is accepted on the human-gate routes (passes authz; the
-// stateless handler beyond the gate returns 503, never 401/403).
+// (c) An OPERATOR token is accepted on the human-gate routes.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn approve_token_is_accepted_on_human_gate_routes() {
     let cfg = signed_config();
-    let approve = bearer(ApiScope::Approve);
+    let operator = bearer(ApiScope::Operator);
     for (method, uri) in human_gate_routes() {
-        let got = status(&cfg, method.clone(), &uri, Some(&approve)).await;
+        let got = status(&cfg, method.clone(), &uri, Some(&operator)).await;
         assert_ne!(got, StatusCode::UNAUTHORIZED, "{method} {uri} authz");
         assert_ne!(
             got,
             StatusCode::FORBIDDEN,
-            "{method} {uri} must be accepted for an Approve token"
+            "{method} {uri} must be accepted for an Operator token"
         );
     }
 }
 
-// (d) A fail-closed route requires ADMIN: an APPROVE token is rejected, an
+// (d) A fail-closed route requires ADMIN: an OPERATOR token is rejected, an
 // ADMIN token is accepted.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn a_fail_closed_route_requires_admin_scope() {
     let cfg = signed_config();
 
-    let approve = bearer(ApiScope::Approve);
-    let got = status(&cfg, Method::POST, FAIL_CLOSED_ROUTE, Some(&approve)).await;
+    let operator = bearer(ApiScope::Operator);
+    let got = status(&cfg, Method::POST, FAIL_CLOSED_ROUTE, Some(&operator)).await;
     assert_eq!(
         got,
         StatusCode::FORBIDDEN,
-        "a fail-closed route must 403 for an Approve token"
+        "a fail-closed route must 403 for an Operator token"
     );
 
     let admin = bearer(ApiScope::Admin);
@@ -384,8 +369,6 @@ async fn a_fail_closed_route_requires_admin_scope() {
 #[tokio::test]
 async fn disabled_auth_allows_every_route_without_a_token() {
     let cfg = disabled_config();
-    // An operate read, a human-gate mutation and a fail-closed route all pass
-    // the (absent) auth layer with no token.
     let got = status(&cfg, Method::GET, "/api/v1/workers", None).await;
     assert_eq!(got, StatusCode::OK);
     for (method, uri) in human_gate_routes() {
@@ -402,13 +385,7 @@ async fn disabled_auth_allows_every_route_without_a_token() {
     assert_ne!(got, StatusCode::FORBIDDEN);
 }
 
-// (g) A route that does not exist answers what the router answers for a path
-// that was never registered, for every principal that passes authentication —
-// the deleted admin prune route, the deleted factory-decision preview route,
-// the deleted HTML dashboard at `/` and the deleted `GET /agents/{name}` the
-// generic 404; the deleted `POST /executions/signal-with-start`, whose path the
-// `GET /executions/{id}` template still matches, exactly what a POST to any
-// other execution id answers.
+// (g) Deleted routes answer generic 404.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn deleted_routes_answer_the_routers_generic_not_found() {
@@ -459,14 +436,6 @@ async fn deleted_routes_answer_the_routers_generic_not_found() {
     }
 }
 
-/// `POST /api/v1/webhooks/github` is mounted OUTSIDE the bearer middleware on
-/// loopback and remote binds alike — a GitHub hook cannot hold a kata token, and
-/// the delivery's HMAC-SHA256 signature is its authentication. With no webhook
-/// secret configured it refuses `503` (fail closed), never `401` from a token
-/// check it does not take.
-///
-/// **Would red if:** the ingress were nested in `rest_router` (it would 401
-/// every real delivery), or an unconfigured ingress let a request through.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn webhook_ingress_is_signature_authenticated_and_fails_closed() {
@@ -497,23 +466,23 @@ async fn webhook_ingress_is_signature_authenticated_and_fails_closed() {
     }
 }
 
-/// The trigger routes: listing is `Operate`, registering and removing is
-/// `Admin` (a trigger admits workflows on an outside party's say-so).
+/// The trigger routes: listing is `Viewer`, registering and removing is `Admin`.
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn trigger_routes_list_at_operate_and_mutate_at_admin() {
     let cfg = signed_config();
-    let operate = bearer(ApiScope::Operate);
-    let approve = bearer(ApiScope::Approve);
+    let viewer = bearer(ApiScope::Viewer);
+    let submitter = bearer(ApiScope::Submitter);
+    let operator = bearer(ApiScope::Operator);
     let admin = bearer(ApiScope::Admin);
-    let got = status(&cfg, Method::GET, "/api/v1/triggers", Some(&operate)).await;
+    let got = status(&cfg, Method::GET, "/api/v1/triggers", Some(&viewer)).await;
     assert_ne!(got, StatusCode::UNAUTHORIZED);
-    assert_ne!(got, StatusCode::FORBIDDEN, "GET /triggers is Operate");
+    assert_ne!(got, StatusCode::FORBIDDEN, "GET /triggers is Viewer");
     for (method, uri) in [
         (Method::POST, "/api/v1/triggers"),
         (Method::DELETE, "/api/v1/triggers/nightly"),
     ] {
-        for token in [&operate, &approve] {
+        for token in [&viewer, &submitter, &operator] {
             assert_eq!(
                 status(&cfg, method.clone(), uri, Some(token)).await,
                 StatusCode::FORBIDDEN,
@@ -537,14 +506,357 @@ async fn trigger_routes_list_at_operate_and_mutate_at_admin() {
 async fn forged_or_corrupt_signature_is_rejected() {
     let cfg = signed_config();
 
-    // Signed by the wrong key.
     let got = status(&cfg, Method::GET, "/api/v1/workers", Some(&forged_bearer())).await;
     assert_eq!(got, StatusCode::UNAUTHORIZED, "a forged token must 401");
 
-    // Structurally a token but with a corrupted signature: take a valid token,
-    // flip a byte in its encoded body.
-    let mut corrupt = bearer(ApiScope::Operate);
-    corrupt.push('x'); // Perturb the base64 body so decode/verify fails.
+    let mut corrupt = bearer(ApiScope::Submitter);
+    corrupt.push('x');
     let got = status(&cfg, Method::GET, "/api/v1/workers", Some(&corrupt)).await;
     assert_eq!(got, StatusCode::UNAUTHORIZED, "a corrupt token must 401");
+}
+
+// Full 4-tier matrix across Viewer / Submitter / Operator / Admin routes.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn four_tier_rbac_matrix_enforces_exact_monotone_boundaries() {
+    let cfg = signed_config();
+    let tokens = [
+        (ApiScope::Viewer, bearer(ApiScope::Viewer)),
+        (ApiScope::Submitter, bearer(ApiScope::Submitter)),
+        (ApiScope::Operator, bearer(ApiScope::Operator)),
+        (ApiScope::Admin, bearer(ApiScope::Admin)),
+    ];
+    let routes: Vec<(Method, String, ApiScope)> = vec![
+        (Method::GET, "/api/v1/executions".into(), ApiScope::Viewer),
+        (Method::GET, "/api/v1/workers".into(), ApiScope::Viewer),
+        (Method::POST, "/api/v1/ops/list".into(), ApiScope::Viewer),
+        (
+            Method::POST,
+            "/api/v1/executions".into(),
+            ApiScope::Submitter,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/executions/{EID}/cancel"),
+            ApiScope::Submitter,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/executions/{EID}/pause"),
+            ApiScope::Submitter,
+        ),
+        (Method::POST, "/api/v1/ops/run".into(), ApiScope::Submitter),
+        (
+            Method::POST,
+            format!("/api/v1/executions/{EID}/approve"),
+            ApiScope::Operator,
+        ),
+        (
+            Method::POST,
+            "/api/v1/ops/approve".into(),
+            ApiScope::Operator,
+        ),
+        (
+            Method::POST,
+            "/api/v1/ops/discharge_stop".into(),
+            ApiScope::Operator,
+        ),
+        (Method::GET, "/api/v1/audit".into(), ApiScope::Admin),
+        (Method::POST, "/api/v1/triggers".into(), ApiScope::Admin),
+        (
+            Method::DELETE,
+            "/api/v1/triggers/nightly".into(),
+            ApiScope::Admin,
+        ),
+    ];
+
+    for (method, uri, required) in routes {
+        for (held, token) in &tokens {
+            let got = status(&cfg, method.clone(), &uri, Some(token)).await;
+            if held.permits(required) {
+                assert_ne!(
+                    got,
+                    StatusCode::UNAUTHORIZED,
+                    "{held:?} must authenticate for {method} {uri}"
+                );
+                assert_ne!(
+                    got,
+                    StatusCode::FORBIDDEN,
+                    "{held:?} must be permitted on {method} {uri} (requires {required:?})"
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    StatusCode::FORBIDDEN,
+                    "{held:?} must be 403 Forbidden on {method} {uri} (requires {required:?})"
+                );
+            }
+        }
+    }
+}
+
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn allowlist_enforcement_tamper_rejection_principal_persistence_and_durable_audit_log() {
+    let stack = common::boot_executor();
+    let cfg = signed_config();
+    let health = Arc::new(SystemHealth::new());
+    health.report(SubsystemId::Api, SubsystemHealth::Healthy);
+    let state = AppState::with_executor(health, Arc::clone(&stack.executor))
+        .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable())
+        .with_runtime_status("rbac-audit-node")
+        .with_repo_name("org/allowed-repo");
+    let router = ApiServer::build(&cfg, state)
+        .expect("server builds")
+        .into_router();
+
+    let allowed_bundle = common::source_bundle_for_starlark(
+        "s = stage(id = \"s\", prompt = \"hi\")\nworkflow(\"ci-gate\", root = [s])\n",
+    );
+    let forbidden_bundle = common::source_bundle_for_starlark(
+        "s = stage(id = \"s\", prompt = \"hi\")\nworkflow(\"prod-deploy\", root = [s])\n",
+    );
+
+    // 1. Submitter token constrained to workflow "ci-gate", repo "org/allowed-repo", cap $2.50.
+    let raw_submitter = bearer_for(
+        ApiScope::Submitter,
+        "alice",
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/allowed-repo")]),
+            allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+            spend_cap_micros: Some(2_500_000),
+        },
+    );
+    let wrong_repo_token = bearer_for(
+        ApiScope::Submitter,
+        "bob",
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/other-repo")]),
+            allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+            spend_cap_micros: None,
+        },
+    );
+    let admin_token = bearer_for(
+        ApiScope::Admin,
+        "root-admin",
+        ApiTokenConstraints::default(),
+    );
+    let operator_token = bearer_for(
+        ApiScope::Operator,
+        "ops-user",
+        ApiTokenConstraints::default(),
+    );
+
+    // 2. Tampered constraint on an otherwise valid token -> 401 Unauthorized.
+    let mut tampered = mint_api_token_with_constraints(
+        &home_key(),
+        ApiScope::Submitter,
+        "alice",
+        chrono::Utc::now() - chrono::Duration::hours(1),
+        None,
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/allowed-repo")]),
+            allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+            spend_cap_micros: Some(2_500_000),
+        },
+    );
+    tampered.allowed_workflows = None; // tamper after signing
+    let tampered_bearer = format!("Bearer {}", encode_api_token(&tampered));
+    let tampered_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/executions")
+                .header(http::header::AUTHORIZATION, &tampered_bearer)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_bundle": forbidden_bundle }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tampered_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Disallowed workflow on POST /api/v1/executions -> 403 Forbidden.
+    let bad_wf_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/executions")
+                .header(http::header::AUTHORIZATION, &raw_submitter)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_bundle": forbidden_bundle }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_wf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Disallowed workflow on POST /api/v1/ops/run -> 403 Forbidden.
+    let bad_op_wf_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/ops/run")
+                .header(http::header::AUTHORIZATION, &raw_submitter)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_bundle": forbidden_bundle }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_op_wf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Disallowed repo on POST /api/v1/executions -> 403 Forbidden.
+    let bad_repo_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/executions")
+                .header(http::header::AUTHORIZATION, &wrong_repo_token)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_bundle": allowed_bundle }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_repo_resp.status(), StatusCode::FORBIDDEN);
+
+    // 6. Allowed workflow & repo -> 202 Accepted and persists `submitted_by` + `principal_spend_cap_micros`.
+    let ok_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/executions")
+                .header(http::header::AUTHORIZATION, &raw_submitter)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_bundle": allowed_bundle }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    let exec_id = ulid::Ulid::from_string(ok_json["id"].as_str().unwrap()).unwrap();
+
+    // Independent read-only SQLite verification of `execution_lifecycle` columns.
+    let db_path = stack
+        .db
+        .path()
+        .expect("on-disk operational.db")
+        .to_path_buf();
+    let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (submitted_by, spend_cap): (Option<String>, Option<i64>) = ro
+        .query_row(
+            "SELECT submitted_by, principal_spend_cap_micros FROM execution_lifecycle WHERE execution_id = ?1",
+            [exec_id.to_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(submitted_by.as_deref(), Some("alice"));
+    assert_eq!(spend_cap, Some(2_500_000));
+
+    // 7. Non-admin GET /api/v1/audit -> 403 Forbidden (and itself audited!).
+    let ops_audit = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/audit")
+                .header(http::header::AUTHORIZATION, &operator_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops_audit.status(), StatusCode::FORBIDDEN);
+
+    // 8. Admin GET /api/v1/audit -> 200 OK with full durable rows & query filtering.
+    let admin_audit = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/audit?limit=50")
+                .header(http::header::AUTHORIZATION, &admin_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_audit.status(), StatusCode::OK);
+    let audit_bytes = axum::body::to_bytes(admin_audit.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    let entries: Vec<ApiAuditEntry> = serde_json::from_slice(&audit_bytes).unwrap();
+    assert!(
+        entries.len() >= 6,
+        "expected >= 6 audited requests (1x401, 3x403 allowlist, 1x202 allow, 1x403 audit), got {}",
+        entries.len()
+    );
+    // Security invariant: raw bearer tokens MUST NEVER appear in any audit row.
+    let raw_secret_fragment = &raw_submitter["Bearer ".len()..];
+    for entry in &entries {
+        assert!(!entry.detail.contains(raw_secret_fragment));
+        assert!(!entry.principal.contains(raw_secret_fragment));
+    }
+    assert!(entries.iter().any(|e| {
+        e.principal == "alice"
+            && e.status_code == 202
+            && e.decision == "allow"
+            && e.target_id.as_deref() == Some(&exec_id.to_string())
+    }));
+    assert!(entries.iter().any(|e| {
+        e.principal == "alice"
+            && e.status_code == 403
+            && e.decision == "deny"
+            && e.detail.contains("allowed_workflows")
+    }));
+    assert!(entries.iter().any(|e| {
+        e.principal == "bob"
+            && e.status_code == 403
+            && e.decision == "deny"
+            && e.detail.contains("allowed_repos")
+    }));
+    assert!(entries.iter().any(|e| {
+        e.principal == "ops-user" && e.route_template == "/api/v1/audit" && e.status_code == 403
+    }));
+
+    // Verify `?principal=bob&method=POST` filtering works accurately.
+    let bob_audit = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/audit?principal=bob&method=POST")
+                .header(http::header::AUTHORIZATION, &admin_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_audit.status(), StatusCode::OK);
+    let bob_bytes = axum::body::to_bytes(bob_audit.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let bob_entries: Vec<ApiAuditEntry> = serde_json::from_slice(&bob_bytes).unwrap();
+    assert_eq!(bob_entries.len(), 1);
+    assert_eq!(bob_entries[0].principal, "bob");
+    assert_eq!(bob_entries[0].status_code, 403);
 }

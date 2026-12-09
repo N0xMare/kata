@@ -45,7 +45,8 @@ use axum::routing::post;
 use kata_op_contract::{OpEnvelope, OpError, Operation};
 use serde_json::{Value, json};
 
-use crate::op_dispatch::invoke_operation_enveloped_as;
+use crate::auth::{AuditTargetId, VerifiedApiToken, forbidden_policy};
+use crate::op_dispatch::{OpDispatchOutcome, invoke_operation_enveloped_with_auth};
 use crate::state::AppState;
 
 /// Build the `/ops` sub-router.
@@ -62,6 +63,7 @@ fn operation_from_name(name: &str) -> Option<Operation> {
 async fn invoke_op(
     State(state): State<AppState>,
     principal: Option<Extension<crate::auth::ApiPrincipal>>,
+    verified_token: Option<Extension<VerifiedApiToken>>,
     Path(operation): Path<String>,
     body: Option<Json<Value>>,
 ) -> impl IntoResponse {
@@ -86,8 +88,39 @@ async fn invoke_op(
 
     let arguments = body.map_or_else(|| json!({}), |Json(value)| value);
     let principal = principal.map(|Extension(crate::auth::ApiPrincipal(principal))| principal);
-    let envelope = invoke_operation_enveloped_as(engine, op, arguments, principal.as_ref()).await;
-    (StatusCode::OK, Json(envelope)).into_response()
+    let verified_token = verified_token.map(|Extension(token)| token);
+    let target_repo = if matches!(op, Operation::Run)
+        && verified_token
+            .as_ref()
+            .is_some_and(|t| t.allowed_repos.is_some())
+    {
+        state.resolve_target_repo().await
+    } else {
+        None
+    };
+
+    match invoke_operation_enveloped_with_auth(
+        engine,
+        op,
+        arguments,
+        principal.as_ref(),
+        verified_token.as_ref(),
+        target_repo.as_deref(),
+    )
+    .await
+    {
+        OpDispatchOutcome::Envelope {
+            envelope,
+            target_id,
+        } => {
+            let mut resp = (StatusCode::OK, Json(envelope)).into_response();
+            if let Some(id) = target_id {
+                resp.extensions_mut().insert(AuditTargetId(id));
+            }
+            resp
+        }
+        OpDispatchOutcome::Forbidden(reason) => forbidden_policy(reason),
+    }
 }
 
 #[cfg(test)]

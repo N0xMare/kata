@@ -575,6 +575,52 @@ class ApproveExecutionResponse:
 
 
 @dataclass(frozen=True)
+class AuditEntry:
+    """One durable audit row returned by `GET /api/v1/audit`."""
+
+    at_ms: int
+    decision: str
+    detail: str
+    method: str
+    principal: str
+    route_template: str
+    scope: str
+    seq: int
+    status_code: int
+    target_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AuditEntry:
+        return cls(
+            at_ms=data['at_ms'],
+            decision=data['decision'],
+            detail=data['detail'],
+            method=data['method'],
+            principal=data['principal'],
+            route_template=data['route_template'],
+            scope=data['scope'],
+            seq=data['seq'],
+            status_code=data['status_code'],
+            target_id=None if 'target_id' not in data or data['target_id'] is None else data['target_id'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['at_ms'] = self.at_ms
+        out['decision'] = self.decision
+        out['detail'] = self.detail
+        out['method'] = self.method
+        out['principal'] = self.principal
+        out['route_template'] = self.route_template
+        out['scope'] = self.scope
+        out['seq'] = self.seq
+        out['status_code'] = self.status_code
+        if self.target_id is not None:
+            out['target_id'] = self.target_id
+        return out
+
+
+@dataclass(frozen=True)
 class CancelExecutionRequest:
     """Optional request body for `POST /api/v1/executions/{id}/cancel`."""
 

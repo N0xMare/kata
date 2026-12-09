@@ -311,6 +311,7 @@ workflow(
             node_id: "node-test".to_owned(),
             node_public_key_hex: "00".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-default".to_owned(),
             protocol: "anthropic_messages".to_owned(),
             login_mode: "api_key".to_owned(),
             scopes: vec![GatewayScopeSpec {

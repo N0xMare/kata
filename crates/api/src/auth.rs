@@ -1,32 +1,33 @@
-//! Signed, scoped bearer-token authentication + per-route-group authorization.
+//! Signed, scoped bearer-token authentication + 4-tier RBAC authorization.
 //!
 //! Each protected request must present an `Authorization: Bearer <token>` whose
-//! `<token>` is a [`kata_types::identity::ApiToken`] minted by the main's
+//! `<token>` is a v2 [`kata_types::identity::ApiToken`] minted by the main's
 //! ed25519 signing key. The middleware:
 //!
 //! 1. verifies the token's signature against the configured verifying key
 //!    (rejecting forged, tampered, or expired tokens with `401`), then
 //! 2. classifies the matched route into a required
 //!    [`ApiScope`][kata_types::identity::ApiScope] and rejects the request with
-//!    `403` when the token's authenticated scope is insufficient.
+//!    `403` when the token's authenticated scope is insufficient, and
+//! 3. attaches [`VerifiedApiToken`] (carrying `allowed_repos`,
+//!    `allowed_workflows`, and `spend_cap_micros`) alongside [`ApiPrincipal`] so
+//!    execution admission enforces per-token allowlists fail-closed and persists
+//!    per-principal spend caps.
 //!
-//! The scope ladder is `Admin ⊇ Approve ⊇ Operate`. Reads and workload-driving
-//! mutations are `Operate`; the human-gate mutations (approve / reject / cancel /
-//! answer-human-request / promote / park) are `Approve`; destructive routes are
-//! `Admin`. An **unclassified** protected route fails closed to `Admin`, so a
-//! newly-added route is never silently reachable at `Operate`.
+//! The scope ladder is `Admin ⊇ Operator ⊇ Submitter ⊇ Viewer`:
+//! * `Viewer` — read-only `GET` endpoints (excluding `GET /api/v1/audit`).
+//! * `Submitter` — `Viewer` + execution submit/cancel/pause/resume/external-inputs,
+//!   one-shot agent runs, memory writes, and MCP submit/observe operations.
+//! * `Operator` — `Submitter` + human-gate approvals/rejections, promote, park,
+//!   human-request answers, factory apply/finalize, `discharge_stop`, and
+//!   `forge_reconcile`.
+//! * `Admin` — `Operator` + webhook trigger mutations (`POST`/`DELETE /triggers`),
+//!   `GET /api/v1/audit`, remote `GET /api/v1/system/status`, and the fail-closed
+//!   default for any unclassified protected route.
 //!
 //! The `ApiAuthConfig::Disabled` loopback-dev path is handled in
 //! [`crate::server`]: it never installs this middleware, so loopback requests
 //! need no token.
-//!
-//! # The principal a request PROVES
-//!
-//! Both paths attach an [`ApiPrincipal`] request extension, and nothing else sets one:
-//! this middleware attaches `Token { issued_for }` off the VERIFIED token, and the
-//! disabled-auth path attaches [`loopback_principal`]'s `UnauthenticatedLoopback`.
-//! The approval doors record it on the decision. kata inherits the host's answer and
-//! invents none: an unauthenticated loopback request is recorded as exactly that.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use kata_types::config::ApiAuthConfig;
 use kata_types::error::{KataError, KataResult};
 use kata_types::identity::ApiScope;
 use serde_json::{Value, json};
+use smol_str::SmolStr;
 
 use crate::op_dispatch::operation_required_scope;
 
@@ -50,13 +52,119 @@ use crate::op_dispatch::operation_required_scope;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiPrincipal(pub kata_types::approval::ApprovalPrincipal);
 
+/// Authenticated v2 token claims attached to request extensions after signature
+/// and validity verification succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedApiToken {
+    pub scope: ApiScope,
+    pub issued_for: SmolStr,
+    pub allowed_repos: Option<Vec<SmolStr>>,
+    pub allowed_workflows: Option<Vec<SmolStr>>,
+    pub spend_cap_micros: Option<u64>,
+}
+
+/// Metadata attached to response extensions so [`crate::server`]'s audit
+/// middleware can persist exact principal/scope/decision/detail without ever
+/// re-parsing bearer tokens or response bodies.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditMetadata {
+    pub principal: String,
+    pub scope: String,
+    pub decision: String,
+    pub detail: String,
+    pub target_id: Option<String>,
+}
+
+/// Optional target identifier attached by handlers (e.g. a newly minted
+/// execution ULID on `POST /api/v1/executions`) for the audit middleware.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditTargetId(pub String);
+
+/// Optional denial detail attached by handlers that return `403 Forbidden`
+/// (e.g. workflow/repo allowlist refusal) for the audit middleware.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditDenialDetail(pub String);
+
+/// Enforce token-signed `allowed_workflows` and `allowed_repos` constraints at
+/// execution admission (fail-closed).
+pub(crate) fn enforce_admission_constraints(
+    token: Option<&VerifiedApiToken>,
+    workflow_name: &str,
+    target_repo: Option<&str>,
+) -> Result<(), String> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    if let Some(allowed_workflows) = token.allowed_workflows.as_deref()
+        && !allowed_workflows
+            .iter()
+            .any(|name| name.as_str() == workflow_name)
+    {
+        return Err(format!(
+            "workflow {workflow_name:?} is not permitted by token allowed_workflows"
+        ));
+    }
+    if let Some(allowed_repos) = token.allowed_repos.as_deref() {
+        let Some(repo) = target_repo.filter(|r| !r.trim().is_empty()) else {
+            return Err(
+                "token restricts allowed_repos, but no target repository is configured on this node"
+                    .to_owned(),
+            );
+        };
+        if !allowed_repos.iter().any(|allowed| allowed.as_str() == repo) {
+            return Err(format!(
+                "repository {repo:?} is not permitted by token allowed_repos"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build a `403 Forbidden` response for an admission-policy refusal, tagged
+/// with [`AuditDenialDetail`] so the audit middleware persists the refusal cause.
+pub(crate) fn forbidden_policy(reason: String) -> Response {
+    let mut resp = (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "forbidden",
+            "reason": reason,
+        })),
+    )
+        .into_response();
+    resp.extensions_mut().insert(AuditDenialDetail(reason));
+    resp
+}
+
 /// The disabled-auth (loopback-only) path's principal layer: attach
 /// `UnauthenticatedLoopback`, which states that no identity was proved.
 pub async fn loopback_principal(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(ApiPrincipal(
         kata_types::approval::ApprovalPrincipal::UnauthenticatedLoopback,
     ));
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let target_id = resp
+        .extensions()
+        .get::<AuditTargetId>()
+        .map(|t| t.0.clone());
+    let denial = resp
+        .extensions()
+        .get::<AuditDenialDetail>()
+        .map(|d| d.0.clone());
+    let decision = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        "deny"
+    } else {
+        "allow"
+    };
+    let detail = denial.unwrap_or_else(|| format!("status {}", status.as_u16()));
+    resp.extensions_mut().insert(AuditMetadata {
+        principal: "loopback".to_owned(),
+        scope: "loopback".to_owned(),
+        decision: decision.to_owned(),
+        detail,
+        target_id,
+    });
+    resp
 }
 
 /// Authentication state captured by the protected-route middleware: the
@@ -158,16 +266,51 @@ pub async fn auth_middleware(
     // Authorize: the authenticated scope must sit at or above the route's
     // required scope on the ladder.
     if !token.scope.permits(required) {
-        return forbidden(required, token.scope);
+        return forbidden_scope(&token.issued_for, required, token.scope);
     }
 
-    // The label the SIGNATURE binds — proved, not claimed — is the request's principal.
+    let principal_name = token.issued_for.to_string();
+    let scope_name = token.scope.as_str().to_owned();
+
+    // The label and constraints the SIGNATURE binds — proved, not claimed —
+    // travel on request extensions into handlers.
     req.extensions_mut().insert(ApiPrincipal(
         kata_types::approval::ApprovalPrincipal::Token {
-            issued_for: token.issued_for.to_string(),
+            issued_for: principal_name.clone(),
         },
     ));
-    next.run(req).await
+    req.extensions_mut().insert(VerifiedApiToken {
+        scope: token.scope,
+        issued_for: token.issued_for,
+        allowed_repos: token.allowed_repos,
+        allowed_workflows: token.allowed_workflows,
+        spend_cap_micros: token.spend_cap_micros,
+    });
+
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let target_id = resp
+        .extensions()
+        .get::<AuditTargetId>()
+        .map(|t| t.0.clone());
+    let denial = resp
+        .extensions()
+        .get::<AuditDenialDetail>()
+        .map(|d| d.0.clone());
+    let decision = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        "deny"
+    } else {
+        "allow"
+    };
+    let detail = denial.unwrap_or_else(|| format!("status {}", status.as_u16()));
+    resp.extensions_mut().insert(AuditMetadata {
+        principal: principal_name,
+        scope: scope_name,
+        decision: decision.to_owned(),
+        detail,
+        target_id,
+    });
+    resp
 }
 
 /// Classify a matched route into the [`ApiScope`] required to reach it.
@@ -176,19 +319,18 @@ pub async fn auth_middleware(
 /// (execution ids, agent names) never influence the decision. The unified
 /// `POST /api/v1/ops/{operation}` route is special-cased: its required scope is
 /// read from the concrete operation name in `uri_path` via
-/// [`operation_required_scope`], so `/ops/approve` demands `Approve` while
-/// `/ops/run` needs only `Operate`.
+/// [`operation_required_scope`].
 ///
 /// **Fail-closed**: any protected route not matched below — including a route
 /// with no `MatchedPath` (`matched == None`) — defaults to [`ApiScope::Admin`].
 /// A newly-added protected route is therefore unreachable until it is classified
-/// here, never silently reachable at `Operate`.
+/// here, never silently reachable at a lower tier.
 fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> ApiScope {
     let Some(matched) = matched else {
         return ApiScope::Admin;
     };
     match (method, matched) {
-        // --- OPERATE: reads + workload-driving mutations ------------------
+        // --- VIEWER: read-only GET endpoints (excluding /api/v1/audit) ----
         (
             &Method::GET,
             "/api/v1/executions"
@@ -209,8 +351,10 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/workers"
             | "/api/v1/workspace"
             | "/api/v1/triggers",
-        )
-        | (
+        ) => ApiScope::Viewer,
+
+        // --- SUBMITTER: workload-driving mutations ------------------------
+        (
             &Method::POST,
             "/api/v1/executions"
             | "/api/v1/executions/{id}/cancel"
@@ -219,9 +363,9 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/executions/{id}/external-inputs"
             | "/api/v1/agents/run"
             | "/api/v1/memory",
-        ) => ApiScope::Operate,
+        ) => ApiScope::Submitter,
 
-        // --- APPROVE: human-gate mutations (all POST) ---------------------
+        // --- OPERATOR: human-gate & lifecycle-authority mutations ---------
         (
             &Method::POST,
             "/api/v1/executions/{id}/approve"
@@ -229,22 +373,15 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/executions/{id}/promote"
             | "/api/v1/executions/{id}/park"
             | "/api/v1/executions/{id}/human-request-answer"
-            // Applying / finalizing a factory-controller decision commits a
-            // gate-resolving mutation, so it lives at Approve alongside promote.
             | "/api/v1/executions/{id}/factory/apply"
             | "/api/v1/executions/{id}/factory/finalize",
-        ) => ApiScope::Approve,
+        ) => ApiScope::Operator,
 
-        // --- ADMIN: trigger registration ----------------------------------
-        // A trigger admits workflows on an outside party's say-so (a GitHub
-        // delivery, a cron slot) with no further token, so registering or
-        // removing one is Admin. Named explicitly, though the fail-closed arm
-        // below would answer the same. `POST /api/v1/webhooks/github` never
-        // reaches this middleware: it is mounted public and authenticated by its
-        // HMAC-SHA256 signature (`crate::webhooks::github::verify_signature`).
-        (&Method::POST, "/api/v1/triggers") | (&Method::DELETE, "/api/v1/triggers/{id}") => {
-            ApiScope::Admin
-        }
+        // --- ADMIN: trigger mutations and durable audit log reads ---------
+        #[allow(clippy::match_same_arms)]
+        (&Method::GET, "/api/v1/audit")
+        | (&Method::POST, "/api/v1/triggers")
+        | (&Method::DELETE, "/api/v1/triggers/{id}") => ApiScope::Admin,
 
         // --- Unified operation route: scope is per-operation --------------
         (&Method::POST, "/api/v1/ops/{operation}") => ops_required_scope(uri_path),
@@ -311,15 +448,23 @@ fn parse_verifying_key(hex_str: &str, source: String) -> KataResult<VerifyingKey
 }
 
 fn unauthorized(reason: &str) -> Response {
-    (
+    let mut resp = (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "unauthorized", "reason": reason })),
     )
-        .into_response()
+        .into_response();
+    resp.extensions_mut().insert(AuditMetadata {
+        principal: "anonymous".to_owned(),
+        scope: "none".to_owned(),
+        decision: "deny".to_owned(),
+        detail: reason.to_owned(),
+        target_id: None,
+    });
+    resp
 }
 
-fn forbidden(required: ApiScope, held: ApiScope) -> Response {
-    (
+fn forbidden_scope(principal: &str, required: ApiScope, held: ApiScope) -> Response {
+    let mut resp = (
         StatusCode::FORBIDDEN,
         Json(json!({
             "error": "forbidden",
@@ -328,7 +473,19 @@ fn forbidden(required: ApiScope, held: ApiScope) -> Response {
             "token_scope": held,
         })),
     )
-        .into_response()
+        .into_response();
+    resp.extensions_mut().insert(AuditMetadata {
+        principal: principal.to_owned(),
+        scope: held.as_str().to_owned(),
+        decision: "deny".to_owned(),
+        detail: format!(
+            "insufficient token scope: required {}, held {}",
+            required.as_str(),
+            held.as_str()
+        ),
+        target_id: None,
+    });
+    resp
 }
 
 #[cfg(test)]
@@ -337,12 +494,10 @@ mod tests {
 
     #[test]
     fn unclassified_route_fails_closed_to_admin() {
-        // No MatchedPath ⇒ Admin.
         assert_eq!(
             required_scope(&Method::GET, None, "/whatever"),
             ApiScope::Admin
         );
-        // A matched-but-unlisted protected route ⇒ Admin.
         assert_eq!(
             required_scope(
                 &Method::DELETE,
@@ -355,13 +510,14 @@ mod tests {
 
     #[test]
     fn operate_routes_classify_as_operate() {
+        // Read-only routes require Viewer.
         assert_eq!(
             required_scope(
                 &Method::GET,
                 Some("/api/v1/executions"),
                 "/api/v1/executions"
             ),
-            ApiScope::Operate
+            ApiScope::Viewer
         );
         for tmpl in [
             "/api/v1/executions/{id}/graph",
@@ -370,8 +526,8 @@ mod tests {
         ] {
             assert_eq!(
                 required_scope(&Method::GET, Some(tmpl), "/api/v1/executions/01H/x"),
-                ApiScope::Operate,
-                "{tmpl} must require Operate"
+                ApiScope::Viewer,
+                "{tmpl} must require Viewer"
             );
         }
         // Removed server-side workflow discovery route fails closed to Admin.
@@ -379,13 +535,19 @@ mod tests {
             required_scope(&Method::GET, Some("/api/v1/workflows"), "/api/v1/workflows"),
             ApiScope::Admin
         );
+        // Audit log reads require Admin.
+        assert_eq!(
+            required_scope(&Method::GET, Some("/api/v1/audit"), "/api/v1/audit"),
+            ApiScope::Admin
+        );
+        // Workload-driving mutations require Submitter.
         assert_eq!(
             required_scope(
                 &Method::POST,
                 Some("/api/v1/executions"),
                 "/api/v1/executions"
             ),
-            ApiScope::Operate
+            ApiScope::Submitter
         );
         assert_eq!(
             required_scope(
@@ -393,7 +555,7 @@ mod tests {
                 Some("/api/v1/executions/{id}/external-inputs"),
                 "/api/v1/executions/01H/external-inputs"
             ),
-            ApiScope::Operate
+            ApiScope::Submitter
         );
         for tmpl in [
             "/api/v1/executions/{id}/cancel",
@@ -402,8 +564,8 @@ mod tests {
         ] {
             assert_eq!(
                 required_scope(&Method::POST, Some(tmpl), "/api/v1/executions/01H/x"),
-                ApiScope::Operate,
-                "{tmpl} must require Operate"
+                ApiScope::Submitter,
+                "{tmpl} must require Submitter"
             );
         }
     }
@@ -416,17 +578,17 @@ mod tests {
             "/api/v1/executions/{id}/promote",
             "/api/v1/executions/{id}/park",
             "/api/v1/executions/{id}/human-request-answer",
+            "/api/v1/executions/{id}/factory/apply",
+            "/api/v1/executions/{id}/factory/finalize",
         ] {
             assert_eq!(
                 required_scope(&Method::POST, Some(tmpl), "/api/v1/executions/01H/x"),
-                ApiScope::Approve,
-                "{tmpl} must require Approve"
+                ApiScope::Operator,
+                "{tmpl} must require Operator"
             );
         }
     }
 
-    /// Fail closed: a protected route nothing above classifies — and a request
-    /// with no matched route at all — requires `Admin`.
     #[test]
     fn an_unclassified_route_classifies_as_admin() {
         assert_eq!(
@@ -447,7 +609,7 @@ mod tests {
     fn trigger_routes_read_at_operate_and_mutate_at_admin() {
         assert_eq!(
             required_scope(&Method::GET, Some("/api/v1/triggers"), "/api/v1/triggers"),
-            ApiScope::Operate
+            ApiScope::Viewer
         );
         assert_eq!(
             required_scope(&Method::POST, Some("/api/v1/triggers"), "/api/v1/triggers"),
@@ -466,30 +628,29 @@ mod tests {
     #[test]
     fn ops_route_scope_is_per_operation() {
         let tmpl = Some("/api/v1/ops/{operation}");
-        // Operate-class operations.
         for op in [
-            "run",
             "observe",
             "check",
             "author",
             "list",
             "wait",
-            "pause",
-            "resume",
-            "cancel",
             "stage_output",
             "candidate_diff",
             "cluster_status",
         ] {
             assert_eq!(
                 required_scope(&Method::POST, tmpl, &format!("/api/v1/ops/{op}")),
-                ApiScope::Operate,
-                "/ops/{op} must require Operate"
+                ApiScope::Viewer,
+                "/ops/{op} must require Viewer"
             );
         }
-        // Approve-class operations funnel through the SAME route yet demand
-        // Approve — closing the hole where an Operate token could POST
-        // /ops/approve to resolve its own gate.
+        for op in ["run", "pause", "resume", "cancel"] {
+            assert_eq!(
+                required_scope(&Method::POST, tmpl, &format!("/api/v1/ops/{op}")),
+                ApiScope::Submitter,
+                "/ops/{op} must require Submitter"
+            );
+        }
         for op in [
             "approve",
             "reject",
@@ -499,14 +660,42 @@ mod tests {
         ] {
             assert_eq!(
                 required_scope(&Method::POST, tmpl, &format!("/api/v1/ops/{op}")),
-                ApiScope::Approve,
-                "/ops/{op} must require Approve"
+                ApiScope::Operator,
+                "/ops/{op} must require Operator"
             );
         }
-        // Unknown operation fails closed.
         assert_eq!(
             required_scope(&Method::POST, tmpl, "/api/v1/ops/bogus"),
             ApiScope::Admin
+        );
+    }
+
+    #[test]
+    fn admission_constraints_enforce_workflow_and_repo_allowlists_fail_closed() {
+        let token = VerifiedApiToken {
+            scope: ApiScope::Submitter,
+            issued_for: SmolStr::new("ci-bot"),
+            allowed_repos: Some(vec![SmolStr::new("org/allowed")]),
+            allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+            spend_cap_micros: Some(1_000_000),
+        };
+        assert!(
+            enforce_admission_constraints(Some(&token), "ci-gate", Some("org/allowed")).is_ok()
+        );
+        assert!(
+            enforce_admission_constraints(Some(&token), "deploy", Some("org/allowed"))
+                .unwrap_err()
+                .contains("allowed_workflows")
+        );
+        assert!(
+            enforce_admission_constraints(Some(&token), "ci-gate", Some("org/other"))
+                .unwrap_err()
+                .contains("allowed_repos")
+        );
+        assert!(
+            enforce_admission_constraints(Some(&token), "ci-gate", None)
+                .unwrap_err()
+                .contains("allowed_repos")
         );
     }
 }

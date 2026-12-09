@@ -19,6 +19,7 @@ export {
   type ExecutionDiffOptions,
   type ExecutionTimelineOptions,
   type KataClientOptions,
+  type ListAuditOptions,
   type ListExecutionsOptions,
   type StreamEventsOptions,
   type SubmitWorkflowOptions,

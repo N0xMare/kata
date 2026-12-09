@@ -451,6 +451,7 @@ workflow(
             node_id: "sdk-parity-node".to_owned(),
             node_public_key_hex: "00".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-default".to_owned(),
             protocol: "anthropic_messages".to_owned(),
             login_mode: "api_key".to_owned(),
             scopes: vec![GatewayScopeSpec {
@@ -522,14 +523,14 @@ workflow(
     let issued_at = chrono::Utc::now() - chrono::Duration::minutes(5);
     let approve_token = encode_api_token(&mint_api_token(
         &signing_key,
-        ApiScope::Approve,
+        ApiScope::Operator,
         "sdk-e2e-operator",
         issued_at,
         None,
     ));
     let operate_token = encode_api_token(&mint_api_token(
         &signing_key,
-        ApiScope::Operate,
+        ApiScope::Submitter,
         "sdk-e2e-agent",
         issued_at,
         None,

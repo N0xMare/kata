@@ -233,7 +233,7 @@ async fn a_signed_token_approval_records_the_tokens_issued_for_label() {
         .into_router();
     let token = mint_api_token(
         &home_key(),
-        ApiScope::Approve,
+        ApiScope::Operator,
         "gate-operator",
         chrono::Utc::now() - chrono::Duration::hours(1),
         None,
@@ -665,11 +665,11 @@ async fn an_outstanding_stop(gate: &Gate) -> i64 {
     lease_epoch
 }
 
-/// An Approve token whose signature binds `issued_for`, in its bearer wire form.
+/// An Operator token whose signature binds `issued_for`, in its bearer wire form.
 fn approve_token_for(issued_for: &str) -> String {
     encode_api_token(&mint_api_token(
         &home_key(),
-        ApiScope::Approve,
+        ApiScope::Operator,
         issued_for,
         chrono::Utc::now() - chrono::Duration::hours(1),
         None,

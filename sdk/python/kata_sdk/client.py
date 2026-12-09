@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode, urlparse
 from .bundle import build_source_bundle
 from .types import (
     ApproveExecutionResponse,
+    AuditEntry,
     CancelExecutionResponse,
     CheckOpEnvelope,
     CheckResponse,
@@ -416,6 +417,30 @@ class KataClient:
         """`GET /api/v1/approvals`."""
         items = self._request_json("GET", "/approvals")
         return [PendingApproval.from_dict(item) for item in items]
+
+    def list_audit(
+        self,
+        *,
+        principal: str | None = None,
+        method: str | None = None,
+        since_ms: int | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> list[AuditEntry]:
+        """`GET /api/v1/audit` (requires `Admin` scope)."""
+        query: dict[str, str] = {}
+        if principal is not None:
+            query["principal"] = principal
+        if method is not None:
+            query["method"] = method
+        if since_ms is not None:
+            query["since_ms"] = str(since_ms)
+        if limit is not None:
+            query["limit"] = str(limit)
+        if offset is not None:
+            query["offset"] = str(offset)
+        items = self._request_json("GET", "/audit", query=query or None)
+        return [AuditEntry.from_dict(item) for item in items]
 
     def approve(self, execution_id: str, assignment_id: str) -> ApproveExecutionResponse:
         """`POST /api/v1/executions/{id}/approve`."""

@@ -50,7 +50,7 @@ async fn admit(state: &AppState, rule: &ValidatedTrigger, params: Map<String, Va
         "params": params,
         "target": rule.rule.target,
     });
-    let response = crate::rest::workflows::create_execution(State(state.clone()), Json(body))
+    let response = crate::rest::workflows::create_execution(State(state.clone()), None, Json(body))
         .await
         .into_response();
     let status = response.status();

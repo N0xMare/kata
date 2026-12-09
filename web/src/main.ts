@@ -1,5 +1,6 @@
 import {
   KataApiClient,
+  type AuditEntry,
   type CockpitTimelineEvent,
   type ExecutionDiffResponse,
   type ExecutionEscrowSummary,
@@ -18,6 +19,7 @@ import {
   formatTokens,
   formatUsd,
   mergeTimelineEvents,
+  parseApiTokenClaims,
   parseUnifiedDiff,
   renderDiffLinesSafe,
   resolveInitialConnection,
@@ -30,7 +32,7 @@ import { buildGraphSvgElement, fmtDuration } from "./graph";
 const STORAGE_URL_KEY = "kata.web.apiUrl";
 const STORAGE_TOKEN_KEY = "kata.web.token";
 
-type InspectorTab = "timeline" | "diff" | "stage" | "escrow";
+type InspectorTab = "timeline" | "diff" | "stage" | "escrow" | "audit";
 
 interface AppModel {
   apiUrl: string;
@@ -52,6 +54,9 @@ interface AppModel {
   diff: ExecutionDiffResponse | null;
   diffLoading: boolean;
   stageOutput: string | null;
+  auditEntries: AuditEntry[];
+  auditError: string | null;
+  auditLoading: boolean;
   stream: CockpitStreamState;
   zoom: number;
   error: string | null;
@@ -85,6 +90,9 @@ const model: AppModel = {
   diff: null,
   diffLoading: false,
   stageOutput: null,
+  auditEntries: [],
+  auditError: null,
+  auditLoading: false,
   stream: createCockpitStreamState(),
   zoom: 1,
   error: null,
@@ -103,6 +111,7 @@ let hasConnected = false;
 interface ShellRefs {
   brandDot: HTMLSpanElement;
   sseLabel: HTMLSpanElement;
+  principalBadge: HTMLSpanElement;
   urlInput: HTMLInputElement;
   tokenInput: HTMLInputElement;
   statsStrip: HTMLElement;
@@ -369,6 +378,27 @@ function reconnect(): void {
   model.stream = createCockpitStreamState();
   bindSseStream(model.selectedExecId);
   void refreshCluster();
+  if (model.activeTab === "audit") {
+    void loadAuditEntries();
+  }
+}
+
+async function loadAuditEntries(): Promise<void> {
+  model.auditLoading = true;
+  model.auditError = null;
+  if (model.activeTab === "audit") renderInspectorBody();
+  try {
+    model.auditEntries = await client.listAudit({ limit: 100 });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    model.auditEntries = [];
+    model.auditError = msg.startsWith("HTTP 403")
+      ? "Admin scope required to inspect the durable audit log."
+      : msg;
+  } finally {
+    model.auditLoading = false;
+    if (model.activeTab === "audit") renderInspectorBody();
+  }
 }
 
 async function runAction(
@@ -399,7 +429,15 @@ function mountShell(): ShellRefs | null {
 
   const brandDot = el("span", { className: "brand-dot disconnected", title: "SSE disconnected" });
   const sseLabel = el("span", { className: "run-meta", text: "SSE: disconnected" });
-  const brand = el("div", { className: "brand" }, brandDot, el("span", { text: "kata cockpit" }), sseLabel);
+  const principalBadge = el("span", { className: "badge pending", text: "local" });
+  const brand = el(
+    "div",
+    { className: "brand" },
+    brandDot,
+    el("span", { text: "kata cockpit" }),
+    sseLabel,
+    principalBadge,
+  );
 
   const urlInput = el("input", { type: "text" });
   urlInput.id = "api-url";
@@ -417,6 +455,7 @@ function mountShell(): ShellRefs | null {
   tokenInput.size = 22;
   tokenInput.addEventListener("input", () => {
     model.token = tokenInput.value;
+    renderTopbarStatus();
   });
 
   const connectBtn = el("button", { className: "btn primary", type: "submit", text: "Connect" });
@@ -467,6 +506,7 @@ function mountShell(): ShellRefs | null {
   return {
     brandDot,
     sseLabel,
+    principalBadge,
     urlInput,
     tokenInput,
     statsStrip,
@@ -487,6 +527,20 @@ function renderTopbarStatus(): void {
   shell.brandDot.className = `brand-dot ${model.sseState}`;
   shell.brandDot.title = `SSE ${model.sseState}`;
   shell.sseLabel.textContent = `SSE: ${model.sseState}`;
+  const claims = parseApiTokenClaims(model.token);
+  const tone =
+    claims.scope === "admin"
+      ? "paused"
+      : claims.scope === "operator"
+        ? "completed"
+        : claims.scope === "submitter"
+          ? "running"
+          : "pending";
+  shell.principalBadge.className = `badge ${tone}`;
+  shell.principalBadge.textContent = claims.label;
+  shell.principalBadge.title = claims.spendCapUsd
+    ? `Principal ${claims.principal} · spend cap ${claims.spendCapUsd}`
+    : `Principal ${claims.principal}`;
 }
 
 function renderStatsStrip(): void {
@@ -924,6 +978,7 @@ function renderInspectorTabs(): void {
     { id: "diff", label: diffCount > 0 ? `Diff (${diffCount})` : "Diff" },
     { id: "stage", label: model.selectedStage ? `Stage · ${model.selectedStage}` : "Overview" },
     { id: "escrow", label: "Escrow" },
+    { id: "audit", label: "Audit" },
   ];
 
   shell.inspectorTabs.replaceChildren(
@@ -936,6 +991,9 @@ function renderInspectorTabs(): void {
           model.activeTab = t.id;
           renderInspectorTabs();
           renderInspectorBody();
+          if (t.id === "audit" && hasConnected) {
+            void loadAuditEntries();
+          }
         },
       }),
     ),
@@ -1431,6 +1489,58 @@ function renderEscrowTab(container: HTMLElement): void {
   }
 }
 
+function renderAuditTab(container: HTMLElement): void {
+  container.append(
+    el(
+      "div",
+      { className: "run-row" },
+      el("span", { className: "section-head", text: `Audit Log (${model.auditEntries.length})` }),
+      el("button", {
+        className: "chip",
+        type: "button",
+        text: model.auditLoading ? "Loading…" : "Refresh",
+        disabled: model.auditLoading,
+        onClick: () => void loadAuditEntries(),
+      }),
+    ),
+  );
+  if (model.auditError) {
+    container.append(el("div", { className: "warn-banner", text: model.auditError }));
+    return;
+  }
+  if (model.auditEntries.length === 0) {
+    container.append(
+      el("div", {
+        className: "empty-state",
+        text: hasConnected ? "No audit entries recorded." : "Connect with an Admin token to view audit entries.",
+      }),
+    );
+    return;
+  }
+  const list = el("div", { className: "escrow-list" });
+  for (const row of model.auditEntries) {
+    const tone = row.decision === "deny" || row.status_code >= 400 ? "failed" : "completed";
+    list.append(
+      el(
+        "div",
+        { className: "escrow-card" },
+        el(
+          "div",
+          { className: "run-row" },
+          el("strong", { text: `${row.method} ${row.route_template}` }),
+          el("span", { className: `badge ${tone}`, text: `${row.status_code} ${row.decision}` }),
+        ),
+        el("div", {
+          className: "run-meta",
+          text: `${fmtClock(row.at_ms)} · ${row.principal} (${row.scope})${row.target_id ? ` · ${row.target_id}` : ""}`,
+        }),
+        row.detail ? el("div", { className: "run-meta", text: row.detail }) : null,
+      ),
+    );
+  }
+  container.append(list);
+}
+
 function renderInspectorBody(): void {
   if (!shell) return;
   const prevScroll = shell.inspectorBody.scrollTop;
@@ -1443,6 +1553,8 @@ function renderInspectorBody(): void {
     renderDiffTab(wrapper);
   } else if (model.activeTab === "stage") {
     renderStageOrOverviewTab(wrapper);
+  } else if (model.activeTab === "audit") {
+    renderAuditTab(wrapper);
   } else {
     renderEscrowTab(wrapper);
   }

@@ -34,10 +34,10 @@ fn bearer(scope: ApiScope) -> String {
     format!("Bearer {}", encode_api_token(&token))
 }
 
-/// A valid `Bearer` header at [`ApiScope::Operate`] — the scope every
+/// A valid `Bearer` header at [`ApiScope::Submitter`] — the scope every
 /// authenticated route test in this module exercises (reads, submit/run).
 fn operate_bearer() -> String {
-    bearer(ApiScope::Operate)
+    bearer(ApiScope::Submitter)
 }
 
 /// The hex-encoded ed25519 public verifying key matching [`test_signing_key`].

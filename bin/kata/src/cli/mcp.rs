@@ -4,9 +4,9 @@
 //! diagnostics go to stderr) and handles up to `MAX_IN_FLIGHT_REQUESTS` (64)
 //! requests concurrently so blocking `wait` calls never starve concurrent
 //! `observe`/`cluster_status`/`pause`/`cancel` calls. Enforces the ADR 0004
-//! OPERATE-only capability ceiling (`Author`, `Check`, `Run`, `Observe`,
+//! SUBMITTER-only capability ceiling (`Author`, `Check`, `Run`, `Observe`,
 //! `List`, `Wait`, `Pause`, `Resume`, `Cancel`, `StageOutput`, `CandidateDiff`,
-//! `ClusterStatus` — APPROVE-scoped human-gate mutations, `promote`,
+//! `ClusterStatus` — OPERATOR-scoped human-gate mutations, `promote`,
 //! `discharge_stop`, and `forge_reconcile` are absent from `tools/list` and
 //! refused on `tools/call`).
 
@@ -45,36 +45,35 @@ const fn operation_required_scope(op: Operation) -> ApiScope {
     match op {
         Operation::Author
         | Operation::Check
-        | Operation::Run
         | Operation::Observe
         | Operation::List
         | Operation::Wait
-        | Operation::Pause
-        | Operation::Resume
-        | Operation::Cancel
         | Operation::StageOutput
         | Operation::CandidateDiff
-        | Operation::ClusterStatus => ApiScope::Operate,
+        | Operation::ClusterStatus => ApiScope::Viewer,
+        Operation::Run | Operation::Pause | Operation::Resume | Operation::Cancel => {
+            ApiScope::Submitter
+        }
         Operation::Approve
         | Operation::Reject
         | Operation::Promote
         | Operation::DischargeStop
-        | Operation::ForgeReconcile => ApiScope::Approve,
+        | Operation::ForgeReconcile => ApiScope::Operator,
     }
 }
 
-/// Whether the thin OPERATE-only MCP surface permits `op`.
+/// Whether the thin SUBMITTER-ceiling MCP surface permits `op`.
 #[must_use]
 pub const fn surface_permits(op: Operation) -> bool {
     scope_ceiling::permits(op)
 }
 
-/// Type-witness OPERATE-only ceiling: no dispatch arm can be reached without
-/// passing [`OperatePermitted::check`].
+/// Type-witness SUBMITTER-ceiling: no dispatch arm can be reached without
+/// passing [`SubmitterPermitted::check`].
 mod scope_ceiling {
     use super::{ApiScope, OpError, Operation, operation_required_scope};
 
-    pub const SURFACE_CEILING: ApiScope = ApiScope::Operate;
+    pub const SURFACE_CEILING: ApiScope = ApiScope::Submitter;
 
     #[must_use]
     pub const fn permits(op: Operation) -> bool {
@@ -82,16 +81,17 @@ mod scope_ceiling {
     }
 
     #[derive(Clone, Copy)]
-    pub struct OperatePermitted(Operation);
+    pub struct SubmitterPermitted(Operation);
 
-    impl OperatePermitted {
+    impl SubmitterPermitted {
         pub fn check(op: Operation) -> Result<Self, OpError> {
             if !permits(op) {
                 let required = operation_required_scope(op);
                 return Err(OpError::usage(format!(
                     "operation `{op}` requires {required:?} scope; the `kata mcp` agent \
-                     surface is OPERATE-only and cannot drive human-gate mutations. Resolve \
-                     gates from the operator CLI/API with an approve-scoped token."
+                     surface is capped at Submitter scope and cannot drive human-gate \
+                     mutations. Resolve gates from the operator CLI/API with an \
+                     operator-scoped token."
                 )));
             }
             Ok(Self(op))
@@ -112,7 +112,7 @@ pub enum ThinMcpBinding {
 
 impl ThinMcpBinding {
     pub async fn invoke(&self, op: Operation, arguments: Value) -> Result<Value, OpError> {
-        let permitted = scope_ceiling::OperatePermitted::check(op)?;
+        let permitted = scope_ceiling::SubmitterPermitted::check(op)?;
         match self {
             Self::LocalOnly => invoke_local(permitted.op(), arguments),
             Self::Remote(client) => invoke_remote(client, permitted.op(), arguments).await,
@@ -793,7 +793,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            text.contains("OPERATE-only"),
+            text.contains("capped at Submitter scope"),
             "expected ceiling error: {text}"
         );
 

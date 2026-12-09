@@ -530,3 +530,52 @@ export function resolveInitialConnection(
     autoConnect: false,
   };
 }
+
+export interface TokenPrincipalBadge {
+  principal: string;
+  scope: "viewer" | "submitter" | "operator" | "admin" | null;
+  label: string;
+  spendCapUsd: string | null;
+}
+
+const VALID_SCOPES = new Set(["viewer", "submitter", "operator", "admin"]);
+
+/**
+ * Decode display claims (`issued_for`, `scope`, optional `spend_cap_micros`)
+ * from an opaque kata base64url API bearer token for UI orientation only.
+ * Cryptographic verification always happens server-side.
+ */
+export function parseApiTokenClaims(rawToken: string | null | undefined): TokenPrincipalBadge {
+  const trimmed = (rawToken ?? "").trim();
+  if (!trimmed) {
+    return { principal: "local", scope: null, label: "local", spendCapUsd: null };
+  }
+  try {
+    const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+      issued_for?: unknown;
+      scope?: unknown;
+      spend_cap_micros?: unknown;
+    };
+    const principal =
+      typeof parsed.issued_for === "string" && parsed.issued_for.trim()
+        ? parsed.issued_for.trim()
+        : "token";
+    const scope =
+      typeof parsed.scope === "string" && VALID_SCOPES.has(parsed.scope)
+        ? (parsed.scope as TokenPrincipalBadge["scope"])
+        : null;
+    const spendCapUsd =
+      typeof parsed.spend_cap_micros === "number" && Number.isFinite(parsed.spend_cap_micros)
+        ? formatUsd(parsed.spend_cap_micros)
+        : null;
+    const label = scope ? `${principal} · ${scope}` : principal;
+    return { principal, scope, label, spendCapUsd };
+  } catch {
+    return { principal: "token", scope: null, label: "token", spendCapUsd: null };
+  }
+}

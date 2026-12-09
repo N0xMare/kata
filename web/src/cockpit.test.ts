@@ -15,6 +15,7 @@ import {
   formatUsd,
   MAX_LIVE_EVENTS,
   mergeTimelineEvents,
+  parseApiTokenClaims,
   parseUnifiedDiff,
   renderDiffLinesSafe,
   resolveInitialConnection,
@@ -555,5 +556,39 @@ describe("first-load browser hygiene and ?api= connection security", () => {
     const srcDir = dirname(fileURLToPath(import.meta.url));
     const mainTs = readFileSync(join(srcDir, "main.ts"), "utf8");
     assert.match(mainTs, /if\s*\(\s*initialConn\.autoConnect\s*\)\s*\{\s*reconnect\(\);/);
+  });
+
+  it("decodes principal, scope, and spend cap from v2 API tokens safely", () => {
+    assert.deepEqual(parseApiTokenClaims(""), {
+      principal: "local",
+      scope: null,
+      label: "local",
+      spendCapUsd: null,
+    });
+
+    const payload = JSON.stringify({
+      scope: "submitter",
+      issued_for: "alice",
+      spend_cap_micros: 2_500_000,
+    });
+    const encoded = Buffer.from(payload, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    assert.deepEqual(parseApiTokenClaims(encoded), {
+      principal: "alice",
+      scope: "submitter",
+      label: "alice · submitter",
+      spendCapUsd: "$2.5000",
+    });
+
+    // Malformed tokens never throw or echo raw token bytes.
+    assert.deepEqual(parseApiTokenClaims("not-valid-base64!!!"), {
+      principal: "token",
+      scope: null,
+      label: "token",
+      spendCapUsd: null,
+    });
   });
 });

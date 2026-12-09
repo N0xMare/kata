@@ -15,10 +15,12 @@
 //!
 //! * [`system`]     — `GET /api/v1/system/status` payload.
 
+pub mod audit;
 pub mod cockpit;
 pub mod system;
 
 pub use crate::error::DiagnosticContextValue;
+pub use audit::{AuditEntry, AuditQuery};
 pub use cockpit::{
     CockpitTimelineEvent, EscrowScopeSnapshot, EscrowSliceSnapshot, ExecutionDiffResponse,
     ExecutionEscrowSummary, ExecutionGraph, ExecutionTimelineResponse, GraphEdge, GraphLoop,

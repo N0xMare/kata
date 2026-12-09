@@ -85,6 +85,89 @@ struct Cli {
     command: Command,
 }
 
+/// Shared Model Gateway routing and control-plane auth CLI/env flags for
+/// `kata-control serve` and `kata-control node revoke`.
+#[derive(Debug, Clone, Args)]
+#[allow(clippy::struct_field_names)]
+struct GatewayRouteArgs {
+    /// Default Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
+    #[arg(long, env = "KATA_GATEWAY_URL")]
+    gateway_url: Option<String>,
+
+    /// Optional Model Gateway URL dedicated to `api_key` slices (overrides `--gateway-url`).
+    #[arg(long, env = "KATA_GATEWAY_URL_API_KEY")]
+    gateway_url_api_key: Option<String>,
+
+    /// Optional Model Gateway URL shorthand for all OAuth subscription modes
+    /// (`claude_oauth`, `chat_gpt_oauth`, `google_oauth`).
+    #[arg(long, env = "KATA_GATEWAY_URL_OAUTH")]
+    gateway_url_oauth: Option<String>,
+
+    /// Optional Model Gateway URL specifically for `claude_oauth` slices
+    /// (overrides `--gateway-url-oauth`).
+    #[arg(long, env = "KATA_GATEWAY_URL_CLAUDE_OAUTH")]
+    gateway_url_claude_oauth: Option<String>,
+
+    /// Optional Model Gateway URL specifically for `chat_gpt_oauth` slices
+    /// (overrides `--gateway-url-oauth`).
+    #[arg(long, env = "KATA_GATEWAY_URL_CHATGPT_OAUTH")]
+    gateway_url_chatgpt_oauth: Option<String>,
+
+    /// Optional Model Gateway URL specifically for `google_oauth` slices
+    /// (overrides `--gateway-url-oauth`).
+    #[arg(long, env = "KATA_GATEWAY_URL_GOOGLE_OAUTH")]
+    gateway_url_google_oauth: Option<String>,
+
+    /// Control-plane bearer token for `--gateway-url` / `--gateway-url-api-key`
+    /// (and fallback for OAuth routes when `--gateway-control-token-oauth*` is unset).
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
+    gateway_control_token: String,
+
+    /// Optional owner-only (`0600`) file holding the control-plane bearer token
+    /// for OAuth Model Gateway routes (`--gateway-url-oauth` / `--gateway-url-*-oauth`).
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN_OAUTH_FILE")]
+    gateway_control_token_oauth_file: Option<PathBuf>,
+
+    /// Optional inline control-plane bearer token for OAuth Model Gateway routes
+    /// (alternative to `--gateway-control-token-oauth-file`).
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN_OAUTH")]
+    gateway_control_token_oauth: Option<String>,
+
+    /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
+    /// when a Model Gateway sits behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
+    gateway_cf_access_client_id: Option<String>,
+
+    /// Optional owner-only (`0600`) file holding the Cloudflare Access Service Token
+    /// client secret (`CF-Access-Client-Secret`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
+    gateway_cf_access_client_secret_file: Option<PathBuf>,
+
+    /// Optional inline Cloudflare Access Service Token client secret (alternative
+    /// to `--gateway-cf-access-client-secret-file` for `kata-control`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET")]
+    gateway_cf_access_client_secret: Option<String>,
+
+    /// Omit Cloudflare Access headers on OAuth Model Gateway endpoints
+    /// (`--gateway-url-oauth`, `--gateway-url-*-oauth`) while still sending them
+    /// to the default / `--gateway-url-api-key` endpoint.
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_OAUTH_NO_CF_ACCESS",
+        action = clap::ArgAction::SetTrue
+    )]
+    gateway_oauth_no_cf_access: bool,
+
+    /// Send Cloudflare Access headers ONLY to the default `--gateway-url`
+    /// endpoint, omitting them from mode-specific route overrides.
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_CF_ACCESS_ONLY_DEFAULT",
+        action = clap::ArgAction::SetTrue
+    )]
+    gateway_cf_access_only_default: bool,
+}
+
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// Node/control-plane configuration file (`kata.toml`).
@@ -124,28 +207,8 @@ struct ServeArgs {
     )]
     effects_io_timeout_secs: u64,
 
-    /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
-    #[arg(long, env = "KATA_GATEWAY_URL")]
-    gateway_url: Option<String>,
-
-    /// Control-plane bearer token for `--gateway-url`.
-    #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
-    gateway_control_token: String,
-
-    /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
-    /// when `--gateway-url` sits behind Cloudflare Access Service Auth.
-    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
-    gateway_cf_access_client_id: Option<String>,
-
-    /// Optional owner-only (`0600`) file holding the Cloudflare Access Service Token
-    /// client secret (`CF-Access-Client-Secret`).
-    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
-    gateway_cf_access_client_secret_file: Option<PathBuf>,
-
-    /// Optional inline Cloudflare Access Service Token client secret (alternative
-    /// to `--gateway-cf-access-client-secret-file` for `kata-control`).
-    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET")]
-    gateway_cf_access_client_secret: Option<String>,
+    #[command(flatten)]
+    gateway: GatewayRouteArgs,
 
     /// Per-slice token ceiling granted to remote nodes at the Model Gateway.
     #[arg(long, env = "KATA_GATEWAY_SLICE_MAX_TOKENS", default_value_t = 500_000)]
@@ -615,37 +678,27 @@ enum NodeCommand {
         slots: u32,
     },
     /// Durably revoke an admitted node by name (`node_revoked` takes effect immediately).
-    Revoke {
-        /// Control-plane configuration file (`kata.toml`).
-        #[arg(long)]
-        config: PathBuf,
-        /// Separate owner-only identity directory override (ADR 0003 §2).
-        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
-        identity_dir: Option<PathBuf>,
-        /// Node name to revoke.
-        #[arg(long)]
-        name: String,
-        /// Optional Model Gateway URL to mirror the revocation to immediately.
-        #[arg(long, env = "KATA_GATEWAY_URL")]
-        gateway_url: Option<String>,
-        /// Control-plane bearer token for `--gateway-url`.
-        #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
-        gateway_control_token: String,
-        /// Optional Cloudflare Access Service Token client ID for `--gateway-url`.
-        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
-        gateway_cf_access_client_id: Option<String>,
-        /// Optional owner-only (`0600`) Cloudflare Access Service Token secret file.
-        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
-        gateway_cf_access_client_secret_file: Option<PathBuf>,
-        /// Optional inline Cloudflare Access Service Token secret.
-        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET")]
-        gateway_cf_access_client_secret: Option<String>,
-    },
+    Revoke(Box<NodeRevokeArgs>),
     /// Manage declared Nix node environments in `<node.data_dir>/operational.db`.
     Environment {
         #[command(subcommand)]
         action: NodeEnvironmentCommand,
     },
+}
+
+#[derive(Debug, Args)]
+struct NodeRevokeArgs {
+    /// Control-plane configuration file (`kata.toml`).
+    #[arg(long)]
+    config: PathBuf,
+    /// Separate owner-only identity directory override (ADR 0003 §2).
+    #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
+    /// Node name to revoke.
+    #[arg(long)]
+    name: String,
+    #[command(flatten)]
+    gateway: GatewayRouteArgs,
 }
 
 fn main() -> ExitCode {
@@ -685,11 +738,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_addr,
                 effects_repo,
                 effects_io_timeout_secs,
-                gateway_url,
-                gateway_control_token,
-                gateway_cf_access_client_id,
-                gateway_cf_access_client_secret_file,
-                gateway_cf_access_client_secret,
+                gateway,
                 gateway_slice_max_tokens,
                 gateway_slice_chunk_tokens,
                 gateway_slice_chunk_cost_micros,
@@ -715,12 +764,7 @@ async fn run(cli: Cli) -> Result<()> {
                 github_api_base,
                 webhook_sweep_interval_secs,
             } = *args;
-            let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
-                gateway_cf_access_client_id.as_deref(),
-                gateway_cf_access_client_secret_file.as_deref(),
-                gateway_cf_access_client_secret.as_deref(),
-            )
-            .context("resolve Cloudflare Access credentials for Model Gateway")?;
+            let gateway_routes = GatewayRouteTable::from_args(&gateway)?;
             serve(ServeOpts {
                 config_path: config,
                 identity_dir,
@@ -729,9 +773,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_addr,
                 effects_repo,
                 effects_io_timeout_secs,
-                gateway_url,
-                gateway_control_token,
-                gateway_cf_access,
+                gateway_routes,
                 gateway_slice_max_tokens,
                 gateway_slice_chunk_tokens,
                 gateway_slice_chunk_cost_micros,
@@ -1182,22 +1224,14 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             );
             Ok(())
         }
-        NodeCommand::Revoke {
-            config,
-            identity_dir,
-            name,
-            gateway_url,
-            gateway_control_token,
-            gateway_cf_access_client_id,
-            gateway_cf_access_client_secret_file,
-            gateway_cf_access_client_secret,
-        } => {
-            let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
-                gateway_cf_access_client_id.as_deref(),
-                gateway_cf_access_client_secret_file.as_deref(),
-                gateway_cf_access_client_secret.as_deref(),
-            )
-            .context("resolve Cloudflare Access credentials for Model Gateway")?;
+        NodeCommand::Revoke(args) => {
+            let NodeRevokeArgs {
+                config,
+                identity_dir,
+                name,
+                gateway,
+            } = *args;
+            let routes = GatewayRouteTable::from_args(&gateway)?;
             let (_identity_dir, registry) =
                 open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let mut record = registry
@@ -1206,20 +1240,25 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             let admission_seq = registry
                 .admission_seq()
                 .map_err(|err| anyhow::anyhow!("read admission_seq: {err}"))?;
-            if let Some(gw_url) = gateway_url {
-                let gw = GatewayControlClient::new(&gw_url, gateway_control_token)
-                    .map_err(|err| anyhow::anyhow!("build gateway control client: {err}"))?
-                    .with_optional_cf_access(gateway_cf_access);
-                gw.sync_node_revocation(&NodeRevocationSyncRequest {
-                    node_id: record.node_id.clone(),
-                    node_public_key_hex: record.public_key_hex.clone(),
-                    revoked_at_unix_ms: record.revoked_at_unix.saturating_mul(1000),
-                    admission_seq,
-                })
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("mirror revocation to gateway {gw_url} for {name:?}: {err}")
-                })?;
+            let endpoints = routes.unique_endpoints();
+            if !endpoints.is_empty() {
+                for ep in endpoints {
+                    ep.client
+                        .sync_node_revocation(&NodeRevocationSyncRequest {
+                            node_id: record.node_id.clone(),
+                            node_public_key_hex: record.public_key_hex.clone(),
+                            revoked_at_unix_ms: record.revoked_at_unix.saturating_mul(1000),
+                            admission_seq,
+                        })
+                        .await
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "mirror revocation to gateway {} ({}) for {name:?}: {err}",
+                                ep.gateway_id,
+                                ep.url
+                            )
+                        })?;
+                }
                 record = registry
                     .mark_revocation_mirrored(&record.node_id, unix_now_secs())
                     .map_err(|err| {
@@ -1366,6 +1405,18 @@ fn derive_gateway_budget_scopes(
         }
     }
 
+    // 4. Cross-execution per-principal spend cap from signed v2 API token.
+    if let Some((submitted_by, Some(cap_micros))) = operational
+        .execution_submission_principal(execution_id)
+        .map_err(|err| format!("read submission principal for execution {execution_id}: {err}"))?
+    {
+        scopes.push(kata_core::operational::GatewayScopeSpec {
+            scope_id: format!("principal:{submitted_by}"),
+            token_limit: None,
+            cost_limit_micros: Some(cap_micros),
+        });
+    }
+
     Ok(scopes)
 }
 
@@ -1453,11 +1504,172 @@ fn compute_escrow_chunk(min_scope_limit: Option<u64>, configured_chunk: u64) -> 
     quarter.min(configured_chunk.max(1)).min(limit.max(1))
 }
 
+/// One configured Model Gateway control endpoint with a stable `gateway_id`
+/// scoping its generation counter and adopted marks in `operational.db`.
+#[derive(Clone)]
+struct GatewayEndpoint {
+    gateway_id: String,
+    url: String,
+    client: Arc<GatewayControlClient>,
+}
+
+/// Per-`LoginMode` Model Gateway routing table supporting hybrid deployments
+/// (e.g. Cloudflare `GatewayDO` for `api_key` alongside a residential Linux
+/// `kata-gateway` for `claude_oauth`/`chat_gpt_oauth`/`google_oauth`).
+#[derive(Clone, Default)]
+struct GatewayRouteTable {
+    default: Option<GatewayEndpoint>,
+    by_mode: std::collections::BTreeMap<&'static str, GatewayEndpoint>,
+}
+
+impl GatewayRouteTable {
+    fn from_args(args: &GatewayRouteArgs) -> Result<Self> {
+        let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
+            args.gateway_cf_access_client_id.as_deref(),
+            args.gateway_cf_access_client_secret_file.as_deref(),
+            args.gateway_cf_access_client_secret.as_deref(),
+        )
+        .context("resolve Cloudflare Access credentials for Model Gateway")?;
+
+        let oauth_control_token = match (
+            args.gateway_control_token_oauth_file.as_deref(),
+            args.gateway_control_token_oauth
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(_), Some(_)) => {
+                bail!(
+                    "--gateway-control-token-oauth-file and --gateway-control-token-oauth are \
+                     mutually exclusive"
+                );
+            }
+            (Some(path), None) => {
+                read_owner_only_secret_file(path, "--gateway-control-token-oauth-file")?
+            }
+            (None, Some(inline)) => inline.trim().to_owned(),
+            (None, None) => args.gateway_control_token.clone(),
+        };
+
+        let mut endpoints_by_key: std::collections::BTreeMap<String, GatewayEndpoint> =
+            std::collections::BTreeMap::new();
+
+        let mut make_endpoint = |raw_url: &str,
+                                 token: &str,
+                                 cf_access: Option<kata_gateway::CfAccessAuth>|
+         -> Result<GatewayEndpoint> {
+            let normalized = raw_url.trim().trim_end_matches('/').to_owned();
+            if let Some(existing) = endpoints_by_key.get(&normalized) {
+                return Ok(existing.clone());
+            }
+            let client = Arc::new(
+                GatewayControlClient::new(&normalized, token.to_owned())
+                    .map_err(|err| anyhow::anyhow!("init gateway client for {normalized}: {err}"))?
+                    .with_optional_cf_access(cf_access),
+            );
+            let ep = GatewayEndpoint {
+                gateway_id: normalized.clone(),
+                url: normalized.clone(),
+                client,
+            };
+            endpoints_by_key.insert(normalized, ep.clone());
+            Ok(ep)
+        };
+
+        let default = match args.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some(url) => Some(make_endpoint(
+                url,
+                &args.gateway_control_token,
+                gateway_cf_access.clone(),
+            )?),
+            None => None,
+        };
+
+        let mut by_mode = std::collections::BTreeMap::new();
+        let api_key_cf = if args.gateway_cf_access_only_default {
+            None
+        } else {
+            gateway_cf_access.clone()
+        };
+        if let Some(url) = args
+            .gateway_url_api_key
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+        {
+            let ep = make_endpoint(url, &args.gateway_control_token, api_key_cf)?;
+            by_mode.insert(LoginMode::ApiKey.as_str(), ep);
+        }
+
+        let oauth_cf = if args.gateway_oauth_no_cf_access || args.gateway_cf_access_only_default {
+            None
+        } else {
+            gateway_cf_access
+        };
+        let oauth_default_url = args
+            .gateway_url_oauth
+            .as_deref()
+            .filter(|u| !u.trim().is_empty());
+        for (mode, specific) in [
+            (
+                LoginMode::ClaudeOAuth,
+                args.gateway_url_claude_oauth.as_deref(),
+            ),
+            (
+                LoginMode::ChatGptOAuth,
+                args.gateway_url_chatgpt_oauth.as_deref(),
+            ),
+            (
+                LoginMode::GoogleOAuth,
+                args.gateway_url_google_oauth.as_deref(),
+            ),
+        ] {
+            let chosen = specific
+                .filter(|u| !u.trim().is_empty())
+                .or(oauth_default_url);
+            if let Some(url) = chosen {
+                let ep = make_endpoint(url, &oauth_control_token, oauth_cf.clone())?;
+                by_mode.insert(mode.as_str(), ep);
+            }
+        }
+
+        Ok(Self { default, by_mode })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.default.is_none() && self.by_mode.is_empty()
+    }
+
+    fn resolve(&self, mode: LoginMode) -> Option<&GatewayEndpoint> {
+        self.by_mode.get(mode.as_str()).or(self.default.as_ref())
+    }
+
+    fn by_gateway_id(&self, gateway_id: &str) -> Option<&GatewayEndpoint> {
+        if gateway_id.is_empty() {
+            return self.default.as_ref();
+        }
+        if let Some(ep) = self.default.as_ref()
+            && ep.gateway_id == gateway_id
+        {
+            return Some(ep);
+        }
+        self.by_mode.values().find(|ep| ep.gateway_id == gateway_id)
+    }
+
+    fn unique_endpoints(&self) -> Vec<&GatewayEndpoint> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for ep in self.default.iter().chain(self.by_mode.values()) {
+            if seen.insert(ep.gateway_id.as_str()) {
+                out.push(ep);
+            }
+        }
+        out
+    }
+}
+
 /// Control-plane Model Gateway slice minter invoked right before an `Agent`
 /// capsule dispatch is transmitted to a remote `kata-node` over WebSocket.
 struct ControlGatewaySliceMinter {
-    gateway_url: String,
-    client: Arc<GatewayControlClient>,
+    routes: Arc<GatewayRouteTable>,
     operational: Arc<OperationalDb>,
     cas: Arc<kata_core::store::CasStore>,
     settler: Arc<ControlGatewaySliceSettler>,
@@ -1509,6 +1721,12 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             }
             _ => LoginMode::ApiKey,
         };
+        let endpoint = self.routes.resolve(login_mode).ok_or_else(|| {
+            format!(
+                "no Model Gateway endpoint configured for login_mode `{}`",
+                login_mode.as_str()
+            )
+        })?;
         let allowed_models = turn
             .model
             .as_ref()
@@ -1558,6 +1776,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             node_id: node.node_id.clone(),
             node_public_key_hex: node.public_key_hex.clone(),
             node_incarnation: node.current_incarnation,
+            gateway_id: endpoint.gateway_id.clone(),
             protocol: protocol.as_str().to_owned(),
             login_mode: login_mode.as_str().to_owned(),
             scopes: scope_specs.clone(),
@@ -1661,7 +1880,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             grant_cost_micros: escrowed_row.grant_cost_micros,
             model_rates,
         };
-        match self.client.grant_slice(&req).await {
+        match endpoint.client.grant_slice(&req).await {
             Ok(resp) => match self
                 .operational
                 .confirm_gateway_slice_open(&slice_id, resp.gateway_generation)
@@ -1672,7 +1891,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
                     // `reconcile_gateway_generation` inside `confirm_gateway_slice_open`
                     // froze an enclosing scope after a gateway data-loss bump.
                     // Revoke immediately on the gateway and never hand the slice to the node.
-                    let _ = self
+                    let _ = endpoint
                         .client
                         .revoke_slice(&slice_id, "late_or_fenced_grant")
                         .await;
@@ -1718,7 +1937,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         }
         Ok(Some(GatewaySliceGrant {
             attempt_id,
-            gateway_url: self.gateway_url.clone(),
+            gateway_url: endpoint.url.clone(),
             slice_id,
             login_mode: login_mode.as_str().to_owned(),
         }))
@@ -1729,7 +1948,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
 /// `NodeToControlFrame::SliceRefillRequest` frames over the node session WS
 /// (ADR 0003 §5, `SliceBudget.tla::Refill` & `NoRefillWhenFrozen`).
 struct ControlGatewaySliceRefiller {
-    client: Arc<GatewayControlClient>,
+    routes: Arc<GatewayRouteTable>,
     operational: Arc<OperationalDb>,
     settler: Arc<ControlGatewaySliceSettler>,
     chunk_tokens: u64,
@@ -1757,6 +1976,30 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                 reason,
             };
         }
+
+        let slice_gateway_id = match self.operational.gateway_slice_by_id(slice_id) {
+            Ok(Some(row)) => row.gateway_id,
+            Ok(None) => {
+                return SliceRefillOutcome::Denied {
+                    code: "slice_fenced".to_owned(),
+                    reason: format!("unknown slice {slice_id}"),
+                };
+            }
+            Err(err) => {
+                return SliceRefillOutcome::Denied {
+                    code: "slice_fenced".to_owned(),
+                    reason: format!("lookup slice {slice_id}: {err}"),
+                };
+            }
+        };
+        let Some(endpoint) = self.routes.by_gateway_id(&slice_gateway_id) else {
+            return SliceRefillOutcome::Denied {
+                code: "slice_fenced".to_owned(),
+                reason: format!(
+                    "no Model Gateway route configured for gateway_id `{slice_gateway_id}`"
+                ),
+            };
+        };
 
         let chunk_tokens = requested_tokens
             .filter(|&v| v > 0)
@@ -1795,10 +2038,11 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                         target_grant_tokens: new_grant_tokens,
                         target_grant_cost_micros: new_grant_cost_micros,
                     };
-                    match self.client.refill_slice(slice_id, &rpc_req).await {
+                    match endpoint.client.refill_slice(slice_id, &rpc_req).await {
                         Ok(()) => {
                             tracing::info!(
                                 %slice_id,
+                                gateway_id = %endpoint.gateway_id,
                                 node_id = %node.node_id,
                                 added_tokens,
                                 added_cost_micros,
@@ -1818,11 +2062,13 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                             let _ = self.operational.mark_gateway_slice_lost(slice_id, &message);
                             if let Ok(Ok(Some(gw_gen))) = tokio::time::timeout(
                                 Duration::from_secs(2),
-                                self.client.healthz_generation(),
+                                endpoint.client.healthz_generation(),
                             )
                             .await
                             {
-                                let _ = self.operational.reconcile_gateway_generation(gw_gen);
+                                let _ = self
+                                    .operational
+                                    .reconcile_gateway_generation(&endpoint.gateway_id, gw_gen);
                             }
                             return SliceRefillOutcome::Denied {
                                 code: "slice_fenced".to_owned(),
@@ -1913,6 +2159,7 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
 }
 
 fn convert_gateway_marks_to_adopted(
+    gateway_id: &str,
     marks: &[kata_gateway_contract::MarkRecord],
 ) -> (Vec<kata_core::operational::NewAdoptedGatewayMark>, u64, u64) {
     let mut out = Vec::with_capacity(marks.len());
@@ -1953,6 +2200,7 @@ fn convert_gateway_marks_to_adopted(
             }
         };
         out.push(kata_core::operational::NewAdoptedGatewayMark {
+            gateway_id: gateway_id.to_owned(),
             gateway_generation: m.gateway_generation,
             mark_seq: m.mark_seq,
             slice_id: m.slice_id.clone(),
@@ -2101,6 +2349,7 @@ fn adopted_records_to_new_marks(
     records
         .into_iter()
         .map(|r| kata_core::operational::NewAdoptedGatewayMark {
+            gateway_id: r.gateway_id,
             gateway_generation: r.gateway_generation,
             mark_seq: r.mark_seq,
             slice_id: r.slice_id,
@@ -2130,7 +2379,7 @@ fn evaluate_adopted_verdict(
 /// Control-plane Model Gateway slice closer invoked **before** a capsule
 /// attempt commits terminal settlement (ADR 0002, ADR 0003 §5, `SliceBudget.tla`).
 struct ControlGatewaySliceSettler {
-    client: Arc<GatewayControlClient>,
+    routes: Arc<GatewayRouteTable>,
     operational: Arc<OperationalDb>,
     grace: Duration,
     escrow_returned_notify: Arc<tokio::sync::Notify>,
@@ -2138,38 +2387,52 @@ struct ControlGatewaySliceSettler {
 
 impl ControlGatewaySliceSettler {
     async fn flush_owed_revokes_inner(&self) -> std::result::Result<(), String> {
-        if self
-            .operational
-            .has_unsettled_gateway_slices()
-            .map_err(|err| format!("check unsettled gateway slices: {err}"))?
-        {
-            match tokio::time::timeout(Duration::from_secs(5), self.client.healthz_generation())
-                .await
+        for ep in self.routes.unique_endpoints() {
+            if self
+                .operational
+                .has_unsettled_gateway_slices_for_gateway(&ep.gateway_id)
+                .map_err(|err| {
+                    format!(
+                        "check unsettled gateway slices for {}: {err}",
+                        ep.gateway_id
+                    )
+                })?
             {
-                Ok(Ok(Some(gw_gen))) => {
-                    let lost = self
-                        .operational
-                        .reconcile_gateway_generation(gw_gen)
-                        .map_err(|err| format!("reconcile gateway_generation {gw_gen}: {err}"))?;
-                    if lost > 0 {
-                        tracing::warn!(
-                            gateway_generation = gw_gen,
-                            lost_slices = lost,
-                            "observed Model Gateway generation jump; marked stale slices lost and froze enclosing scopes"
-                        );
+                match tokio::time::timeout(Duration::from_secs(5), ep.client.healthz_generation())
+                    .await
+                {
+                    Ok(Ok(Some(gw_gen))) => {
+                        let lost = self
+                            .operational
+                            .reconcile_gateway_generation(&ep.gateway_id, gw_gen)
+                            .map_err(|err| {
+                                format!(
+                                    "reconcile gateway_generation {gw_gen} for {}: {err}",
+                                    ep.gateway_id
+                                )
+                            })?;
+                        if lost > 0 {
+                            tracing::warn!(
+                                gateway_id = %ep.gateway_id,
+                                gateway_generation = gw_gen,
+                                lost_slices = lost,
+                                "observed Model Gateway generation jump; marked stale slices lost and froze enclosing scopes"
+                            );
+                        }
                     }
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(err)) => {
-                    return Err(format!(
-                        "Model Gateway healthz probe failed before slice grant/refill: {err}"
-                    ));
-                }
-                Err(_) => {
-                    return Err(
-                        "Model Gateway healthz probe timed out before slice grant/refill"
-                            .to_owned(),
-                    );
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        return Err(format!(
+                            "Model Gateway {} healthz probe failed before slice grant/refill: {err}",
+                            ep.gateway_id
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "Model Gateway {} healthz probe timed out before slice grant/refill",
+                            ep.gateway_id
+                        ));
+                    }
                 }
             }
         }
@@ -2179,9 +2442,15 @@ impl ControlGatewaySliceSettler {
             .owed_gateway_slice_revokes()
             .map_err(|err| format!("list owed gateway slice revokes: {err}"))?;
         for slice in owed {
+            let Some(ep) = self.routes.by_gateway_id(&slice.gateway_id) else {
+                return Err(format!(
+                    "no Model Gateway endpoint configured for owed slice {} (gateway_id `{}`)",
+                    slice.slice_id, slice.gateway_id
+                ));
+            };
             let rpc = tokio::time::timeout(
                 Duration::from_secs(5),
-                self.client
+                ep.client
                     .revoke_slice(&slice.slice_id, "owed_revoke_resend"),
             )
             .await;
@@ -2189,9 +2458,9 @@ impl ControlGatewaySliceSettler {
                 Ok(Ok(closed)) => {
                     let _ = self
                         .operational
-                        .reconcile_gateway_generation(closed.gateway_generation);
+                        .reconcile_gateway_generation(&slice.gateway_id, closed.gateway_generation);
                     let (adopted_marks, total_tokens, total_cost) =
-                        convert_gateway_marks_to_adopted(&closed.marks);
+                        convert_gateway_marks_to_adopted(&slice.gateway_id, &closed.marks);
                     let any_unknown = closed.has_unknown_usage
                         || adopted_marks.iter().any(|m| {
                             matches!(
@@ -2363,6 +2632,20 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
                 | GatewaySliceStatus::Revoking => {}
             }
 
+            let Some(endpoint) = self.routes.by_gateway_id(&slice.gateway_id) else {
+                let reason = format!(
+                    "no Model Gateway endpoint configured for slice {} (gateway_id `{}`)",
+                    slice.slice_id, slice.gateway_id
+                );
+                let _ = self
+                    .operational
+                    .mark_gateway_slice_unclosed(&slice.slice_id, &reason);
+                return GatewaySliceCloseOutcome::TimedOutUnclosed {
+                    slice_id: slice.slice_id,
+                    reason,
+                };
+            };
+
             let deadline = tokio::time::Instant::now() + self.grace;
             let mut backoff_ms = 50u64;
             let mut last_error = String::from("gateway unreachable");
@@ -2376,20 +2659,21 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
                 let rpc_timeout = remaining.min(Duration::from_secs(5));
                 match tokio::time::timeout(
                     rpc_timeout,
-                    self.client.revoke_slice(&slice.slice_id, reason),
+                    endpoint.client.revoke_slice(&slice.slice_id, reason),
                 )
                 .await
                 {
                     Ok(Ok(closed)) => {
-                        let _ = self
-                            .operational
-                            .reconcile_gateway_generation(closed.gateway_generation);
+                        let _ = self.operational.reconcile_gateway_generation(
+                            &slice.gateway_id,
+                            closed.gateway_generation,
+                        );
                         let verdict = kata_gateway_contract::evaluate_slice_effect_verdict(
                             &closed.marks,
                             node_reported_outcome,
                         );
                         let (adopted_marks, total_tokens, total_cost) =
-                            convert_gateway_marks_to_adopted(&closed.marks);
+                            convert_gateway_marks_to_adopted(&slice.gateway_id, &closed.marks);
                         let effective_unknown = closed.has_unknown_usage
                             || adopted_marks.iter().any(|m| {
                                 matches!(
@@ -2526,9 +2810,7 @@ struct ServeOpts {
     effects_addr: Option<SocketAddr>,
     effects_repo: Option<String>,
     effects_io_timeout_secs: u64,
-    gateway_url: Option<String>,
-    gateway_control_token: String,
-    gateway_cf_access: Option<kata_gateway::CfAccessAuth>,
+    gateway_routes: GatewayRouteTable,
     gateway_slice_max_tokens: u64,
     gateway_slice_chunk_tokens: u64,
     gateway_slice_chunk_cost_micros: u64,
@@ -3204,10 +3486,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         NodeRegistry::open(identity_dir.join("admission.db"))
             .map_err(|err| anyhow::anyhow!("open admission.db: {err}"))?,
     );
-    let has_gateway_url = opts
-        .gateway_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty());
+    let has_gateway_url = !opts.gateway_routes.is_empty();
     if !has_gateway_url
         && admission_registry
             .is_restore_adoption_pending()
@@ -3339,32 +3618,26 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             (None, None) => None,
         };
 
-    // 2. Optional Model Gateway liveness check (works for Linux `kata-gateway` or `cloudflare/gateway/`).
-    let gateway_live: Option<(String, Arc<GatewayControlClient>)> =
-        if let Some(gateway_url) = opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            let gw_client = Arc::new(
-                GatewayControlClient::new(gateway_url, opts.gateway_control_token)
-                    .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?
-                    .with_optional_cf_access(opts.gateway_cf_access.clone()),
-            );
-            gw_client
-                .healthz()
-                .await
-                .map_err(|err| anyhow::anyhow!("verify model gateway at {gateway_url}: {err}"))?;
-            tracing::info!(gateway_url, "verified Model Gateway healthz");
-            Some((gateway_url.to_owned(), gw_client))
-        } else {
-            None
-        };
+    // 2. Optional Model Gateway liveness checks across all unique configured endpoints
+    //    (works for Linux `kata-gateway`, `cloudflare/gateway/`, or hybrid pairs).
+    let gateway_routes = Arc::new(opts.gateway_routes);
+    for ep in gateway_routes.unique_endpoints() {
+        ep.client
+            .healthz()
+            .await
+            .map_err(|err| anyhow::anyhow!("verify model gateway at {}: {err}", ep.url))?;
+        tracing::info!(
+            gateway_id = %ep.gateway_id,
+            gateway_url = %ep.url,
+            "verified Model Gateway healthz"
+        );
+    }
 
-    // 2b. Reconcile `<identity_dir>/admission.db` with the gateway's
+    // 2b. Reconcile `<identity_dir>/admission.db` with every configured gateway's
     //     revocation mirror BEFORE accepting any node `Hello` or opening the API
     //     (ADR 0003 §2, `Restore.tla` M0 F4/F6).
-    let boot_gateway_generation = reconcile_admission_mirror_on_boot(
-        &admission_registry,
-        gateway_live.as_ref().map(|(_, gw)| gw.as_ref()),
-    )
-    .await?;
+    let boot_gateway_generations =
+        reconcile_admission_mirror_on_boot(&admission_registry, &gateway_routes).await?;
 
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
@@ -3386,12 +3659,18 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         OperationalDb::open_with_cas(data_dir.join("operational.db"), stage_cache.shared_cas())
             .context("open operational.db")?,
     );
-    if let Some(boot_gw_gen) = boot_gateway_generation {
+    for (gateway_id, boot_gw_gen) in boot_gateway_generations {
         let lost = operational
-            .reconcile_gateway_generation(boot_gw_gen)
-            .context("reconcile persisted gateway slices against current gateway_generation")?;
+            .reconcile_gateway_generation(&gateway_id, boot_gw_gen)
+            .with_context(|| {
+                format!(
+                    "reconcile persisted gateway slices for {gateway_id} against current \
+                     gateway_generation"
+                )
+            })?;
         if lost > 0 {
             tracing::warn!(
+                %gateway_id,
                 gateway_generation = boot_gw_gen,
                 lost_slices = lost,
                 "gateway generation changed since prior control run; marked stale slices lost and froze enclosing scopes"
@@ -3544,9 +3823,9 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     };
     let escrow_returned_notify = Arc::new(tokio::sync::Notify::new());
     let control_gateway_settler: Option<Arc<ControlGatewaySliceSettler>> =
-        gateway_live.as_ref().map(|(_, gw_client)| {
+        (!gateway_routes.is_empty()).then(|| {
             Arc::new(ControlGatewaySliceSettler {
-                client: Arc::clone(gw_client),
+                routes: Arc::clone(&gateway_routes),
                 operational: Arc::clone(&operational),
                 grace: Duration::from_millis(opts.gateway_settlement_grace_ms.max(1)),
                 escrow_returned_notify: Arc::clone(&escrow_returned_notify),
@@ -3614,7 +3893,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 operational: Arc::clone(&operational),
                 cas: stage_cache.shared_cas(),
                 dispatcher: Arc::clone(&dispatcher),
-                gateway_enabled: gateway_live.is_some(),
+                gateway_enabled: !gateway_routes.is_empty(),
             });
         let node_server = Arc::new(
             RemoteNodeSessionServer::bind(listen, registry, session_cfg)
@@ -3634,13 +3913,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             .min(opts.gateway_slice_max_tokens.max(1))
             .max(1);
         let effective_chunk_cost_micros = opts.gateway_slice_chunk_cost_micros.max(1);
-        let slice_minter: Option<Arc<dyn GatewaySliceMinter>> = gateway_live
-            .as_ref()
-            .zip(control_gateway_settler.as_ref())
-            .map(|((url, client), settler)| {
+        let slice_minter: Option<Arc<dyn GatewaySliceMinter>> =
+            control_gateway_settler.as_ref().map(|settler| {
                 Arc::new(ControlGatewaySliceMinter {
-                    gateway_url: url.clone(),
-                    client: Arc::clone(client),
+                    routes: Arc::clone(&gateway_routes),
                     operational: Arc::clone(&operational),
                     cas: stage_cache.shared_cas(),
                     settler: Arc::clone(settler),
@@ -3648,12 +3924,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     chunk_cost_micros: effective_chunk_cost_micros,
                 }) as Arc<dyn GatewaySliceMinter>
             });
-        let slice_refiller: Option<Arc<dyn kata_node_session::GatewaySliceRefiller>> = gateway_live
-            .as_ref()
-            .zip(control_gateway_settler.as_ref())
-            .map(|((_, client), settler)| {
+        let slice_refiller: Option<Arc<dyn kata_node_session::GatewaySliceRefiller>> =
+            control_gateway_settler.as_ref().map(|settler| {
                 Arc::new(ControlGatewaySliceRefiller {
-                    client: Arc::clone(client),
+                    routes: Arc::clone(&gateway_routes),
                     operational: Arc::clone(&operational),
                     settler: Arc::clone(settler),
                     chunk_tokens: effective_chunk_tokens,
@@ -3941,6 +4215,9 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         .with_deployment_facts(deployment_facts)
         .with_eval_child_program(EvalChildProgram::this_executable())
         .with_runtime_status(cfg.node.id.clone());
+    if let Some(repo) = opts.effects_repo.as_deref() {
+        state = state.with_repo_name(repo);
+    }
     let webhook_sweeper_cfg = if let Some((service, webhook_dir, sweep_interval)) = webhooks_boot {
         state = state.with_webhooks(service);
         Some((state.clone(), webhook_dir, sweep_interval))
@@ -4084,17 +4361,23 @@ fn mirror_revocations_to_inputs(
         .collect()
 }
 
-/// Reconcile `<identity_dir>/admission.db` against the live Model Gateway's
-/// durable admission mirror before accepting any node `Hello` or API traffic
-/// (ADR 0003 §2, `Restore.tla` M0 F4/F6).
+/// Reconcile `<identity_dir>/admission.db` against every configured Model
+/// Gateway's durable admission mirror before accepting any node `Hello` or API
+/// traffic (ADR 0003 §2, `Restore.tla` M0 F4/F6).
+///
+/// Runs in two passes across all unique endpoints: first adopts any newer
+/// revocations from every gateway into `admission.db`, then pushes the merged
+/// union back to every gateway and collects each gateway's independent
+/// `(gateway_id, gateway_generation)`.
 async fn reconcile_admission_mirror_on_boot(
     registry: &NodeRegistry,
-    gateway: Option<&GatewayControlClient>,
-) -> Result<Option<u64>> {
+    routes: &GatewayRouteTable,
+) -> Result<Vec<(String, u64)>> {
     let pending = registry
         .is_restore_adoption_pending()
         .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?;
-    let Some(gw) = gateway else {
+    let endpoints = routes.unique_endpoints();
+    if endpoints.is_empty() {
         if pending {
             bail!(
                 "control-plane startup refused: admission.db is pending post-restore gateway \
@@ -4104,87 +4387,104 @@ async fn reconcile_admission_mirror_on_boot(
                  re-admit nodes manually)"
             );
         }
-        return Ok(None);
-    };
-
-    // Always inspect the gateway's mirror first so even a manually rolled-back
-    // `admission.db` or a legacy zero-seq revocation cannot re-admit a revoked key.
-    let mirror = gw
-        .get_admission_mirror()
-        .await
-        .map_err(|err| anyhow::anyhow!("fetch gateway admission mirror on boot: {err}"))?;
-    let (local_seq, local_nodes) = registry
-        .snapshot_for_mirror()
-        .map_err(|err| anyhow::anyhow!("read local admission snapshot: {err}"))?;
-    let local_revoked_keys: std::collections::BTreeSet<String> = local_nodes
-        .iter()
-        .filter(|n| n.state == kata_node_session::NodeState::Revoked)
-        .map(|n| n.public_key_hex.to_ascii_lowercase())
-        .collect();
-    let mirror_has_unadopted_revocation = mirror
-        .revoked_nodes
-        .iter()
-        .any(|r| !local_revoked_keys.contains(&r.public_key_hex.to_ascii_lowercase()));
-
-    if pending || mirror.admission_seq > local_seq || mirror_has_unadopted_revocation {
-        let rev_inputs = mirror_revocations_to_inputs(&mirror.revoked_nodes);
-        let outcome = registry
-            .adopt_gateway_mirror(mirror.admission_seq, &rev_inputs, unix_now_secs())
-            .map_err(|err| anyhow::anyhow!("adopt gateway admission mirror on boot: {err}"))?;
-        tracing::info!(
-            previous_seq = outcome.previous_seq,
-            adopted_seq = outcome.adopted_seq,
-            added_revocations = outcome.added_revocations,
-            was_pending_restore = pending,
-            "adopted gateway admission/revocation mirror before opening node sessions"
-        );
+        return Ok(Vec::new());
     }
 
-    // Push the reconciled admission snapshot back to the gateway mirror; if the
-    // gateway advanced concurrently, adopt once more and re-sync.
-    for attempt in 0..2 {
-        let req = build_admission_mirror_sync_request(registry)?;
-        match gw
-            .sync_admission_mirror(&req)
-            .await
-            .map_err(|err| anyhow::anyhow!("sync admission mirror to gateway on boot: {err}"))?
-        {
-            kata_gateway_contract::AdmissionMirrorSyncResponse::Accepted {
-                admission_seq,
-                gateway_generation,
-                ..
-            } => {
-                tracing::info!(
+    // Pass 1: adopt revocations from every configured gateway endpoint.
+    let mut still_pending = pending;
+    for ep in &endpoints {
+        let mirror = ep.client.get_admission_mirror().await.map_err(|err| {
+            anyhow::anyhow!(
+                "fetch gateway admission mirror from {} on boot: {err}",
+                ep.url
+            )
+        })?;
+        let (local_seq, local_nodes) = registry
+            .snapshot_for_mirror()
+            .map_err(|err| anyhow::anyhow!("read local admission snapshot: {err}"))?;
+        let local_revoked_keys: std::collections::BTreeSet<String> = local_nodes
+            .iter()
+            .filter(|n| n.state == kata_node_session::NodeState::Revoked)
+            .map(|n| n.public_key_hex.to_ascii_lowercase())
+            .collect();
+        let mirror_has_unadopted_revocation = mirror
+            .revoked_nodes
+            .iter()
+            .any(|r| !local_revoked_keys.contains(&r.public_key_hex.to_ascii_lowercase()));
+
+        if still_pending || mirror.admission_seq > local_seq || mirror_has_unadopted_revocation {
+            let rev_inputs = mirror_revocations_to_inputs(&mirror.revoked_nodes);
+            let outcome = registry
+                .adopt_gateway_mirror(mirror.admission_seq, &rev_inputs, unix_now_secs())
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "adopt gateway admission mirror from {} on boot: {err}",
+                        ep.url
+                    )
+                })?;
+            tracing::info!(
+                gateway_id = %ep.gateway_id,
+                previous_seq = outcome.previous_seq,
+                adopted_seq = outcome.adopted_seq,
+                added_revocations = outcome.added_revocations,
+                was_pending_restore = still_pending,
+                "adopted gateway admission/revocation mirror before opening node sessions"
+            );
+            still_pending = false;
+        }
+    }
+
+    // Pass 2: push the merged admission snapshot back to every unique gateway.
+    let mut generations = Vec::with_capacity(endpoints.len());
+    for ep in endpoints {
+        for attempt in 0..2 {
+            let req = build_admission_mirror_sync_request(registry)?;
+            match ep.client.sync_admission_mirror(&req).await.map_err(|err| {
+                anyhow::anyhow!("sync admission mirror to gateway {} on boot: {err}", ep.url)
+            })? {
+                kata_gateway_contract::AdmissionMirrorSyncResponse::Accepted {
                     admission_seq,
                     gateway_generation,
-                    "synchronized admission mirror with Model Gateway"
-                );
-                return Ok(Some(gateway_generation));
-            }
-            kata_gateway_contract::AdmissionMirrorSyncResponse::AdmissionRolledBack {
-                mirror: newer,
-            } => {
-                if attempt == 1 {
-                    bail!(
-                        "gateway admission mirror stayed ahead of control plane after adoption \
-                         (mirror_seq={})",
-                        newer.admission_seq
+                    ..
+                } => {
+                    tracing::info!(
+                        gateway_id = %ep.gateway_id,
+                        admission_seq,
+                        gateway_generation,
+                        "synchronized admission mirror with Model Gateway"
+                    );
+                    generations.push((ep.gateway_id.clone(), gateway_generation));
+                    break;
+                }
+                kata_gateway_contract::AdmissionMirrorSyncResponse::AdmissionRolledBack {
+                    mirror: newer,
+                } => {
+                    if attempt == 1 {
+                        bail!(
+                            "gateway {} admission mirror stayed ahead of control plane after \
+                             adoption (mirror_seq={})",
+                            ep.url,
+                            newer.admission_seq
+                        );
+                    }
+                    let rev_inputs = mirror_revocations_to_inputs(&newer.revoked_nodes);
+                    let outcome = registry
+                        .adopt_gateway_mirror(newer.admission_seq, &rev_inputs, unix_now_secs())
+                        .map_err(|err| {
+                            anyhow::anyhow!("adopt rolled-back gateway mirror: {err}")
+                        })?;
+                    tracing::warn!(
+                        gateway_id = %ep.gateway_id,
+                        previous_seq = outcome.previous_seq,
+                        adopted_seq = outcome.adopted_seq,
+                        added_revocations = outcome.added_revocations,
+                        "gateway detected admission rollback; adopted newer revocation mirror"
                     );
                 }
-                let rev_inputs = mirror_revocations_to_inputs(&newer.revoked_nodes);
-                let outcome = registry
-                    .adopt_gateway_mirror(newer.admission_seq, &rev_inputs, unix_now_secs())
-                    .map_err(|err| anyhow::anyhow!("adopt rolled-back gateway mirror: {err}"))?;
-                tracing::warn!(
-                    previous_seq = outcome.previous_seq,
-                    adopted_seq = outcome.adopted_seq,
-                    added_revocations = outcome.added_revocations,
-                    "gateway detected admission rollback; adopted newer revocation mirror"
-                );
             }
         }
     }
-    Ok(None)
+    Ok(generations)
 }
 
 struct ShutdownSignals {
@@ -4557,5 +4857,654 @@ mod tests {
             &symlink_ancestor.join("future-sub"),
             &data_dir.join("future-sub")
         ));
+    }
+
+    #[test]
+    fn gateway_route_table_splits_by_login_mode_deduplicates_and_validates_oauth_secrets() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Default fallback + api_key + oauth shorthand + specific provider override.
+        let args = serve_args(&[
+            "--gateway-url",
+            "https://default.gw.example/",
+            "--gateway-url-api-key",
+            "https://cf.gw.example/",
+            "--gateway-url-oauth",
+            "http://100.64.0.10:8500/",
+            "--gateway-url-google-oauth",
+            "http://100.64.0.11:8500/",
+            "--gateway-control-token",
+            "cf-secret",
+            "--gateway-control-token-oauth",
+            "oauth-secret",
+            "--gateway-oauth-no-cf-access",
+        ])
+        .expect("parse serve with multi-gateway flags");
+        let routes = GatewayRouteTable::from_args(&args.gateway).expect("build route table");
+        assert!(!routes.is_empty());
+        assert_eq!(
+            routes.resolve(LoginMode::ApiKey).unwrap().gateway_id,
+            "https://cf.gw.example"
+        );
+        assert_eq!(
+            routes.resolve(LoginMode::ClaudeOAuth).unwrap().gateway_id,
+            "http://100.64.0.10:8500"
+        );
+        assert_eq!(
+            routes.resolve(LoginMode::ChatGptOAuth).unwrap().gateway_id,
+            "http://100.64.0.10:8500"
+        );
+        assert_eq!(
+            routes.resolve(LoginMode::GoogleOAuth).unwrap().gateway_id,
+            "http://100.64.0.11:8500"
+        );
+        // ClaudeOAuth and ChatGptOAuth share one endpoint; total unique = default + cf + oauth + google = 4.
+        let unique_ids: Vec<&str> = routes
+            .unique_endpoints()
+            .into_iter()
+            .map(|e| e.gateway_id.as_str())
+            .collect();
+        assert_eq!(
+            unique_ids,
+            vec![
+                "https://default.gw.example",
+                "https://cf.gw.example",
+                "http://100.64.0.10:8500",
+                "http://100.64.0.11:8500",
+            ]
+        );
+        assert_eq!(
+            routes.by_gateway_id("http://100.64.0.10:8500").unwrap().url,
+            "http://100.64.0.10:8500"
+        );
+        assert_eq!(
+            routes.by_gateway_id("").unwrap().url,
+            "https://default.gw.example"
+        );
+        assert!(routes.by_gateway_id("http://unknown.example").is_none());
+
+        // 2. Default-only fallback routes every LoginMode to the default endpoint.
+        let default_only =
+            serve_args(&["--gateway-url", "http://127.0.0.1:8500/"]).expect("parse default-only");
+        let default_routes =
+            GatewayRouteTable::from_args(&default_only.gateway).expect("build default routes");
+        for mode in [
+            LoginMode::ApiKey,
+            LoginMode::ClaudeOAuth,
+            LoginMode::ChatGptOAuth,
+            LoginMode::GoogleOAuth,
+        ] {
+            assert_eq!(
+                default_routes.resolve(mode).unwrap().gateway_id,
+                "http://127.0.0.1:8500"
+            );
+        }
+        assert_eq!(default_routes.unique_endpoints().len(), 1);
+
+        // 3. Mutually exclusive OAuth token sources and loose file permissions fail closed.
+        let tmp = tempfile::tempdir().unwrap();
+        let oauth_tok = tmp.path().join("oauth.token");
+        std::fs::write(&oauth_tok, "file-secret\n").unwrap();
+        std::fs::set_permissions(&oauth_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let both = serve_args(&[
+            "--gateway-url-oauth",
+            "http://127.0.0.1:8501",
+            "--gateway-control-token-oauth",
+            "inline-secret",
+            "--gateway-control-token-oauth-file",
+            oauth_tok.to_str().unwrap(),
+        ])
+        .expect("clap parses both before mutual-exclusion check");
+        let err = GatewayRouteTable::from_args(&both.gateway)
+            .err()
+            .expect("mutually exclusive oauth token sources must fail");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+
+        std::fs::set_permissions(&oauth_tok, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loose = serve_args(&[
+            "--gateway-url-oauth",
+            "http://127.0.0.1:8501",
+            "--gateway-control-token-oauth-file",
+            oauth_tok.to_str().unwrap(),
+        ])
+        .expect("parse loose file");
+        let loose_err = GatewayRouteTable::from_args(&loose.gateway)
+            .err()
+            .expect("0644 oauth token file must fail closed");
+        assert!(loose_err.to_string().contains("0600"), "{loose_err}");
+    }
+
+    #[test]
+    fn derive_gateway_budget_scopes_appends_principal_spend_cap_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(OperationalDb::open(dir.path().join("operational.db")).unwrap());
+        let exec_id = Ulid::new();
+        let program = kata_program::execution_program::compile_starlark_execution_program(
+            "s = stage(id = \"s\", agent = \"default\", prompt = \"hi\")\nworkflow(\"cap-wf\", root = [s])\n",
+            "cap.star",
+            &[],
+        )
+        .expect("compile program");
+        let program_bytes = serde_json::to_vec(&program).unwrap();
+        let program_record = kata_core::operational::ProgramRecord {
+            program_hash: program.program_hash,
+            schema_version: i64::from(program.schema_version),
+            program_json: program_bytes,
+        };
+        let invocation = kata_core::operational::InvocationRecord {
+            schema_version: 3,
+            kind: kata_core::operational::InvocationKind::Workflow,
+            admission_digest: kata_types::identity_algebra::AdmissionDigest(
+                kata_types::primitives::ContentHash::new([0x55; 32]),
+            ),
+            invocation_json: br#"{"schema_version":3}"#.to_vec(),
+        };
+        db.submit_execution(exec_id, &program_record, &invocation)
+            .unwrap();
+        db.set_execution_submission_principal(exec_id, "alice", Some(250_000))
+            .unwrap();
+
+        let scopes =
+            derive_gateway_budget_scopes(&db, exec_id, Ulid::new()).expect("derive scopes");
+        assert!(
+            scopes.iter().any(|s| {
+                s.scope_id == "principal:alice"
+                    && s.token_limit.is_none()
+                    && s.cost_limit_micros == Some(250_000)
+            }),
+            "expected principal:alice spend-cap scope in {scopes:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_slice_minter_and_settler_route_by_login_mode_isolate_generations_and_enforce_principal_spend_cap()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Mutex;
+
+        use axum::Router;
+        use axum::extract::{Path as AxPath, State};
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use kata_gateway_contract::{
+            HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET, MarkRecord, MarkTerminal,
+            MarkUsage, SliceClosedResponse, SliceGrantRequest, SliceGrantResponse,
+            SliceRevokeRequest,
+        };
+        use kata_types::execution_contract::{
+            AgentTurnSpec, ArtifactId, CapsuleBudgets, CapsuleNetwork, CredentialSource,
+            EnvironmentId, OccurrenceId, OccurrenceRef, OperationContractId, OperationPath,
+            PlatformId, PreparedActionId, TurnCredentialRef,
+        };
+        use kata_workflow::dispatcher::GatewaySliceSettler as _;
+        use rusqlite::{Connection, OpenFlags};
+
+        struct MockGw {
+            generation: u64,
+            expected_token: String,
+            expect_cf: bool,
+            cost_per_slice: Option<u64>,
+            next_mark_seq: u64,
+            grants: Vec<SliceGrantRequest>,
+            revoked: Vec<String>,
+            violations: Vec<String>,
+        }
+        type SharedGw = Arc<Mutex<MockGw>>;
+
+        fn check_hdrs(gw: &mut MockGw, headers: &HeaderMap, op: &str) {
+            let expected_auth = format!("Bearer {}", gw.expected_token);
+            let got_auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+            if got_auth != Some(expected_auth.as_str()) {
+                gw.violations
+                    .push(format!("{op}: bad auth {got_auth:?} != {expected_auth:?}"));
+            }
+            let cf_id = headers
+                .get(HEADER_CF_ACCESS_CLIENT_ID)
+                .and_then(|v| v.to_str().ok());
+            let cf_sec = headers
+                .get(HEADER_CF_ACCESS_CLIENT_SECRET)
+                .and_then(|v| v.to_str().ok());
+            if gw.expect_cf {
+                if cf_id != Some("cf-id-unit") || cf_sec != Some("cf-sec-unit") {
+                    gw.violations
+                        .push(format!("{op}: missing/wrong CF headers id={cf_id:?}"));
+                }
+            } else if cf_id.is_some() || cf_sec.is_some() {
+                gw.violations
+                    .push(format!("{op}: unexpected CF headers id={cf_id:?}"));
+            }
+        }
+
+        async fn handle_grant(
+            State(gw): State<SharedGw>,
+            headers: HeaderMap,
+            axum::Json(req): axum::Json<SliceGrantRequest>,
+        ) -> axum::Json<SliceGrantResponse> {
+            let mut g = gw.lock().unwrap();
+            check_hdrs(&mut g, &headers, "grant");
+            let slice_id = req.slice_id.clone();
+            let generation = g.generation;
+            g.grants.push(req);
+            axum::Json(SliceGrantResponse {
+                gateway_generation: generation,
+                slice_id,
+                journaled_at_unix_ms: 1_700_000_000_000,
+            })
+        }
+
+        async fn handle_revoke(
+            State(gw): State<SharedGw>,
+            headers: HeaderMap,
+            AxPath(slice_id): AxPath<String>,
+            axum::Json(_req): axum::Json<SliceRevokeRequest>,
+        ) -> axum::Json<SliceClosedResponse> {
+            let mut g = gw.lock().unwrap();
+            check_hdrs(&mut g, &headers, "revoke");
+            g.revoked.push(slice_id.clone());
+            g.next_mark_seq += 1;
+            let seq = g.next_mark_seq;
+            let generation = g.generation;
+            let cost = g.cost_per_slice;
+            let grant = g
+                .grants
+                .iter()
+                .find(|r| r.slice_id == slice_id)
+                .cloned()
+                .expect("slice granted on this gateway");
+            let mark = MarkRecord {
+                gateway_generation: generation,
+                mark_seq: seq,
+                slice_id: slice_id.clone(),
+                attempt_id: grant.attempt_id,
+                model: "claude-sonnet-5-5".to_owned(),
+                protocol: grant.protocol,
+                opened_at_unix_ms: 1_700_000_000_000,
+                closed_at_unix_ms: Some(1_700_000_000_050),
+                terminal: MarkTerminal::Completed {
+                    usage: MarkUsage {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                        cost_micros: cost,
+                    },
+                    delivered: true,
+                },
+            };
+            let spent_cost = cost.unwrap_or(0);
+            let unspent_cost = grant
+                .grant_cost_micros
+                .map_or(0, |c| c.saturating_sub(spent_cost));
+            axum::Json(SliceClosedResponse {
+                gateway_generation: generation,
+                slice_id,
+                marks: vec![mark],
+                total_tokens_used: 150,
+                total_cost_micros_used: spent_cost,
+                unspent_tokens_returned: 0,
+                unspent_cost_micros_returned: unspent_cost,
+                has_unknown_usage: false,
+            })
+        }
+
+        async fn spawn_gw(
+            generation: u64,
+            token: &str,
+            expect_cf: bool,
+            cost_per_slice: Option<u64>,
+        ) -> (SharedGw, String, tokio::task::JoinHandle<()>) {
+            let st = Arc::new(Mutex::new(MockGw {
+                generation,
+                expected_token: token.to_owned(),
+                expect_cf,
+                cost_per_slice,
+                next_mark_seq: 0,
+                grants: Vec::new(),
+                revoked: Vec::new(),
+                violations: Vec::new(),
+            }));
+            let app = Router::new()
+                .route("/control/v1/slices", post(handle_grant))
+                .route("/control/v1/slices/{slice_id}/revoke", post(handle_revoke))
+                .with_state(Arc::clone(&st));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (st, url, task)
+        }
+
+        // Two concurrent gateways at DIFFERENT generations: api_key (gen 5, $0.005/slice) and oauth (gen 1).
+        let (gw_api_st, gw_api_url, gw_api_task) = spawn_gw(5, "cf-tok", true, Some(5_000)).await;
+        let (gw_oauth_st, gw_oauth_url, gw_oauth_task) =
+            spawn_gw(1, "oauth-tok", false, None).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let oauth_tok_file = dir.path().join("oauth.tok");
+        std::fs::write(&oauth_tok_file, "oauth-tok\n").unwrap();
+        std::fs::set_permissions(&oauth_tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let args = serve_args(&[
+            "--gateway-url-api-key",
+            &gw_api_url,
+            "--gateway-url-oauth",
+            &gw_oauth_url,
+            "--gateway-control-token",
+            "cf-tok",
+            "--gateway-control-token-oauth-file",
+            oauth_tok_file.to_str().unwrap(),
+            "--gateway-cf-access-client-id",
+            "cf-id-unit",
+            "--gateway-cf-access-client-secret",
+            "cf-sec-unit",
+            "--gateway-oauth-no-cf-access",
+        ])
+        .expect("parse multi-gateway serve args");
+        let routes = Arc::new(GatewayRouteTable::from_args(&args.gateway).expect("route table"));
+
+        let db_path = dir.path().join("operational.db");
+        let db = Arc::new(OperationalDb::open(&db_path).unwrap());
+        let cas = Arc::new(
+            kata_core::store::CasStore::open(dir.path().join("cas.db"), dir.path().join("cas"))
+                .unwrap(),
+        );
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let settler = Arc::new(ControlGatewaySliceSettler {
+            routes: Arc::clone(&routes),
+            operational: Arc::clone(&db),
+            grace: Duration::from_secs(5),
+            escrow_returned_notify: Arc::clone(&notify),
+        });
+        let minter = ControlGatewaySliceMinter {
+            routes: Arc::clone(&routes),
+            operational: Arc::clone(&db),
+            cas: Arc::clone(&cas),
+            settler: Arc::clone(&settler),
+            chunk_tokens: 50_000,
+            chunk_cost_micros: 10_000,
+        };
+
+        let node = AdmittedNode {
+            node_id: "node-hybrid-1".to_owned(),
+            node_name: "hybrid-1".to_owned(),
+            public_key_hex: "11".repeat(32),
+            slots: 4,
+            state: kata_node_session::NodeState::Admitted,
+            generation: 1,
+            current_incarnation: 1,
+            admitted_at_unix: 1_700_000_000,
+            revoked_at_unix: None,
+            gateway_mirrored_at_unix: None,
+        };
+
+        let seed_dispatch = |tag: u8,
+                             principal: Option<(&str, Option<u64>)>,
+                             cred_mode: CredentialMode|
+         -> (Ulid, Ulid, DispatchFrame) {
+            let exec_id = Ulid::new();
+            let prog = kata_program::execution_program::compile_starlark_execution_program(
+                "s = stage(id = \"s\", agent = \"default\", prompt = \"hi\")\nworkflow(\"w\", root = [s])\n",
+                "w.star",
+                &[],
+            )
+            .unwrap();
+            let prog_rec = kata_core::operational::ProgramRecord {
+                program_hash: prog.program_hash,
+                schema_version: i64::from(prog.schema_version),
+                program_json: serde_json::to_vec(&prog).unwrap(),
+            };
+            let inv = kata_core::operational::InvocationRecord {
+                schema_version: 3,
+                kind: kata_core::operational::InvocationKind::Workflow,
+                admission_digest: kata_types::identity_algebra::AdmissionDigest(
+                    kata_types::primitives::ContentHash::new([tag; 32]),
+                ),
+                invocation_json: br#"{"schema_version":3}"#.to_vec(),
+            };
+            db.submit_execution(exec_id, &prog_rec, &inv).unwrap();
+            db.mark_running(exec_id).unwrap();
+            if let Some((who, cap)) = principal {
+                db.set_execution_submission_principal(exec_id, who, cap)
+                    .unwrap();
+            }
+            let attempt_id = Ulid::new();
+            let spec = kata_core::operational::AttemptClaimSpec {
+                stage_id: "s".to_owned(),
+                run_ordinal: 0,
+                worker_id: Some("node-hybrid-1".to_owned()),
+                initial_state: kata_core::operational::AttemptLifecycle::Pending
+                    .as_str()
+                    .to_owned(),
+                assignment_json: br#"{"capsule":{"stage":"s"}}"#.to_vec(),
+                occurrence: kata_core::operational::OccurrenceBinding::new(
+                    OccurrenceRef::new(
+                        kata_types::workflow::ExecutionId(exec_id),
+                        prog.program_hash,
+                        OperationContractId(kata_types::primitives::ContentHash::new([tag; 32])),
+                        OperationPath(vec![u32::from(tag)]),
+                    ),
+                    None,
+                    None,
+                ),
+            };
+            db.dispatch_attempt(
+                exec_id,
+                attempt_id,
+                Ulid::new(),
+                &spec,
+                &kata_core::operational::CommandSpec {
+                    command_json: br#"{"dispatch":"capsule"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+
+            let credential = match cred_mode {
+                CredentialMode::ApiKey => TurnCredentialRef {
+                    mode: CredentialMode::ApiKey,
+                    source: CredentialSource::EnvVar {
+                        var: SmolStr::new("ANTHROPIC_API_KEY"),
+                    },
+                },
+                CredentialMode::Subscription => TurnCredentialRef {
+                    mode: CredentialMode::Subscription,
+                    source: CredentialSource::KataLogin,
+                },
+            };
+            let capsule = Capsule::new(
+                OccurrenceId(kata_types::primitives::ContentHash::new([tag; 32])),
+                PreparedActionId(kata_types::primitives::ContentHash::new([tag + 1; 32])),
+                EnvironmentId(kata_types::primitives::ContentHash::new([tag + 2; 32])),
+                PlatformId(kata_types::primitives::ContentHash::new([tag + 3; 32])),
+                Vec::new(),
+                CapsuleProcess::Agent(AgentTurnSpec {
+                    adapter: AdapterKind::NanocodeAnthropic,
+                    provider: None,
+                    model: Some(SmolStr::new("claude-sonnet-5-5")),
+                    reasoning_effort: None,
+                    output_schema: None,
+                    prompt: ArtifactId(kata_types::primitives::ContentHash::new([tag + 4; 32])),
+                    credential: Some(credential),
+                    env: std::collections::BTreeMap::new(),
+                }),
+                CapsuleNetwork::Offline,
+                None,
+                CapsuleBudgets {
+                    wall_time_ms: 60_000,
+                    output_bytes: 64 * 1024,
+                    result_bytes: 64 * 1024,
+                    result_entries: 64,
+                    work_delta_bytes: 64 * 1024,
+                    work_delta_entries: 64,
+                    memory_bytes: 512 * 1024 * 1024,
+                    process_count: 64,
+                },
+                None,
+            )
+            .expect("construct agent capsule");
+            let cap_bytes = serde_json::to_vec(&capsule).unwrap();
+            let obj = cas.put_durable(&cap_bytes).unwrap();
+            let frame =
+                DispatchFrame::Capsule(Box::new(kata_transport::types::CapsuleAssignment {
+                    attempt_id,
+                    execution_id: exec_id,
+                    occurrence_id: OccurrenceId(kata_types::primitives::ContentHash::new(
+                        [tag; 32],
+                    )),
+                    capsule: kata_transport::types::CapsuleRef {
+                        id: capsule.id(),
+                        object: obj.object_id(),
+                        size_bytes: u64::try_from(cap_bytes.len()).unwrap(),
+                    },
+                    lease_epoch: 1,
+                    placed_on: SmolStr::new("node-hybrid-1"),
+                    command_id: Some(Ulid::new()),
+                    effect_domain: Some(kata_types::identity::WorkerEffectDomain {
+                        source_main: "ctrl".to_owned(),
+                        membrane: kata_types::identity::WorkerMembraneId(Ulid::new()),
+                        enrollment: Ulid::new(),
+                    }),
+                    start_deadline_ms: Some(60_000),
+                    progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+                    trace: kata_transport::types::TraceContext::default(),
+                    isolation: Some(kata_types::sandbox::IsolationClass::Oci),
+                    worker_incarnation: 1,
+                    control_generation: 1,
+                    control_incarnation: 1,
+                }));
+            (exec_id, attempt_id, frame)
+        };
+
+        // 1. ApiKey execution #1 by `alice` ($0.01 cap) -> routes to mock-gw-api (gen 5), settles $0.005.
+        let (_e1, att1, f1) =
+            seed_dispatch(10, Some(("alice", Some(10_000))), CredentialMode::ApiKey);
+        let g1 = minter
+            .mint_for_dispatch(&node, &f1)
+            .await
+            .expect("mint api #1")
+            .expect("agent gets slice");
+        assert_eq!(g1.gateway_url, gw_api_url);
+        assert_eq!(g1.login_mode, "api_key");
+        assert!(settler.may_have_slice(att1));
+        let s1 = settler.close_before_settlement(att1, true, "done").await;
+        assert!(matches!(
+            s1,
+            kata_workflow::dispatcher::GatewaySliceCloseOutcome::Closed {
+                has_unknown_usage: false,
+                ..
+            }
+        ));
+
+        // 2. ClaudeOAuth execution by `carol` (no USD cap) -> routes to mock-gw-oauth (gen 1),
+        //    settles mark_seq=1 WITHOUT colliding with gen 5 or freezing `principal:alice`!
+        let (_e2, att2, f2) =
+            seed_dispatch(20, Some(("carol", None)), CredentialMode::Subscription);
+        let g2 = minter
+            .mint_for_dispatch(&node, &f2)
+            .await
+            .expect("mint oauth")
+            .expect("agent gets slice");
+        assert_eq!(g2.gateway_url, gw_oauth_url);
+        assert_eq!(g2.login_mode, "claude_oauth");
+        assert!(settler.may_have_slice(att2));
+        let s2 = settler.close_before_settlement(att2, true, "done").await;
+        assert!(matches!(
+            s2,
+            kata_workflow::dispatcher::GatewaySliceCloseOutcome::Closed {
+                has_unknown_usage: false,
+                ..
+            }
+        ));
+
+        // 3. ApiKey execution #2 by `alice` -> routes to mock-gw-api (gen 5), settles second $0.005
+        //    (cumulative $0.010 == $0.010 cap).
+        let (_e3, att3, f3) =
+            seed_dispatch(30, Some(("alice", Some(10_000))), CredentialMode::ApiKey);
+        let g3 = minter
+            .mint_for_dispatch(&node, &f3)
+            .await
+            .expect("mint api #2")
+            .expect("agent gets slice");
+        assert_eq!(g3.gateway_url, gw_api_url);
+        assert!(settler.may_have_slice(att3));
+        let s3 = settler.close_before_settlement(att3, true, "done").await;
+        assert!(matches!(
+            s3,
+            kata_workflow::dispatcher::GatewaySliceCloseOutcome::Closed {
+                has_unknown_usage: false,
+                ..
+            }
+        ));
+
+        // 4. ApiKey execution #3 by `alice` -> REFUSED fail-closed because `principal:alice` $0.010 cap is exhausted!
+        let (_e4, _att4, f4) =
+            seed_dispatch(40, Some(("alice", Some(10_000))), CredentialMode::ApiKey);
+        let exhausted = minter
+            .mint_for_dispatch(&node, &f4)
+            .await
+            .expect_err("principal:alice spend cap must refuse 3rd execution");
+        assert!(
+            exhausted.contains("principal:alice") && exhausted.contains("budget exhausted"),
+            "expected principal:alice budget exhausted refusal, got: {exhausted}"
+        );
+
+        // Verify both mock gateways saw zero header violations and exact routing split.
+        {
+            let api_g = gw_api_st.lock().unwrap();
+            assert!(api_g.violations.is_empty(), "{:?}", api_g.violations);
+            assert_eq!(api_g.grants.len(), 2);
+            assert_eq!(api_g.revoked.len(), 2);
+            assert!(
+                api_g
+                    .grants
+                    .iter()
+                    .all(|r| r.login_mode == LoginMode::ApiKey)
+            );
+            assert!(api_g.grants.iter().all(|r| {
+                r.scopes
+                    .iter()
+                    .any(|s| s.scope_id == "principal:alice" && s.max_cost_micros == Some(10_000))
+            }));
+
+            let oauth_g = gw_oauth_st.lock().unwrap();
+            assert!(oauth_g.violations.is_empty(), "{:?}", oauth_g.violations);
+            assert_eq!(oauth_g.grants.len(), 1);
+            assert_eq!(oauth_g.revoked.len(), 1);
+            assert_eq!(oauth_g.grants[0].login_mode, LoginMode::ClaudeOAuth);
+        }
+
+        // Independent read-only SQLite verification of gateway_slices, adopted_gateway_marks, and gateway_budget_scopes!
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut mark_stmt = ro
+            .prepare(
+                "SELECT gateway_id, gateway_generation, mark_seq FROM adopted_gateway_marks \
+                 ORDER BY gateway_id, mark_seq",
+            )
+            .unwrap();
+        let marks: Vec<(String, i64, i64)> = mark_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(marks.contains(&(gw_api_url.clone(), 5, 1)), "{marks:?}");
+        assert!(marks.contains(&(gw_api_url.clone(), 5, 2)), "{marks:?}");
+        assert!(marks.contains(&(gw_oauth_url.clone(), 1, 1)), "{marks:?}");
+
+        let (cap, spent, escrowed, frozen): (Option<i64>, i64, i64, Option<String>) = ro
+            .query_row(
+                "SELECT cost_limit_micros, cost_spent_micros, cost_escrowed_micros, frozen_reason \
+                 FROM gateway_budget_scopes WHERE scope_id = 'principal:alice'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(cap, Some(10_000));
+        assert_eq!(spent, 10_000);
+        assert_eq!(escrowed, 0);
+        assert_eq!(frozen, None);
+
+        gw_api_task.abort();
+        gw_oauth_task.abort();
     }
 }

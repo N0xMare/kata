@@ -42,7 +42,36 @@ pub fn sign_api_token(signing_key: &SigningKey, token: &mut ApiToken) {
     token.signature = FixedBytes::new(signature.to_bytes());
 }
 
-/// Construct and sign a scoped [`ApiToken`] in one step.
+/// Optional policy constraints bound into a v2 [`ApiToken`]'s signature.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiTokenConstraints {
+    /// Optional allowlist of repository identifiers this token may submit work against.
+    pub allowed_repos: Option<Vec<SmolStr>>,
+    /// Optional allowlist of compiled workflow names this token may admit.
+    pub allowed_workflows: Option<Vec<SmolStr>>,
+    /// Optional cumulative principal spend cap in micro-USD.
+    pub spend_cap_micros: Option<u64>,
+}
+
+impl ApiTokenConstraints {
+    /// Build policy constraints from owned [`String`] lists without requiring
+    /// callers (such as thin CLI crates) to depend directly on `smol_str`.
+    #[must_use]
+    pub fn from_strings(
+        allowed_repos: Option<Vec<String>>,
+        allowed_workflows: Option<Vec<String>>,
+        spend_cap_micros: Option<u64>,
+    ) -> Self {
+        Self {
+            allowed_repos: allowed_repos.map(|v| v.into_iter().map(SmolStr::new).collect()),
+            allowed_workflows: allowed_workflows.map(|v| v.into_iter().map(SmolStr::new).collect()),
+            spend_cap_micros,
+        }
+    }
+}
+
+/// Construct and sign a scoped [`ApiToken`] with no additional policy
+/// constraints in one step.
 ///
 /// The main calls this to mint a token for a given `scope` and `issued_for`
 /// label. `expires_at == None` mints a non-expiring token.
@@ -54,11 +83,35 @@ pub fn mint_api_token(
     issued_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
 ) -> ApiToken {
+    mint_api_token_with_constraints(
+        signing_key,
+        scope,
+        issued_for,
+        issued_at,
+        expires_at,
+        ApiTokenConstraints::default(),
+    )
+}
+
+/// Construct and sign a scoped [`ApiToken`] carrying optional repository /
+/// workflow allowlists and a cumulative per-principal spend cap.
+#[must_use]
+pub fn mint_api_token_with_constraints(
+    signing_key: &SigningKey,
+    scope: ApiScope,
+    issued_for: impl Into<SmolStr>,
+    issued_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    constraints: ApiTokenConstraints,
+) -> ApiToken {
     let mut token = ApiToken {
         scope,
         issued_for: issued_for.into(),
         issued_at,
         expires_at,
+        allowed_repos: constraints.allowed_repos,
+        allowed_workflows: constraints.allowed_workflows,
+        spend_cap_micros: constraints.spend_cap_micros,
         signature: FixedBytes::zero(),
     };
     sign_api_token(signing_key, &mut token);
@@ -160,14 +213,14 @@ mod tests {
 
     #[test]
     fn roundtrip_sign_then_verify_succeeds() {
-        let (sk, token) = mint(0x01, ApiScope::Operate, Some(expires_at()));
+        let (sk, token) = mint(0x01, ApiScope::Submitter, Some(expires_at()));
         verify_api_token(&sk.verifying_key(), &token, valid_now())
             .expect("a freshly-minted token must verify");
     }
 
     #[test]
     fn signing_is_idempotent() {
-        let (sk, mut token) = mint(0x02, ApiScope::Approve, None);
+        let (sk, mut token) = mint(0x02, ApiScope::Operator, None);
         let first = token.signature;
         sign_api_token(&sk, &mut token);
         assert_eq!(first, token.signature);
@@ -175,13 +228,54 @@ mod tests {
 
     #[test]
     fn scope_escalation_after_signing_is_rejected() {
-        // The core attack: a holder rewrites Operate → Approve on an
+        // The core attack: a holder rewrites Submitter → Operator on an
         // otherwise-valid token. The scope is bound, so the signature breaks.
-        let (sk, mut token) = mint(0x03, ApiScope::Operate, Some(expires_at()));
-        token.scope = ApiScope::Approve;
+        let (sk, mut token) = mint(0x03, ApiScope::Submitter, Some(expires_at()));
+        token.scope = ApiScope::Operator;
         let err = verify_api_token(&sk.verifying_key(), &token, valid_now())
             .expect_err("rewriting the scope must break the signature");
         assert!(matches!(err, KataError::Authentication(_)), "got {err:?}");
+        assert!(err.to_string().contains("signature is invalid"));
+    }
+
+    #[test]
+    fn constraint_tampering_after_signing_is_rejected() {
+        let sk = SigningKey::from_seed([0x09; 32]);
+        let token = mint_api_token_with_constraints(
+            &sk,
+            ApiScope::Submitter,
+            "ci-bot",
+            issued_at(),
+            Some(expires_at()),
+            ApiTokenConstraints {
+                allowed_repos: Some(vec![SmolStr::new("org/allowed")]),
+                allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+                spend_cap_micros: Some(5_000_000),
+            },
+        );
+        verify_api_token(&sk.verifying_key(), &token, valid_now())
+            .expect("unmodified constrained token verifies");
+
+        let mut widen_repo = token.clone();
+        widen_repo.allowed_repos = None;
+        let err = verify_api_token(&sk.verifying_key(), &widen_repo, valid_now())
+            .expect_err("removing allowed_repos must break signature");
+        assert!(err.to_string().contains("signature is invalid"));
+
+        let mut widen_workflow = token.clone();
+        widen_workflow
+            .allowed_workflows
+            .as_mut()
+            .unwrap()
+            .push(SmolStr::new("deploy"));
+        let err = verify_api_token(&sk.verifying_key(), &widen_workflow, valid_now())
+            .expect_err("widening allowed_workflows must break signature");
+        assert!(err.to_string().contains("signature is invalid"));
+
+        let mut raise_cap = token;
+        raise_cap.spend_cap_micros = Some(50_000_000);
+        let err = verify_api_token(&sk.verifying_key(), &raise_cap, valid_now())
+            .expect_err("raising spend_cap_micros must break signature");
         assert!(err.to_string().contains("signature is invalid"));
     }
 
@@ -214,7 +308,7 @@ mod tests {
 
     #[test]
     fn expired_token_is_rejected() {
-        let (sk, token) = mint(0x05, ApiScope::Operate, Some(expires_at()));
+        let (sk, token) = mint(0x05, ApiScope::Submitter, Some(expires_at()));
         let after = expires_at() + Duration::seconds(1);
         let err = verify_api_token(&sk.verifying_key(), &token, after)
             .expect_err("an expired token must be rejected");
@@ -224,7 +318,7 @@ mod tests {
 
     #[test]
     fn not_yet_valid_token_is_rejected() {
-        let (sk, token) = mint(0x06, ApiScope::Operate, Some(expires_at()));
+        let (sk, token) = mint(0x06, ApiScope::Viewer, Some(expires_at()));
         let before = issued_at() - Duration::seconds(1);
         let err = verify_api_token(&sk.verifying_key(), &token, before)
             .expect_err("a not-yet-valid token must be rejected");
@@ -234,7 +328,7 @@ mod tests {
 
     #[test]
     fn non_expiring_token_verifies_far_in_the_future() {
-        let (sk, token) = mint(0x07, ApiScope::Operate, None);
+        let (sk, token) = mint(0x07, ApiScope::Submitter, None);
         let far_future = Utc.timestamp_opt(4_000_000_000, 0).unwrap();
         verify_api_token(&sk.verifying_key(), &token, far_future)
             .expect("a None-expiry token never expires");
@@ -242,7 +336,7 @@ mod tests {
 
     #[test]
     fn wire_form_roundtrips_and_is_whitespace_free() {
-        let (_sk, token) = mint(0x08, ApiScope::Approve, Some(expires_at()));
+        let (_sk, token) = mint(0x08, ApiScope::Operator, Some(expires_at()));
         let encoded = encode_api_token(&token);
         assert!(
             !encoded.chars().any(char::is_whitespace),

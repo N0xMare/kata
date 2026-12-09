@@ -79,6 +79,30 @@ export type AssignmentStatus =
     worker_id: string;
   };
 
+/** One durable audit row returned by `GET /api/v1/audit`. */
+export interface AuditEntry {
+  /** Unix epoch timestamp in milliseconds when the event was recorded. */
+  at_ms: number;
+  /** High-level authorization/mutation decision (`allow` or `deny`). */
+  decision: string;
+  /** Bounded diagnostic detail (`<= 512` UTF-8 bytes; never bearer tokens or bodies). */
+  detail: string;
+  /** HTTP method (`GET`, `POST`, `PUT`, `DELETE`, ...). */
+  method: string;
+  /** Verified principal label (or `"anonymous"` / `"invalid-token"` / `"local"`). */
+  principal: string;
+  /** Matched Axum route template (never raw query strings or secrets). */
+  route_template: string;
+  /** Scope tier associated with the request (`viewer`, `submitter`, `operator`, `admin`, or `none`). */
+  scope: string;
+  /** Monotonically increasing audit sequence number. */
+  seq: number;
+  /** HTTP response status code. */
+  status_code: number;
+  /** Optional target execution or resource identifier. */
+  target_id?: string | null;
+}
+
 /** Optional request body for `POST /api/v1/executions/{id}/cancel`. */
 export interface CancelExecutionRequest {
   reason?: string | null;

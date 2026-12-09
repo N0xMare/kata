@@ -1147,6 +1147,47 @@ impl KataClient {
         Ok(())
     }
 
+    /// `GET /api/v1/audit` — list durable API authorization and mutation audit
+    /// log rows (requires `Admin` scope when signed-token auth is enabled).
+    pub async fn list_audit(
+        &self,
+        query: &crate::types::AuditQuery,
+    ) -> Result<Vec<crate::types::AuditEntry>, KataClientError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(principal) = query
+            .principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("principal", principal.to_owned()));
+        }
+        if let Some(method) = query
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("method", method.to_owned()));
+        }
+        if let Some(since_ms) = query.since_ms {
+            params.push(("since_ms", since_ms.to_string()));
+        }
+        if let Some(limit) = query.limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(offset) = query.offset {
+            params.push(("offset", offset.to_string()));
+        }
+        let mut request = self.inner.http.get(self.url("/audit"));
+        if !params.is_empty() {
+            request = request.query(&params);
+        }
+        let resp = request.send().await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
     /// `POST /api/v1/ops/{operation}` — the unified operation route.
     ///
     /// The route in front of the shared dispatch (`kata_api::op_dispatch`), through

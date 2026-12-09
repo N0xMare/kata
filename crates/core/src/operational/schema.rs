@@ -355,7 +355,14 @@ use crate::store::sqlite_backed::{self, apply_wal_pragmas};
 ///
 /// A stamp ABOVE this is a newer binary's database and is refused before SQLite
 /// is opened at all.
-pub const OPERATIONAL_SCHEMA_VERSION: i64 = 52;
+///
+/// Schema 53 batches multi-gateway isolation (`gateway_id` on `gateway_slices`
+/// and `adopted_gateway_marks` with `UNIQUE (gateway_id, gateway_generation,
+/// mark_seq)`), cross-execution principal spend-cap scoping (`scope_id` primary
+/// key on `gateway_budget_scopes` with nullable `execution_id`, plus
+/// `submitted_by` and `principal_spend_cap_micros` on `execution_lifecycle`),
+/// and the durable `api_audit_log` table.
+pub const OPERATIONAL_SCHEMA_VERSION: i64 = 53;
 
 /// Milliseconds a blocked writer/reader waits on a held SQLite lock before it
 /// surfaces `SQLITE_BUSY`. Mirrors the workspace-wide 5s posture so the single
@@ -417,14 +424,17 @@ CREATE TABLE IF NOT EXISTS invocations (
 -- outcome cannot be recorded without its reason and its intent instant, and an
 -- in-flight row cannot carry either.
 CREATE TABLE IF NOT EXISTS execution_lifecycle (
-    execution_id            BLOB    NOT NULL PRIMARY KEY,
-    state                   TEXT    NOT NULL,
-    created_at_ms           INTEGER NOT NULL,
-    terminal_outcome        TEXT,
-    terminal_reason_json    BLOB,
-    terminal_started_at_ms  INTEGER,
-    finished_at_ms          INTEGER,
+    execution_id                BLOB    NOT NULL PRIMARY KEY,
+    state                       TEXT    NOT NULL,
+    created_at_ms               INTEGER NOT NULL,
+    terminal_outcome            TEXT,
+    terminal_reason_json        BLOB,
+    terminal_started_at_ms      INTEGER,
+    finished_at_ms              INTEGER,
+    submitted_by                TEXT,
+    principal_spend_cap_micros  INTEGER,
     FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
+    CHECK (principal_spend_cap_micros IS NULL OR principal_spend_cap_micros >= 0),
     CHECK (state IN ('admitting', 'running', 'terminalizing', 'completed', 'failed', 'cancelled', 'timed_out')),
     CHECK (terminal_outcome IS NULL OR terminal_outcome IN ('completed', 'failed', 'cancelled', 'timed_out')),
     CHECK (
@@ -1658,13 +1668,15 @@ CREATE INDEX IF NOT EXISTS idx_forge_intents_execution
     ON forge_intents (execution_id, seq);
 
 -- Authoritative Model Gateway marks adopted into kata-control's operational authority
--- (ADR 0002, ADR 0003 §5). Keyed idempotently by `(gateway_generation, mark_seq)` so
--- repeated slice-close deliveries or replays never duplicate a mark.
+-- (ADR 0002, ADR 0003 §5). Keyed idempotently by `(gateway_id, gateway_generation, mark_seq)`
+-- so multiple gateways running at independent generations never collide and repeated
+-- slice-close deliveries or replays never duplicate a mark.
 CREATE TABLE IF NOT EXISTS adopted_gateway_marks (
     seq                 INTEGER NOT NULL PRIMARY KEY,
     execution_id        BLOB    NOT NULL,
     attempt_id          BLOB    NOT NULL,
     slice_id            TEXT    NOT NULL,
+    gateway_id          TEXT    NOT NULL DEFAULT '',
     gateway_generation  INTEGER NOT NULL,
     mark_seq            INTEGER NOT NULL,
     model               TEXT    NOT NULL,
@@ -1680,7 +1692,7 @@ CREATE TABLE IF NOT EXISTS adopted_gateway_marks (
     cost_micros         INTEGER,
     unknown_reason      TEXT,
     adopted_at_ms       INTEGER NOT NULL,
-    UNIQUE (gateway_generation, mark_seq),
+    UNIQUE (gateway_id, gateway_generation, mark_seq),
     FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
     FOREIGN KEY(attempt_id) REFERENCES attempts(attempt_id),
     CHECK (length(execution_id) = 16),
@@ -1718,9 +1730,13 @@ CREATE TABLE IF NOT EXISTS node_lapsed_incarnations (
 );
 
 -- Durable bounded-scope escrow ledger for Model Gateway slices (ADR 0003 §5, SliceBudget.tla).
+-- `scope_id` is globally unique: execution-scoped entries (`exec:<id>`, `stage:<id>:*`,
+-- `loop:<id>:*`) carry `execution_id` (cascading with `programs`), while cross-execution
+-- principal caps (`principal:<issued_for>`) carry `execution_id = NULL` so multiple
+-- executions by one principal share one atomic escrow ceiling.
 CREATE TABLE IF NOT EXISTS gateway_budget_scopes (
-    execution_id          BLOB    NOT NULL,
-    scope_id              TEXT    NOT NULL,
+    execution_id          BLOB,
+    scope_id              TEXT    NOT NULL PRIMARY KEY,
     token_limit           INTEGER,
     tokens_escrowed       INTEGER NOT NULL DEFAULT 0,
     tokens_spent          INTEGER NOT NULL DEFAULT 0,
@@ -1730,9 +1746,8 @@ CREATE TABLE IF NOT EXISTS gateway_budget_scopes (
     frozen_reason         TEXT,
     frozen_at_ms          INTEGER,
     created_at_ms         INTEGER NOT NULL,
-    PRIMARY KEY (execution_id, scope_id),
     FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
-    CHECK (length(execution_id) = 16),
+    CHECK (execution_id IS NULL OR length(execution_id) = 16),
     CHECK (length(scope_id) > 0),
     CHECK (token_limit IS NULL OR token_limit >= 0),
     CHECK (tokens_escrowed >= 0 AND tokens_spent >= 0),
@@ -1740,6 +1755,8 @@ CREATE TABLE IF NOT EXISTS gateway_budget_scopes (
     CHECK (cost_escrowed_micros >= 0 AND cost_spent_micros >= 0),
     CHECK ((frozen_reason IS NULL) = (frozen_at_ms IS NULL))
 );
+CREATE INDEX IF NOT EXISTS idx_gateway_budget_scopes_execution
+    ON gateway_budget_scopes (execution_id) WHERE execution_id IS NOT NULL;
 
 -- Durable per-attempt Model Gateway slice lifecycle (ADR 0003 §5, SliceBudget.tla).
 CREATE TABLE IF NOT EXISTS gateway_slices (
@@ -1749,6 +1766,7 @@ CREATE TABLE IF NOT EXISTS gateway_slices (
     node_id               TEXT    NOT NULL,
     node_public_key_hex   TEXT    NOT NULL,
     node_incarnation      INTEGER NOT NULL,
+    gateway_id            TEXT    NOT NULL DEFAULT '',
     gateway_generation    INTEGER NOT NULL DEFAULT 0,
     protocol              TEXT    NOT NULL,
     login_mode            TEXT    NOT NULL,
@@ -1780,6 +1798,8 @@ CREATE INDEX IF NOT EXISTS idx_gateway_slices_execution
     ON gateway_slices (execution_id, status);
 CREATE INDEX IF NOT EXISTS idx_gateway_slices_owed_status
     ON gateway_slices (status) WHERE status IN ('revoking', 'unclosed');
+CREATE INDEX IF NOT EXISTS idx_gateway_slices_gateway_status
+    ON gateway_slices (gateway_id, status);
 
 -- Join table linking each Model Gateway slice to its enclosing bounded scopes.
 CREATE TABLE IF NOT EXISTS gateway_slice_scopes (
@@ -1788,12 +1808,34 @@ CREATE TABLE IF NOT EXISTS gateway_slice_scopes (
     scope_id              TEXT    NOT NULL,
     PRIMARY KEY (slice_id, scope_id),
     FOREIGN KEY(slice_id) REFERENCES gateway_slices(slice_id) ON DELETE CASCADE,
-    FOREIGN KEY(execution_id, scope_id) REFERENCES gateway_budget_scopes(execution_id, scope_id) ON DELETE CASCADE,
+    FOREIGN KEY(scope_id) REFERENCES gateway_budget_scopes(scope_id) ON DELETE CASCADE,
     CHECK (length(execution_id) = 16),
     CHECK (length(scope_id) > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_gateway_slice_scopes_scope
+    ON gateway_slice_scopes (scope_id, execution_id);
+CREATE INDEX IF NOT EXISTS idx_gateway_slice_scopes_execution
     ON gateway_slice_scopes (execution_id, scope_id);
+
+-- Durable API mutation and authorization-refusal audit log.
+CREATE TABLE IF NOT EXISTS api_audit_log (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms           INTEGER NOT NULL,
+    principal       TEXT    NOT NULL,
+    scope           TEXT    NOT NULL,
+    method          TEXT    NOT NULL,
+    route_template  TEXT    NOT NULL,
+    target_id       TEXT,
+    status_code     INTEGER NOT NULL,
+    decision        TEXT    NOT NULL,
+    detail          TEXT    NOT NULL,
+    CHECK (status_code >= 100 AND status_code <= 599),
+    CHECK (length(CAST(detail AS BLOB)) <= 512)
+);
+CREATE INDEX IF NOT EXISTS idx_api_audit_at
+    ON api_audit_log (at_ms DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_api_audit_principal
+    ON api_audit_log (principal, at_ms DESC, seq DESC);
 ";
 
 /// The complete, coherent operational DDL — [`CREATE_OPERATIONAL_SCHEMA_TEMPLATE`]
@@ -1865,6 +1907,7 @@ pub const OPERATIONAL_TABLES: &[&str] = &[
     "gateway_budget_scopes",
     "gateway_slices",
     "gateway_slice_scopes",
+    "api_audit_log",
 ];
 
 /// Every table's declared COLUMN SET, in declaration order — the SHAPE the
@@ -1928,6 +1971,8 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "terminal_reason_json",
             "terminal_started_at_ms",
             "finished_at_ms",
+            "submitted_by",
+            "principal_spend_cap_micros",
         ],
     ),
     (
@@ -2209,6 +2254,7 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "execution_id",
             "attempt_id",
             "slice_id",
+            "gateway_id",
             "gateway_generation",
             "mark_seq",
             "model",
@@ -2269,6 +2315,7 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "node_id",
             "node_public_key_hex",
             "node_incarnation",
+            "gateway_id",
             "gateway_generation",
             "protocol",
             "login_mode",
@@ -2287,6 +2334,21 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
     (
         "gateway_slice_scopes",
         &["slice_id", "execution_id", "scope_id"],
+    ),
+    (
+        "api_audit_log",
+        &[
+            "seq",
+            "at_ms",
+            "principal",
+            "scope",
+            "method",
+            "route_template",
+            "target_id",
+            "status_code",
+            "decision",
+            "detail",
+        ],
     ),
 ];
 
@@ -2333,10 +2395,15 @@ pub const OPERATIONAL_INDEXES: &[&str] = &[
     "idx_forge_intents_execution",
     "idx_adopted_gateway_marks_attempt",
     "idx_adopted_gateway_marks_execution",
+    "idx_gateway_budget_scopes_execution",
     "idx_gateway_slices_attempt",
     "idx_gateway_slices_execution",
     "idx_gateway_slices_owed_status",
+    "idx_gateway_slices_gateway_status",
     "idx_gateway_slice_scopes_scope",
+    "idx_gateway_slice_scopes_execution",
+    "idx_api_audit_at",
+    "idx_api_audit_principal",
 ];
 
 struct OperationalIndexContract {
@@ -2615,6 +2682,13 @@ const OPERATIONAL_INDEX_CONTRACTS: &[OperationalIndexContract] = &[
         predicate: None,
     },
     OperationalIndexContract {
+        name: "idx_gateway_budget_scopes_execution",
+        table: "gateway_budget_scopes",
+        columns: &["execution_id"],
+        unique: false,
+        predicate: Some("execution_id IS NOT NULL"),
+    },
+    OperationalIndexContract {
         name: "idx_gateway_slices_attempt",
         table: "gateway_slices",
         columns: &["attempt_id"],
@@ -2636,9 +2710,37 @@ const OPERATIONAL_INDEX_CONTRACTS: &[OperationalIndexContract] = &[
         predicate: Some("status IN ('revoking', 'unclosed')"),
     },
     OperationalIndexContract {
+        name: "idx_gateway_slices_gateway_status",
+        table: "gateway_slices",
+        columns: &["gateway_id", "status"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
         name: "idx_gateway_slice_scopes_scope",
         table: "gateway_slice_scopes",
+        columns: &["scope_id", "execution_id"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_gateway_slice_scopes_execution",
+        table: "gateway_slice_scopes",
         columns: &["execution_id", "scope_id"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_api_audit_at",
+        table: "api_audit_log",
+        columns: &["at_ms", "seq"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_api_audit_principal",
+        table: "api_audit_log",
+        columns: &["principal", "at_ms", "seq"],
         unique: false,
         predicate: None,
     },
@@ -2813,6 +2915,7 @@ const ADOPTED_GATEWAY_MARK_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
     ("execution_id", "BLOB", 1, 0),
     ("attempt_id", "BLOB", 1, 0),
     ("slice_id", "TEXT", 1, 0),
+    ("gateway_id", "TEXT", 1, 0),
     ("gateway_generation", "INTEGER", 1, 0),
     ("mark_seq", "INTEGER", 1, 0),
     ("model", "TEXT", 1, 0),

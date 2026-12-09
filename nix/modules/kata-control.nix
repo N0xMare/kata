@@ -96,6 +96,58 @@ in
       description = "Absolute host path to an owner-only (`0600`) file holding the Cloudflare Access Service Token client secret (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
+    gateway = {
+      routes = {
+        apiKey = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional Model Gateway URL dedicated to `api_key` slices (e.g. Cloudflare `GatewayDO`).";
+        };
+
+        oauth = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional Model Gateway URL shorthand for all OAuth subscription modes (`claude_oauth`, `chat_gpt_oauth`, `google_oauth`).";
+        };
+
+        claudeOauth = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional Model Gateway URL override specifically for `claude_oauth` slices.";
+        };
+
+        chatgptOauth = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional Model Gateway URL override specifically for `chat_gpt_oauth` slices.";
+        };
+
+        googleOauth = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional Model Gateway URL override specifically for `google_oauth` slices.";
+        };
+      };
+
+      oauthControlTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional absolute host path to an owner-only (`0600`) file holding the control-plane bearer token for OAuth Model Gateway routes (typed `str` so Nix never copies secrets into `/nix/store`).";
+      };
+
+      oauthNoCfAccess = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "When true, omit Cloudflare Access headers on OAuth Model Gateway routes while still sending them to the default / `apiKey` endpoint.";
+      };
+
+      cfAccessOnlyDefault = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "When true, send Cloudflare Access headers ONLY to `gatewayUrl` (omitting them from mode-specific route overrides).";
+      };
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -260,6 +312,26 @@ in
         ++ lib.optional (cfg.effectsSocket != null) "KATA_EFFECTS_SOCKET=${cfg.effectsSocket}"
         ++ lib.optional (cfg.effectsRepoName != null) "KATA_EFFECTS_REPO_NAME=${cfg.effectsRepoName}"
         ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
+        ++ lib.optional (
+          cfg.gateway.routes.apiKey != null
+        ) "KATA_GATEWAY_URL_API_KEY=${cfg.gateway.routes.apiKey}"
+        ++ lib.optional (
+          cfg.gateway.routes.oauth != null
+        ) "KATA_GATEWAY_URL_OAUTH=${cfg.gateway.routes.oauth}"
+        ++ lib.optional (
+          cfg.gateway.routes.claudeOauth != null
+        ) "KATA_GATEWAY_URL_CLAUDE_OAUTH=${cfg.gateway.routes.claudeOauth}"
+        ++ lib.optional (
+          cfg.gateway.routes.chatgptOauth != null
+        ) "KATA_GATEWAY_URL_CHATGPT_OAUTH=${cfg.gateway.routes.chatgptOauth}"
+        ++ lib.optional (
+          cfg.gateway.routes.googleOauth != null
+        ) "KATA_GATEWAY_URL_GOOGLE_OAUTH=${cfg.gateway.routes.googleOauth}"
+        ++ lib.optional (
+          cfg.gateway.oauthControlTokenFile != null
+        ) "KATA_GATEWAY_CONTROL_TOKEN_OAUTH_FILE=${cfg.gateway.oauthControlTokenFile}"
+        ++ lib.optional cfg.gateway.oauthNoCfAccess "KATA_GATEWAY_OAUTH_NO_CF_ACCESS=true"
+        ++ lib.optional cfg.gateway.cfAccessOnlyDefault "KATA_GATEWAY_CF_ACCESS_ONLY_DEFAULT=true"
         ++ lib.optional (
           cfg.gatewayCfAccessClientId != null
         ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"

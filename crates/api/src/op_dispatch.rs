@@ -75,8 +75,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use ulid::Ulid;
 
+use crate::auth::{VerifiedApiToken, enforce_admission_constraints};
 use crate::executor::{
-    ApprovalFailure, ExecutorError, StopDischargeAssertion, WorkflowExecutor, WorktreeFailure,
+    ApprovalFailure, ExecutorError, StopDischargeAssertion, SubmissionPrincipal, WorkflowExecutor,
+    WorktreeFailure,
 };
 
 /// Dispatch one operation against a booted engine, returning the operation's
@@ -93,58 +95,72 @@ use crate::executor::{
 /// for a malformed request (`usage`), a missing execution/workflow
 /// (`not_found`), a state conflict (`conflict`), or an engine-internal failure
 /// (`engine`).
+/// Outcome of invoking an operation with authenticated token constraints.
+pub(crate) enum OpDispatchOutcome {
+    /// Standard enveloped response (`200 OK` on `/api/v1/ops/{operation}`).
+    Envelope {
+        envelope: OpEnvelope<Value>,
+        target_id: Option<String>,
+    },
+    /// Fail-closed policy refusal (e.g. token `allowed_workflows` /
+    /// `allowed_repos` mismatch) surfaced as HTTP `403 Forbidden`.
+    Forbidden(String),
+}
+
+enum OpInvokeError {
+    Op(OpError),
+    Forbidden(String),
+}
+
+impl From<OpError> for OpInvokeError {
+    fn from(err: OpError) -> Self {
+        Self::Op(err)
+    }
+}
+
 pub async fn invoke_operation(
     engine: &Arc<WorkflowExecutor>,
     op: Operation,
     arguments: Value,
 ) -> Result<Value, OpError> {
-    invoke_operation_as(engine, op, arguments, None).await
+    match invoke_operation_with_auth(engine, op, arguments, None, None, None).await {
+        Ok(value) => Ok(value),
+        Err(OpInvokeError::Op(err)) => Err(err),
+        Err(OpInvokeError::Forbidden(reason)) => Err(OpError::usage(reason)),
+    }
 }
 
-/// [`invoke_operation`] on behalf of the `principal` the calling TRANSPORT proved.
-///
-/// A gate's decision records the principal, so approving or rejecting one through a
-/// face that proves none (`None` — [`invoke_operation`]'s callers, the MCP face of the
-/// CLI/MCP/API conformance test among them) is refused
-/// `approval_principal_unproven`. A `discharge_stop` under a proved token must name
-/// that token's `issued_for` as its `operator` ([`discharge_stop`]). The REST `/ops`
-/// face passes the principal its auth layer attached (`crate::auth::ApiPrincipal`).
-///
-/// # Errors
-///
-/// [`invoke_operation`]'s.
-async fn invoke_operation_as(
+async fn invoke_operation_with_auth(
     engine: &Arc<WorkflowExecutor>,
     op: Operation,
     arguments: Value,
     principal: Option<&kata_types::approval::ApprovalPrincipal>,
-) -> Result<Value, OpError> {
+    verified_token: Option<&VerifiedApiToken>,
+    target_repo: Option<&str>,
+) -> Result<Value, OpInvokeError> {
     match op {
-        // Author (project scaffolding) is a workstation-local operation: its
-        // starter templates and `ConfigManager` wiring live in the CLI/MCP local
-        // binding (`kata init`), not in the execution engine. The engine face
-        // classifies it as a usage error rather than pretending to serve it.
         Operation::Author => Err(OpError::usage(
             "author (project scaffolding) is a workstation-local operation served \
              by the CLI (`kata init`) and the MCP local binding; an execution \
              node does not scaffold project config",
-        )),
-        Operation::Check => check(engine, arguments).await,
-        Operation::Run => run(engine, arguments).await,
-        Operation::Observe => observe(engine, arguments).await,
-        Operation::List => list(engine, arguments),
-        Operation::Wait => wait(engine, arguments).await,
-        Operation::Pause => pause(engine, arguments),
-        Operation::Resume => resume(engine, arguments),
-        Operation::StageOutput => stage_output(engine, arguments),
-        Operation::CandidateDiff => candidate_diff(engine, arguments).await,
-        Operation::ClusterStatus => cluster_status(engine, arguments),
-        Operation::Approve => approve(engine, arguments, principal).await,
-        Operation::Reject => reject(engine, arguments, principal),
-        Operation::Cancel => cancel(engine, arguments).await,
-        Operation::Promote => promote(engine, arguments),
-        Operation::DischargeStop => discharge_stop(engine, arguments, principal),
-        Operation::ForgeReconcile => forge_reconcile(engine, arguments).await,
+        )
+        .into()),
+        Operation::Check => Ok(check(engine, arguments).await?),
+        Operation::Run => run(engine, arguments, verified_token, target_repo).await,
+        Operation::Observe => Ok(observe(engine, arguments).await?),
+        Operation::List => Ok(list(engine, arguments)?),
+        Operation::Wait => Ok(wait(engine, arguments).await?),
+        Operation::Pause => Ok(pause(engine, arguments)?),
+        Operation::Resume => Ok(resume(engine, arguments)?),
+        Operation::StageOutput => Ok(stage_output(engine, arguments)?),
+        Operation::CandidateDiff => Ok(candidate_diff(engine, arguments).await?),
+        Operation::ClusterStatus => Ok(cluster_status(engine, arguments)?),
+        Operation::Approve => Ok(approve(engine, arguments, principal).await?),
+        Operation::Reject => Ok(reject(engine, arguments, principal)?),
+        Operation::Cancel => Ok(cancel(engine, arguments).await?),
+        Operation::Promote => Ok(promote(engine, arguments)?),
+        Operation::DischargeStop => Ok(discharge_stop(engine, arguments, principal)?),
+        Operation::ForgeReconcile => Ok(forge_reconcile(engine, arguments).await?),
     }
 }
 
@@ -155,44 +171,29 @@ async fn invoke_operation_as(
 ///
 /// The `match` is exhaustive over [`Operation`]: adding a variant fails to
 /// compile until its scope is declared here — the same anti-drift guarantee
-/// [`invoke_operation`] gives for the executor binding. Read, scaffold, submit,
-/// wait, and runtime lifecycle controls (`pause` / `resume` / `cancel`) are `Operate`;
-/// human-gate and destructive landing mutations stay `Approve`.
+/// [`invoke_operation`] gives for the executor binding. Read-only inspection
+/// and local compile/scaffold operations are `Viewer`, workload-driving
+/// mutations (`run` / `pause` / `resume` / `cancel`) are `Submitter`, and
+/// human-gate/authority mutations stay `Operator`.
 #[must_use]
 pub const fn operation_required_scope(op: Operation) -> ApiScope {
     match op {
-        // Workstation scaffolding, compile, submit, inspect, and operational
-        // lifecycle controls (pause / resume / cancel). An orchestrator agent
-        // legitimately drives all of these without being able to self-approve
-        // human gates or promote onto trunk.
         Operation::Author
         | Operation::Check
-        | Operation::Run
         | Operation::Observe
         | Operation::List
         | Operation::Wait
-        | Operation::Pause
-        | Operation::Resume
-        | Operation::Cancel
         | Operation::StageOutput
         | Operation::CandidateDiff
-        | Operation::ClusterStatus => ApiScope::Operate,
-        // Human-gate mutations: resolving a parked gate or promoting a
-        // candidate workspace. The workload must never authorize these for itself.
+        | Operation::ClusterStatus => ApiScope::Viewer,
+        Operation::Run | Operation::Pause | Operation::Resume | Operation::Cancel => {
+            ApiScope::Submitter
+        }
         Operation::Approve
         | Operation::Reject
         | Operation::Promote
-        // `DischargeStop` belongs here: it DISCHARGES a safety latch that
-        // refuses a destructive workspace reclaim, on nothing but the caller's
-        // own word — there is no probe to check it against. A workload that
-        // could discharge its own stops could assert its way out of the refusal
-        // that exists to stop it writing to a workspace kata is about to
-        // reclaim.
         | Operation::DischargeStop
-        // `ForgeReconcile` drives a forge export's wire effects: after an
-        // observer's NOT PERFORMED it pushes or opens a pull request. The sweep
-        // would issue the same, but the workload must not choose when.
-        | Operation::ForgeReconcile => ApiScope::Approve,
+        | Operation::ForgeReconcile => ApiScope::Operator,
     }
 }
 
@@ -206,16 +207,56 @@ pub async fn invoke_operation_enveloped(
     invoke_operation_enveloped_as(engine, op, arguments, None).await
 }
 
-/// [`invoke_operation_as`] wrapped in the shared [`OpEnvelope`].
+/// [`invoke_operation_with_auth`] wrapped in the shared [`OpEnvelope`] without
+/// token allowlist constraints.
 pub async fn invoke_operation_enveloped_as(
     engine: &Arc<WorkflowExecutor>,
     op: Operation,
     arguments: Value,
     principal: Option<&kata_types::approval::ApprovalPrincipal>,
 ) -> OpEnvelope<Value> {
-    match invoke_operation_as(engine, op, arguments, principal).await {
+    match invoke_operation_with_auth(engine, op, arguments, principal, None, None).await {
         Ok(data) => OpEnvelope::ok(op, data),
-        Err(error) => OpEnvelope::err(op, error),
+        Err(OpInvokeError::Op(error)) => OpEnvelope::err(op, error),
+        Err(OpInvokeError::Forbidden(reason)) => OpEnvelope::err(op, OpError::usage(reason)),
+    }
+}
+
+/// REST `/api/v1/ops/{operation}` dispatch carrying full authenticated token
+/// constraints (`allowed_workflows`, `allowed_repos`, `spend_cap_micros`).
+pub(crate) async fn invoke_operation_enveloped_with_auth(
+    engine: &Arc<WorkflowExecutor>,
+    op: Operation,
+    arguments: Value,
+    principal: Option<&kata_types::approval::ApprovalPrincipal>,
+    verified_token: Option<&VerifiedApiToken>,
+    target_repo: Option<&str>,
+) -> OpDispatchOutcome {
+    match invoke_operation_with_auth(
+        engine,
+        op,
+        arguments,
+        principal,
+        verified_token,
+        target_repo,
+    )
+    .await
+    {
+        Ok(data) => {
+            let target_id = data
+                .get("execution_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            OpDispatchOutcome::Envelope {
+                envelope: OpEnvelope::ok(op, data),
+                target_id,
+            }
+        }
+        Err(OpInvokeError::Op(error)) => OpDispatchOutcome::Envelope {
+            envelope: OpEnvelope::err(op, error),
+            target_id: None,
+        },
+        Err(OpInvokeError::Forbidden(reason)) => OpDispatchOutcome::Forbidden(reason),
     }
 }
 
@@ -311,7 +352,12 @@ async fn check(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value
 /// of the wire.
 const RUN_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+async fn run(
+    engine: &Arc<WorkflowExecutor>,
+    arguments: Value,
+    verified_token: Option<&VerifiedApiToken>,
+    target_repo: Option<&str>,
+) -> Result<Value, OpInvokeError> {
     let req: RunRequest = deserialize(arguments)?;
     let wait_budget = run_wait_budget(&req)?;
     // The target spelling is parsed at the face, by the one parser, before
@@ -323,6 +369,15 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
         .transpose()
         .map_err(|refusal| OpError::usage(format!("target refused: {refusal}")))?;
     let program = compile_run_program(engine, &req).await?;
+    if let Err(reason) =
+        enforce_admission_constraints(verified_token, &program.workflow_name, target_repo)
+    {
+        return Err(OpInvokeError::Forbidden(reason));
+    }
+    let submission_principal = verified_token.map(|token| SubmissionPrincipal {
+        submitted_by: token.issued_for.to_string(),
+        spend_cap_micros: token.spend_cap_micros,
+    });
     // Every face of `run` (`POST /ops/run`, and MCP `tools/call name=run` proxied
     // to it) funnels the typed params through the ONE params-aware submit
     // surface — on a blocking task, because resolving the target reads the
@@ -330,7 +385,7 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
     let submit_engine = Arc::clone(engine);
     let params = req.params;
     let execution_id = tokio::task::spawn_blocking(move || {
-        submit_engine.submit_execution_program_with_inputs(
+        submit_engine.submit_execution_program_with_inputs_and_principal(
             program,
             Vec::new(),
             params,
@@ -338,6 +393,7 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
             // to; `mcp` is recorded as the canonical op-contract consumer.
             kata_types::params::ParamProvenance::Mcp,
             target,
+            submission_principal,
         )
     })
     .await
@@ -348,12 +404,12 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
         // No wait requested: read the submit-time status once and return so the caller can begin
         // observing.
         let status = read_run_status(engine, &execution_id)?;
-        return to_value(RunResponse {
+        return Ok(to_value(RunResponse {
             terminal: status.terminal,
             wait_timed_out: false,
             execution_id,
             status: status.label,
-        });
+        })?);
     };
 
     // `wait` is honored HERE, in the shared dispatch, so every face
@@ -370,21 +426,21 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
     loop {
         let status = read_run_status(engine, &execution_id)?;
         if status.terminal {
-            return to_value(RunResponse {
+            return Ok(to_value(RunResponse {
                 terminal: true,
                 wait_timed_out: false,
                 execution_id,
                 status: status.label,
-            });
+            })?);
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return to_value(RunResponse {
+            return Ok(to_value(RunResponse {
                 terminal: false,
                 wait_timed_out: true,
                 execution_id,
                 status: status.label,
-            });
+            })?);
         }
         tokio::time::sleep(RUN_WAIT_POLL_INTERVAL.min(deadline - now)).await;
     }

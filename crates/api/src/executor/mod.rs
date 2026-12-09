@@ -203,6 +203,7 @@ pub use park_promote::persist_parked_candidate_evidence;
 use park_promote::{parked_ref_name_for_label, recorded_parked_candidate_binds};
 pub use recovery::{ExecutionRecoveryOutcome, ExecutionRecoveryPlan};
 use resume::detached_for_restart_recovery;
+pub use submit::SubmissionPrincipal;
 use submit::{
     AdmittingWorkspaceReadiness, SubmitWorkspaceSetupFailure, external_input_claim_key,
     external_input_effectively_matches, external_input_evidence_from_request,

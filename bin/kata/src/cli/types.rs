@@ -494,16 +494,18 @@ pub enum SkillHost {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub enum CliApiScope {
-    Operate,
-    Approve,
+    Viewer,
+    Submitter,
+    Operator,
     Admin,
 }
 
 impl From<CliApiScope> for kata_types::identity::ApiScope {
     fn from(s: CliApiScope) -> Self {
         match s {
-            CliApiScope::Operate => Self::Operate,
-            CliApiScope::Approve => Self::Approve,
+            CliApiScope::Viewer => Self::Viewer,
+            CliApiScope::Submitter => Self::Submitter,
+            CliApiScope::Operator => Self::Operator,
             CliApiScope::Admin => Self::Admin,
         }
     }
@@ -522,5 +524,14 @@ pub enum ApiTokenCmd {
         issued_for: String,
         #[arg(long)]
         expires_in: Option<String>,
+        /// Optional allowlist of repository identifiers this token may target (repeatable).
+        #[arg(long = "allow-repo", value_name = "REPO")]
+        allow_repo: Vec<String>,
+        /// Optional allowlist of compiled workflow names this token may admit (repeatable).
+        #[arg(long = "allow-workflow", value_name = "NAME")]
+        allow_workflow: Vec<String>,
+        /// Optional cumulative spend cap in US dollars (e.g. `5`, `12.50`).
+        #[arg(long = "spend-cap-usd", value_name = "DOLLARS")]
+        spend_cap_usd: Option<String>,
     },
 }

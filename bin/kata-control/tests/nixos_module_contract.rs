@@ -432,3 +432,39 @@ in {{
         assert_eq!(parsed["hasGithubApiBase"], serde_json::json!(true));
     }
 }
+
+#[test]
+fn kata_control_nixos_module_wires_per_login_mode_gateway_routes_without_inlining_secrets() {
+    let root = workspace_root();
+    let control_nix = std::fs::read_to_string(root.join("nix/modules/kata-control.nix"))
+        .expect("read kata-control.nix");
+
+    for required in [
+        "routes = {",
+        "apiKey =",
+        "oauth =",
+        "claudeOauth =",
+        "chatgptOauth =",
+        "googleOauth =",
+        "oauthControlTokenFile =",
+        "oauthNoCfAccess =",
+        "cfAccessOnlyDefault =",
+        "KATA_GATEWAY_URL_API_KEY=",
+        "KATA_GATEWAY_URL_OAUTH=",
+        "KATA_GATEWAY_URL_CLAUDE_OAUTH=",
+        "KATA_GATEWAY_URL_CHATGPT_OAUTH=",
+        "KATA_GATEWAY_URL_GOOGLE_OAUTH=",
+        "KATA_GATEWAY_CONTROL_TOKEN_OAUTH_FILE=",
+        "KATA_GATEWAY_OAUTH_NO_CF_ACCESS=true",
+        "KATA_GATEWAY_CF_ACCESS_ONLY_DEFAULT=true",
+    ] {
+        assert!(
+            control_nix.contains(required),
+            "nix/modules/kata-control.nix is missing multi-gateway route directive: `{required}`"
+        );
+    }
+    assert!(
+        !control_nix.contains("KATA_GATEWAY_CONTROL_TOKEN_OAUTH=${cfg."),
+        "nix/modules/kata-control.nix must pass OAuth token file path, never inline token bytes into /nix/store"
+    );
+}

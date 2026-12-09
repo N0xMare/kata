@@ -60,6 +60,7 @@ fn gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts() {
 
     let batch = vec![
         NewAdoptedGatewayMark {
+            gateway_id: "gw-primary".into(),
             gateway_generation: 7,
             mark_seq: 1,
             slice_id: format!("slice-{attempt_id}"),
@@ -77,6 +78,7 @@ fn gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts() {
             },
         },
         NewAdoptedGatewayMark {
+            gateway_id: "gw-primary".into(),
             gateway_generation: 7,
             mark_seq: 2,
             slice_id: format!("slice-{attempt_id}"),
@@ -122,6 +124,7 @@ fn gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts() {
     // refuses AND rolls back any new mark in the same batch.
     let conflicting_batch = vec![
         NewAdoptedGatewayMark {
+            gateway_id: "gw-primary".into(),
             gateway_generation: 7,
             mark_seq: 3,
             slice_id: format!("slice-{attempt_id}"),
@@ -132,6 +135,7 @@ fn gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts() {
             terminal: AdoptedMarkTerminal::NotForwarded,
         },
         NewAdoptedGatewayMark {
+            gateway_id: "gw-primary".into(),
             gateway_generation: 7,
             mark_seq: 1,
             slice_id: format!("slice-{attempt_id}"),
@@ -270,6 +274,7 @@ fn gateway_slice_escrow_sibling_wait_return_and_durable_freeze_survive_reopen() 
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 2,
+            gateway_id: "gw-primary".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![scope.clone()],
@@ -294,6 +299,7 @@ fn gateway_slice_escrow_sibling_wait_return_and_durable_freeze_survive_reopen() 
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 2,
+            gateway_id: "gw-primary".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![scope.clone()],
@@ -395,6 +401,7 @@ fn gateway_slice_unknown_close_retains_escrow_generation_jump_freezes_and_rollba
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-primary".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![scope.clone()],
@@ -480,6 +487,7 @@ fn gateway_slice_unknown_close_retains_escrow_generation_jump_freezes_and_rollba
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-primary".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![scope_gen.clone()],
@@ -502,6 +510,7 @@ fn gateway_slice_unknown_close_retains_escrow_generation_jump_freezes_and_rollba
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-primary".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![scope_gen],
@@ -543,4 +552,355 @@ fn gateway_slice_unknown_close_retains_escrow_generation_jump_freezes_and_rollba
             .status,
         GatewaySliceStatus::Lost
     );
+}
+
+#[test]
+fn two_gateways_at_different_generations_isolate_slices_and_marks_without_false_freeze() {
+    use kata_core::operational::{
+        EscrowSliceOutcome, EscrowSliceRequest, GatewayScopeSpec, GatewaySliceStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("operational.db");
+    let db = OperationalDb::open(&db_path).unwrap();
+
+    let (exec_a, att_a) = setup_attempt(&db);
+    let (exec_b, att_b) = setup_attempt(&db);
+
+    // Open slice on gateway_a at gen=5.
+    let esc_a = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-gw-a".into(),
+            execution_id: exec_a,
+            attempt_id: att_a,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            gateway_id: "gateway_a".into(),
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![GatewayScopeSpec {
+                scope_id: format!("exec:{exec_a}"),
+                token_limit: Some(1_000),
+                cost_limit_micros: None,
+            }],
+            desired_chunk_tokens: 200,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(esc_a, EscrowSliceOutcome::Escrowed(_)));
+    assert!(db.confirm_gateway_slice_open("slice-gw-a", 5).unwrap());
+
+    // Open slice on gateway_b at gen=1 simultaneously: MUST NOT freeze gateway_a!
+    let esc_b = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-gw-b".into(),
+            execution_id: exec_b,
+            attempt_id: att_b,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            gateway_id: "gateway_b".into(),
+            protocol: "anthropic_messages".into(),
+            login_mode: "claude_oauth".into(),
+            scopes: vec![GatewayScopeSpec {
+                scope_id: format!("exec:{exec_b}"),
+                token_limit: Some(1_000),
+                cost_limit_micros: None,
+            }],
+            desired_chunk_tokens: 200,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(esc_b, EscrowSliceOutcome::Escrowed(_)));
+    assert!(db.confirm_gateway_slice_open("slice-gw-b", 1).unwrap());
+
+    // Reconciling gateway_b at gen=1 and gateway_a at gen=5 leaves BOTH open and unfrozen.
+    assert_eq!(db.reconcile_gateway_generation("gateway_b", 1).unwrap(), 0);
+    assert_eq!(db.reconcile_gateway_generation("gateway_a", 5).unwrap(), 0);
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gw-a")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Open
+    );
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gw-b")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Open
+    );
+    assert!(
+        db.gateway_budget_scopes_for_execution(exec_a).unwrap()[0]
+            .frozen_reason
+            .is_none()
+    );
+    assert!(
+        db.gateway_budget_scopes_for_execution(exec_b).unwrap()[0]
+            .frozen_reason
+            .is_none()
+    );
+
+    // Adopt marks with the SAME `(gateway_generation = 1, mark_seq = 1)` from BOTH gateways:
+    // `(gateway_id, gateway_generation, mark_seq)` prevents any false collision!
+    let mark_a = NewAdoptedGatewayMark {
+        gateway_id: "gateway_a".into(),
+        gateway_generation: 1,
+        mark_seq: 1,
+        slice_id: "slice-gw-a".into(),
+        model: "claude-sonnet-4-6".into(),
+        protocol: "anthropic_messages".into(),
+        opened_at_ms: 1_700_000_001_000,
+        closed_at_ms: Some(1_700_000_001_100),
+        terminal: AdoptedMarkTerminal::Completed {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cost_micros: Some(500),
+            delivered: true,
+        },
+    };
+    let mark_b = NewAdoptedGatewayMark {
+        gateway_id: "gateway_b".into(),
+        gateway_generation: 1,
+        mark_seq: 1,
+        slice_id: "slice-gw-b".into(),
+        model: "claude-sonnet-4-6".into(),
+        protocol: "anthropic_messages".into(),
+        opened_at_ms: 1_700_000_002_000,
+        closed_at_ms: Some(1_700_000_002_100),
+        terminal: AdoptedMarkTerminal::Rejected { delivered: false },
+    };
+    assert_eq!(
+        db.adopt_gateway_marks(att_a, &[mark_a]).unwrap().inserted,
+        1
+    );
+    assert_eq!(
+        db.adopt_gateway_marks(att_b, &[mark_b]).unwrap().inserted,
+        1
+    );
+
+    // Generation jump on gateway_a (5 -> 6) marks ONLY slice-gw-a lost; slice-gw-b stays Open!
+    assert_eq!(db.reconcile_gateway_generation("gateway_a", 6).unwrap(), 1);
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gw-a")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Lost
+    );
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gw-b")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Open
+    );
+    assert!(
+        db.gateway_budget_scopes_for_execution(exec_a).unwrap()[0]
+            .frozen_reason
+            .is_some()
+    );
+    assert!(
+        db.gateway_budget_scopes_for_execution(exec_b).unwrap()[0]
+            .frozen_reason
+            .is_none()
+    );
+}
+
+#[test]
+fn principal_spend_cap_scope_enforces_atomic_escrow_across_two_executions() {
+    use kata_core::operational::{EscrowSliceOutcome, EscrowSliceRequest, GatewayScopeSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = OperationalDb::open(dir.path().join("operational.db")).unwrap();
+
+    let (exec_1, att_1) = setup_attempt(&db);
+    let (exec_2, att_2) = setup_attempt(&db);
+    let (exec_3, att_3) = setup_attempt(&db);
+
+    db.set_execution_submission_principal(exec_1, "alice", Some(1_000))
+        .unwrap();
+    db.set_execution_submission_principal(exec_2, "alice", Some(1_000))
+        .unwrap();
+    assert_eq!(
+        db.execution_submission_principal(exec_1).unwrap(),
+        Some(("alice".to_owned(), Some(1_000)))
+    );
+
+    let principal_scope = GatewayScopeSpec {
+        scope_id: "principal:alice".into(),
+        token_limit: None,
+        cost_limit_micros: Some(1_000),
+    };
+
+    // Execution 1 escrows 700 micro-USD under `principal:alice` and spends all 700.
+    let EscrowSliceOutcome::Escrowed(s1) = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-p1".into(),
+            execution_id: exec_1,
+            attempt_id: att_1,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            gateway_id: "gw-api".into(),
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![
+                GatewayScopeSpec {
+                    scope_id: format!("exec:{exec_1}"),
+                    token_limit: None,
+                    cost_limit_micros: Some(5_000),
+                },
+                principal_scope.clone(),
+            ],
+            desired_chunk_tokens: 0,
+            desired_chunk_cost_micros: 700,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap()
+    else {
+        panic!("exec 1 must escrow");
+    };
+    assert_eq!(s1.grant_cost_micros, Some(700));
+    assert!(db.confirm_gateway_slice_open("slice-p1", 1).unwrap());
+    db.complete_gateway_slice_close(att_1, "slice-p1", 1, &[], 0, 700, false)
+        .unwrap();
+
+    // Execution 2 asks for 700 micro-USD, but `principal:alice` only has 300 left -> clamped to 300!
+    let EscrowSliceOutcome::Escrowed(s2) = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-p2".into(),
+            execution_id: exec_2,
+            attempt_id: att_2,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            gateway_id: "gw-api".into(),
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![
+                GatewayScopeSpec {
+                    scope_id: format!("exec:{exec_2}"),
+                    token_limit: None,
+                    cost_limit_micros: Some(5_000),
+                },
+                principal_scope.clone(),
+            ],
+            desired_chunk_tokens: 0,
+            desired_chunk_cost_micros: 700,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap()
+    else {
+        panic!("exec 2 must escrow remaining 300");
+    };
+    assert_eq!(s2.grant_cost_micros, Some(300));
+    assert!(db.confirm_gateway_slice_open("slice-p2", 1).unwrap());
+    db.complete_gateway_slice_close(att_2, "slice-p2", 1, &[], 0, 300, false)
+        .unwrap();
+
+    // Execution 3 by `alice` has 0 remainder -> BoundExhausted on `principal:alice`!
+    let esc_3 = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-p3".into(),
+            execution_id: exec_3,
+            attempt_id: att_3,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            gateway_id: "gw-api".into(),
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![
+                GatewayScopeSpec {
+                    scope_id: format!("exec:{exec_3}"),
+                    token_limit: None,
+                    cost_limit_micros: Some(5_000),
+                },
+                principal_scope,
+            ],
+            desired_chunk_tokens: 0,
+            desired_chunk_cost_micros: 100,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert_eq!(
+        esc_3,
+        EscrowSliceOutcome::BoundExhausted {
+            scope_id: "principal:alice".into(),
+            siblings_hold_escrow: false,
+        }
+    );
+}
+
+#[test]
+fn api_audit_log_persists_truncates_and_filters_across_reopen() {
+    use kata_core::operational::{ApiAuditQuery, MAX_API_AUDIT_DETAIL_BYTES, NewApiAuditEntry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+    {
+        let db = OperationalDb::open(&path).unwrap();
+        let long_detail = "é".repeat(400); // 800 UTF-8 bytes
+        let seq1 = db
+            .append_api_audit_entry(&NewApiAuditEntry {
+                at_ms: 1_700_000_001_000,
+                principal: "alice".into(),
+                scope: "submitter".into(),
+                method: "POST".into(),
+                route_template: "/api/v1/executions".into(),
+                target_id: Some("01JEXEC".into()),
+                status_code: 202,
+                decision: "allow".into(),
+                detail: long_detail,
+            })
+            .unwrap();
+        let seq2 = db
+            .append_api_audit_entry(&NewApiAuditEntry {
+                at_ms: 1_700_000_002_000,
+                principal: "bob".into(),
+                scope: "viewer".into(),
+                method: "GET".into(),
+                route_template: "/api/v1/audit".into(),
+                target_id: None,
+                status_code: 403,
+                decision: "deny".into(),
+                detail: "insufficient scope".into(),
+            })
+            .unwrap();
+        assert!(seq2 > seq1);
+    }
+
+    // Reopen and independently read via OperationalDb + raw SQLite handle.
+    let db = OperationalDb::open(&path).unwrap();
+    let all = db.query_api_audit_log(&ApiAuditQuery::default()).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].principal, "bob");
+    assert_eq!(all[0].status_code, 403);
+    assert_eq!(all[1].principal, "alice");
+    assert!(all[1].detail.len() <= MAX_API_AUDIT_DETAIL_BYTES);
+
+    let filtered = db
+        .query_api_audit_log(&ApiAuditQuery {
+            principal: Some("alice".into()),
+            method: Some("post".into()),
+            since_ms: Some(1_700_000_000_500),
+            limit: Some(10),
+            offset: Some(0),
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].target_id.as_deref(), Some("01JEXEC"));
+
+    let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let raw_count: i64 = ro
+        .query_row("SELECT COUNT(*) FROM api_audit_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(raw_count, 2);
 }

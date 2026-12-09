@@ -45,6 +45,10 @@ pub struct AppState {
     /// Signed-webhook and cron trigger subsystem. `None` when not configured:
     /// `POST /api/v1/webhooks/github` and the trigger routes then answer `503`.
     pub webhooks: Option<Arc<crate::webhooks::WebhookService>>,
+    /// Declared repository identifier (e.g. `org/repo` from `--effects-repo`)
+    /// checked against signed API token `allowed_repos` constraints at
+    /// execution admission.
+    pub repo_name: Option<Arc<str>>,
 }
 
 /// Runtime identity for the API process.
@@ -178,6 +182,7 @@ impl AppState {
             eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
             webhooks: None,
+            repo_name: None,
         }
     }
 
@@ -197,6 +202,7 @@ impl AppState {
             eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
             webhooks: None,
+            repo_name: None,
         }
     }
 
@@ -240,6 +246,34 @@ impl AppState {
     pub fn with_webhooks(mut self, webhooks: Arc<crate::webhooks::WebhookService>) -> Self {
         self.webhooks = Some(webhooks);
         self
+    }
+
+    /// Attach the target repository identifier checked against signed API token
+    /// `allowed_repos` constraints at execution admission.
+    #[must_use]
+    pub fn with_repo_name(mut self, repo_name: impl Into<String>) -> Self {
+        let name = repo_name.into();
+        if !name.trim().is_empty() {
+            self.repo_name = Some(Arc::from(name));
+        }
+        self
+    }
+
+    /// Resolve the repository identifier checked against `allowed_repos`:
+    /// uses the explicitly configured `repo_name` (`--effects-repo`) first,
+    /// falling back to the workspace provider's `origin` forge repository.
+    pub(crate) async fn resolve_target_repo(&self) -> Option<String> {
+        if let Some(repo) = self.repo_name.as_deref() {
+            return Some(repo.to_owned());
+        }
+        let provider = self
+            .workflow_executor
+            .as_ref()
+            .and_then(|exec| exec.workspace_provider().cloned())?;
+        tokio::task::spawn_blocking(move || provider.forge_export_repository("origin").ok())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Attach the node identity that should be reported by the API.

@@ -162,6 +162,7 @@ async fn unreported_zero_delivered_marks_proves_not_performed_and_adopts_before_
             total_marks: 1,
         },
         marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_id: "gw-test".into(),
             gateway_generation: 7,
             mark_seq: 1,
             slice_id: format!("slice-{attempt_id}"),
@@ -234,6 +235,7 @@ async fn undelivered_unknown_mark_proves_not_performed_but_never_charges_zero() 
             total_marks: 1,
         },
         marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_id: "gw-test".into(),
             gateway_generation: 9,
             mark_seq: 1,
             slice_id: format!("slice-{attempt_id}"),
@@ -302,6 +304,7 @@ async fn unreported_delivered_mark_proves_ambiguous_with_authoritative_wire_usag
             total_marks: 1,
         },
         marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_id: "gw-test".into(),
             gateway_generation: 9,
             mark_seq: 1,
             slice_id: format!("slice-{attempt_id}"),
@@ -478,6 +481,7 @@ async fn lost_slice_attempt_fenced_settles_ambiguous_with_unknown_charge_and_lat
             node_id: "node-1".into(),
             node_public_key_hex: "aa".repeat(32),
             node_incarnation: 1,
+            gateway_id: "gw-test".into(),
             protocol: "anthropic_messages".into(),
             login_mode: "api_key".into(),
             scopes: vec![GatewayScopeSpec {
@@ -509,6 +513,7 @@ async fn lost_slice_attempt_fenced_settles_ambiguous_with_unknown_charge_and_lat
             &slice_id,
             3,
             &[NewAdoptedGatewayMark {
+                gateway_id: "gw-test".into(),
                 gateway_generation: 3,
                 mark_seq: 1,
                 slice_id: slice_id.clone(),

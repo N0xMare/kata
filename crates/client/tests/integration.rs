@@ -93,7 +93,7 @@ async fn boot_real_server() -> (KataClient, common::OciBoot) {
 }
 
 /// Boot a signed-token-protected server. Returns the base URL, the serve handle,
-/// the persisted verifying-key file, and a validly-minted `Operate` bearer token
+/// the persisted verifying-key file, and a validly-minted `Submitter` bearer token
 /// that authenticates against it.
 async fn boot_token_protected_server() -> (
     String,
@@ -122,7 +122,13 @@ async fn boot_token_protected_server() -> (
         let _ = axum::serve(listener, router).await;
     });
     let issued_at = chrono::Utc::now() - chrono::Duration::hours(1);
-    let token = mint_api_token(&signing_key, ApiScope::Operate, "sdk-test", issued_at, None);
+    let token = mint_api_token(
+        &signing_key,
+        ApiScope::Submitter,
+        "sdk-test",
+        issued_at,
+        None,
+    );
     (
         format!("http://{addr}"),
         handle,

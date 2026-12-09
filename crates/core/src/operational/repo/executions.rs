@@ -69,6 +69,76 @@ impl OperationalDb {
         })
     }
 
+    /// Persist the submitting API principal and optional per-principal spend cap
+    /// (micro-USD) on `execution_lifecycle`.
+    pub fn set_execution_submission_principal(
+        &self,
+        execution_id: Ulid,
+        submitted_by: &str,
+        spend_cap_micros: Option<u64>,
+    ) -> KataResult<()> {
+        let cap_i64 = spend_cap_micros
+            .map(|cap| {
+                i64::try_from(cap).map_err(|_| {
+                    KataError::Validation("principal_spend_cap_micros exceeds i64 range".to_owned())
+                })
+            })
+            .transpose()?;
+        self.in_writer_txn(|tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE execution_lifecycle
+                        SET submitted_by = ?1,
+                            principal_spend_cap_micros = ?2
+                      WHERE execution_id = ?3",
+                    params![submitted_by, cap_i64, execution_id.to_bytes().as_ref()],
+                )
+                .map_err(|e| {
+                    KataError::Storage(format!(
+                        "operational.db set execution submission principal: {e}"
+                    ))
+                })?;
+            if updated == 0 {
+                return Err(KataError::Validation(format!(
+                    "cannot record submission principal for unknown execution {execution_id}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Read the durable `(submitted_by, principal_spend_cap_micros)` recorded on
+    /// `execution_lifecycle` for `execution_id`, if any principal was recorded.
+    pub fn execution_submission_principal(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Option<(String, Option<u64>)>> {
+        self.with_read(|conn| {
+            let row: Option<(Option<String>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT submitted_by, principal_spend_cap_micros
+                       FROM execution_lifecycle
+                      WHERE execution_id = ?1",
+                    [execution_id.to_bytes().as_ref()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    KataError::Storage(format!(
+                        "operational.db read execution submission principal: {e}"
+                    ))
+                })?;
+            let Some((Some(submitted_by), cap)) = row else {
+                return Ok(None);
+            };
+            if submitted_by.trim().is_empty() {
+                return Ok(None);
+            }
+            let cap_u64 = cap.map(|v| u64::try_from(v).unwrap_or(0));
+            Ok(Some((submitted_by, cap_u64)))
+        })
+    }
+
     // -- lifecycle read + terminalization -----------------------------------
 
     /// The durable lifecycle row for an execution, or `None` when unsubmitted.

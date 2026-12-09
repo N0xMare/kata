@@ -7,6 +7,7 @@
 import { buildSourceBundle, type BuildSourceBundleOptions } from "./bundle.ts";
 import type {
   ApproveExecutionResponse,
+  AuditEntry,
   CancelExecutionResponse,
   CheckOpEnvelope,
   CheckResponse,
@@ -113,6 +114,14 @@ export interface ExecutionTimelineOptions {
 export interface ExecutionDiffOptions {
   path?: string;
   maxBytes?: number;
+}
+
+export interface ListAuditOptions {
+  principal?: string;
+  method?: string;
+  sinceMs?: number;
+  limit?: number;
+  offset?: number;
 }
 
 export interface StreamEventsOptions {
@@ -465,6 +474,27 @@ export class KataClient {
   /** `GET /api/v1/approvals`. */
   async listApprovals(): Promise<PendingApproval[]> {
     return this.requestJson<PendingApproval[]>("GET", "/approvals");
+  }
+
+  /** `GET /api/v1/audit` (requires `Admin` scope). */
+  async listAudit(options: ListAuditOptions = {}): Promise<AuditEntry[]> {
+    const query = new URLSearchParams();
+    if (options.principal !== undefined) {
+      query.set("principal", options.principal);
+    }
+    if (options.method !== undefined) {
+      query.set("method", options.method);
+    }
+    if (options.sinceMs !== undefined) {
+      query.set("since_ms", String(options.sinceMs));
+    }
+    if (options.limit !== undefined) {
+      query.set("limit", String(options.limit));
+    }
+    if (options.offset !== undefined) {
+      query.set("offset", String(options.offset));
+    }
+    return this.requestJson<AuditEntry[]>("GET", "/audit", { query });
   }
 
   /** `POST /api/v1/executions/{id}/approve`. */
