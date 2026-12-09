@@ -1351,7 +1351,13 @@ workflow("warm-run-2", root = [s2])
 
     let manifest1: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).expect("parse manifest");
-    assert_eq!(manifest1["schema"], serde_json::json!(1));
+    assert_eq!(manifest1["schema"], serde_json::json!(2));
+    assert!(
+        manifest1["inputs"]["host_cpu_compat"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "schema v2 manifest must record host_cpu_compat"
+    );
     assert_eq!(manifest1["key_hex"], serde_json::json!(key_hex));
     let created_at_1 = manifest1["created_at_unix_ms"].as_u64().unwrap();
     let mem_ino_1 = mem_meta.ino();
