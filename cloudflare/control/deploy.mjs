@@ -387,8 +387,10 @@ assertSansIoWasmImports(compiledWasm);
 const workerPlaceholder = "const BUNDLED_CONTROL_WASM";
 const modules = {
   "wasm-bridge.js": compileModule("cloudflare/control/src/wasm-bridge.ts", []),
+  "r2-presign.js": compileModule("cloudflare/control/src/r2-presign.ts", []),
   "control-do.js": compileModule("cloudflare/control/src/control-do.ts", [
     ["./wasm-bridge.ts", "./wasm-bridge.js"],
+    ["./r2-presign.ts", "./r2-presign.js"],
   ]),
   "worker.js": compileModule("cloudflare/control/src/worker.ts", [
     ["./control-do.ts", "./control-do.js"],

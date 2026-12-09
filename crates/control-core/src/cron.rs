@@ -78,15 +78,24 @@ impl FieldSet {
     }
 }
 
+/// Maximum cron expression length accepted before parsing (prevents unbounded splitting).
+pub const MAX_CRON_EXPR_BYTES: usize = 256;
+
 impl CronSchedule {
     /// Parse and validate a 5-field UTC cron expression fail-closed.
     ///
     /// # Errors
     ///
-    /// Returns [`CronError::InvalidExpression`] if the expression does not have
+    /// Returns [`CronError::InvalidExpression`] if the expression exceeds
+    /// [`MAX_CRON_EXPR_BYTES`], does not have
     /// exactly 5 whitespace-separated fields, contains any malformed/out-of-range
     /// token, or specifies an impossible calendar date (e.g., February 30).
     pub fn parse(expr: &str) -> Result<Self, CronError> {
+        if expr.len() > MAX_CRON_EXPR_BYTES {
+            return Err(CronError::InvalidExpression(format!(
+                "cron expression exceeds maximum length of {MAX_CRON_EXPR_BYTES} bytes"
+            )));
+        }
         let fields: Vec<&str> = expr.split_whitespace().collect();
         if fields.len() != 5 {
             return Err(CronError::InvalidExpression(format!(

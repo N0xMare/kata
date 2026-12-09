@@ -472,8 +472,8 @@ export const DEFAULT_API_URL = "http://127.0.0.1:8400";
 export function normalizeBearerToken(raw: string | null | undefined): string {
   if (!raw) return "";
   let cleaned = raw.trim();
-  while (/^bearer\s+/i.test(cleaned)) {
-    cleaned = cleaned.replace(/^bearer\s+/i, "").trim();
+  while (/^bearer(?:\s+|$)/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer(?:\s+|$)/i, "").trim();
   }
   return cleaned.replace(/[\r\n]+/g, "").trim();
 }
