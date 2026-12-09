@@ -59,9 +59,11 @@ def read_ts_sdk_version(package_json: Path) -> str:
     if not isinstance(data, dict):
         raise Refusal(f"{package_json} top-level JSON value must be an object")
     version = data.get("version")
-    if not isinstance(version, str) or not version.strip():
-        raise Refusal(f"{package_json} does not define a non-empty string `version`")
-    return version.strip()
+    if not isinstance(version, str) or not version or version != version.strip():
+        raise Refusal(
+            f"{package_json} `version` must be a non-empty string without surrounding whitespace"
+        )
+    return version
 
 
 def read_py_sdk_version(pyproject_toml: Path) -> str:
@@ -73,9 +75,11 @@ def read_py_sdk_version(pyproject_toml: Path) -> str:
         raise Refusal(f"invalid TOML in {pyproject_toml}: {err}") from err
     project = data.get("project")
     version = project.get("version") if isinstance(project, dict) else None
-    if not isinstance(version, str) or not version.strip():
-        raise Refusal(f"{pyproject_toml} does not define a non-empty string [project].version")
-    return version.strip()
+    if not isinstance(version, str) or not version or version != version.strip():
+        raise Refusal(
+            f"{pyproject_toml} [project].version must be a non-empty string without surrounding whitespace"
+        )
+    return version
 
 
 def verify_sdk_versions(
@@ -276,6 +280,30 @@ def run_self_test() -> None:
         else:
             raise AssertionError("expected Refusal on missing TS package.json version")
 
+        ts_pkg.write_text('{"name": "@kata/sdk", "version": " 0.0.2 "}\n', encoding="utf-8")
+        try:
+            read_ts_sdk_version(ts_pkg)
+        except Refusal as err:
+            assert "whitespace" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on whitespace-padded TS version")
+
+        ts_pkg.write_text("{not valid json\n", encoding="utf-8")
+        try:
+            read_ts_sdk_version(ts_pkg)
+        except Refusal as err:
+            assert "invalid JSON" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on malformed TS package.json")
+
+        ts_pkg.write_text('["0.0.2"]\n', encoding="utf-8")
+        try:
+            read_ts_sdk_version(ts_pkg)
+        except Refusal as err:
+            assert "must be an object" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on non-object TS package.json")
+
         ts_pkg.unlink()
         try:
             read_ts_sdk_version(ts_pkg)
@@ -309,6 +337,22 @@ def run_self_test() -> None:
             assert "[project].version" in str(err), err
         else:
             raise AssertionError("expected Refusal on missing Python pyproject.toml version")
+
+        py_proj.write_text('[project]\nname = "kata-sdk"\nversion = " 0.0.2 "\n', encoding="utf-8")
+        try:
+            read_py_sdk_version(py_proj)
+        except Refusal as err:
+            assert "whitespace" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on whitespace-padded Python version")
+
+        py_proj.write_text("[project\nbroken toml\n", encoding="utf-8")
+        try:
+            read_py_sdk_version(py_proj)
+        except Refusal as err:
+            assert "invalid TOML" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on malformed Python pyproject.toml")
 
         py_proj.unlink()
         try:

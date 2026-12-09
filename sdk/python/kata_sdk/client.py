@@ -8,7 +8,7 @@ from __future__ import annotations
 import http.client
 import json
 import ssl
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
@@ -505,7 +505,7 @@ class KataClient:
         cockpit: bool = False,
         last_event_id: int | str | None = None,
         timeout: float | None = None,
-    ) -> Iterator[SseEventFrame]:
+    ) -> Generator[SseEventFrame, None, None]:
         """`GET /api/v1/events` — streaming iterator yielding typed `SseEventFrame` instances."""
         query: dict[str, str] = {}
         if execution_id is not None:

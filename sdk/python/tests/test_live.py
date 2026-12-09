@@ -328,7 +328,7 @@ class KataSdkLiveE2ETests(unittest.TestCase):
                     received_escrow = frame.data
                     break
         finally:
-            stream.close()  # type: ignore[attr-defined]
+            stream.close()
         self.assertIsNotNone(received_escrow)
         assert received_escrow is not None
         self.assertEqual(received_escrow.execution_id, ESCROW_EXEC_ID)
@@ -346,7 +346,7 @@ class KataSdkLiveE2ETests(unittest.TestCase):
                     received_ledger = frame
                     break
         finally:
-            ledger_stream.close()  # type: ignore[attr-defined]
+            ledger_stream.close()
         self.assertIsNotNone(received_ledger)
         assert received_ledger is not None
         self.assertEqual(received_ledger.data.execution_id, COMPLETED_EXEC_ID)
@@ -360,7 +360,7 @@ class KataSdkLiveE2ETests(unittest.TestCase):
             try:
                 next(bad_stream)
             finally:
-                bad_stream.close()  # type: ignore[attr-defined]
+                bad_stream.close()
         self.assertEqual(ctx_bad_status.exception.status, 400)
         self.assertEqual(ctx_bad_status.exception.code, "bad_request")
 

@@ -412,12 +412,12 @@ jobs:
 
     steps:
       - name: Checkout tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -427,20 +427,75 @@ jobs:
           set -euo pipefail
           python3 -B scripts/generate-sdks.py --check
 
-      - name: Install TypeScript compiler
+      - name: Install pinned npm and TypeScript compiler
         run: |
           set -euo pipefail
-          npm install -g typescript
+          npm install -g npm@11.21.3 typescript@7.0.2
+          npm --version
           tsc --version
 
-      - name: Typecheck, build, test, and pack-verify @kata/sdk
+      - name: Typecheck, build, test, and verify packed @kata/sdk tarball
         working-directory: sdk/typescript
         run: |
           set -euo pipefail
           tsc --noEmit -p tsconfig.json
           tsc -p tsconfig.build.json
           node --test tests/live.test.mjs
-          npm pack --dry-run
+
+          pack_dir="$(mktemp -d)"
+          consumer_dir="$(mktemp -d)"
+          trap 'rm -rf "$pack_dir" "$consumer_dir"' EXIT
+
+          npm pack --pack-destination "$pack_dir"
+          tgz="$(ls "$pack_dir"/*.tgz)"
+          tgz_listing="$(tar -tzf "$tgz")"
+          printf '%s\n' "$tgz_listing" | grep -qx 'package/dist/index.js'
+          printf '%s\n' "$tgz_listing" | grep -qx 'package/dist/index.d.ts'
+          if printf '%s\n' "$tgz_listing" | grep -qE '^package/(src|tests)/'; then
+            echo "publish-sdk-npm: FAIL — stray src/ or tests/ file in tarball" >&2
+            exit 1
+          fi
+
+          (
+            cd "$consumer_dir"
+            npm init -y >/dev/null
+            node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("package.json","utf8")); p.type="module"; fs.writeFileSync("package.json", JSON.stringify(p,null,2)+"\n");'
+            npm install --offline --no-audit --no-fund "$tgz"
+            cat > tsconfig.json <<'JSON'
+          {
+            "compilerOptions": {
+              "target": "ES2022",
+              "module": "NodeNext",
+              "moduleResolution": "NodeNext",
+              "strict": true,
+              "skipLibCheck": false,
+              "noEmit": true,
+              "lib": ["ES2022", "DOM", "DOM.Iterable"]
+            },
+            "include": ["smoke.ts"]
+          }
+          JSON
+            cat > smoke.ts <<'TS'
+          import { KataClient, buildSourceBundle, type SourceBundle } from "@kata/sdk";
+          const bundle: SourceBundle = buildSourceBundle('s = stage(id = "s", prompt = "ok")\nworkflow("w", root = [s])\n');
+          const client = new KataClient({ baseUrl: "http://127.0.0.1:8400" });
+          void client;
+          void bundle;
+          TS
+            tsc --noEmit -p tsconfig.json
+            node --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { KataClient, buildSourceBundle, workflowSourceHash } from "@kata/sdk";
+              const src = "s = stage(id = \"s\", prompt = \"ok\")\nworkflow(\"w\", root = [s])\n";
+              const bundle = buildSourceBundle(src, { entry: "smoke.star" });
+              assert.equal(bundle.file_hashes["smoke.star"], workflowSourceHash(src));
+              assert.match(bundle.digest, /^[0-9a-f]{64}$/);
+              const client = new KataClient({ baseUrl: "http://127.0.0.1:8400" });
+              assert.equal(client.baseUrl, "http://127.0.0.1:8400");
+            '
+          )
+
+          npm publish --dry-run --access public
 
       - name: Publish @kata/sdk to npm
         working-directory: sdk/typescript
@@ -458,13 +513,12 @@ jobs:
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
             npm publish --provenance --access public "${tag_args[@]}"
           elif [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
-            # npm OIDC trusted publishing requires npm >= 11.5.1 and no static _authToken.
+            # npm 11.21.3 supports OIDC trusted publishing when no static _authToken is configured.
             unset NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG
-            npm install -g "npm@>=11.5.1"
             npm publish --registry https://registry.npmjs.org --provenance --access public "${tag_args[@]}"
           else
             echo "publish-sdk-npm: SKIPPED — set secrets.NPM_TOKEN or vars.NPM_TRUSTED_PUBLISHING=true to enable npm publish."
-            echo "OpenAPI parity, typecheck, build, unit tests, and npm pack --dry-run all succeeded."
+            echo "OpenAPI parity, typecheck, build, unit tests, and packed tarball consumer smoke all succeeded."
           fi
 
   publish-sdk-pypi:
@@ -479,12 +533,12 @@ jobs:
 
     steps:
       - name: Checkout tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Verify OpenAPI SDK parity
         run: |
@@ -511,6 +565,6 @@ jobs:
           uv run --no-project --with "$whl" python -B -m unittest discover -s sdk/python/tests -v
 
       - name: Publish kata-sdk to PyPI (OIDC Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: sdk/python/dist/
