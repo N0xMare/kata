@@ -37,7 +37,7 @@ const BUNDLED_WEB_ASSETS: BundledWebAssets = { indexHtml: "", appJs: "", appCss:
 
 const COCKPIT_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
-  "connect-src 'self' wss: ws:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "connect-src 'self' http: https: ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 export class ControlDO extends BaseControlDO {
   constructor(state: DurableObjectStateLike, env: ControlDOEnv) {
@@ -352,12 +352,39 @@ export async function verifyEdgeAccess(
   );
 }
 
-function serveStaticCockpitAsset(path: string, assets: BundledWebAssets): Response {
+async function computeStrongEtag(content: string): Promise<string> {
+  const bytes = new TextEncoder().encode(content);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  let hex = "";
+  for (let i = 0; i < digest.length; i += 1) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  return `"${hex}"`;
+}
+
+function ifNoneMatchMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  for (const part of trimmed.split(",")) {
+    const candidate = part.trim().replace(/^W\//i, "");
+    if (candidate === etag) return true;
+  }
+  return false;
+}
+
+async function serveStaticCockpitAsset(
+  request: Request,
+  path: string,
+  assets: BundledWebAssets,
+): Promise<Response> {
   const baseHeaders: Record<string, string> = {
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
     "x-frame-options": "DENY",
   };
+  const ifNoneMatch = request.headers.get("if-none-match");
+
   if (path === "/" || path === "/index.html") {
     if (!assets.indexHtml) {
       return new Response(
@@ -368,15 +395,18 @@ function serveStaticCockpitAsset(path: string, assets: BundledWebAssets): Respon
         { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
       );
     }
-    return new Response(assets.indexHtml, {
-      status: 200,
-      headers: {
-        ...baseHeaders,
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "content-security-policy": COCKPIT_CSP,
-      },
-    });
+    const etag = await computeStrongEtag(assets.indexHtml);
+    const headers: Record<string, string> = {
+      ...baseHeaders,
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": COCKPIT_CSP,
+      etag,
+    };
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(assets.indexHtml, { status: 200, headers });
   }
   if (path === "/assets/app.js") {
     if (!assets.appJs) {
@@ -385,14 +415,17 @@ function serveStaticCockpitAsset(path: string, assets: BundledWebAssets): Respon
         { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
       );
     }
-    return new Response(assets.appJs, {
-      status: 200,
-      headers: {
-        ...baseHeaders,
-        "content-type": "application/javascript; charset=utf-8",
-        "cache-control": "public, max-age=31536000, immutable",
-      },
-    });
+    const etag = await computeStrongEtag(assets.appJs);
+    const headers: Record<string, string> = {
+      ...baseHeaders,
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "public, max-age=31536000, immutable",
+      etag,
+    };
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(assets.appJs, { status: 200, headers });
   }
   if (path === "/assets/app.css") {
     if (!assets.appCss) {
@@ -401,14 +434,17 @@ function serveStaticCockpitAsset(path: string, assets: BundledWebAssets): Respon
         { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
       );
     }
-    return new Response(assets.appCss, {
-      status: 200,
-      headers: {
-        ...baseHeaders,
-        "content-type": "text/css; charset=utf-8",
-        "cache-control": "public, max-age=31536000, immutable",
-      },
-    });
+    const etag = await computeStrongEtag(assets.appCss);
+    const headers: Record<string, string> = {
+      ...baseHeaders,
+      "content-type": "text/css; charset=utf-8",
+      "cache-control": "public, max-age=31536000, immutable",
+      etag,
+    };
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(assets.appCss, { status: 200, headers });
   }
   return new Response(JSON.stringify({ code: "not_found", message: `unknown UI path ${path}` }), {
     status: 404,
@@ -449,7 +485,7 @@ export function createControlWorkerFetchHandler(
 
     // Serve static Cockpit UI assets directly from Worker edge with ZERO DO wakeups.
     if (isUiRoute) {
-      return serveStaticCockpitAsset(path, options.webAssets ?? BUNDLED_WEB_ASSETS);
+      return serveStaticCockpitAsset(request, path, options.webAssets ?? BUNDLED_WEB_ASSETS);
     }
 
     if (path === "/api/v1/events/ws") {

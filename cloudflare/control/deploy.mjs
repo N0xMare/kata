@@ -384,7 +384,7 @@ if (
 const compiledWasm = new WebAssembly.Module(wasmBytes);
 assertSansIoWasmImports(compiledWasm);
 
-function loadBundledWebAssetsModule() {
+function loadBundledWebAssetsModule(dryRun) {
   const candidates = [
     join(REPO_ROOT, "crates", "api", "web-dist"),
     join(REPO_ROOT, "target", "web-dist"),
@@ -405,13 +405,20 @@ function loadBundledWebAssetsModule() {
       break;
     }
   }
+  const bundled = Boolean(indexHtml && appJs && appCss);
+  if (!dryRun && !bundled) {
+    throw new Error(
+      `Cockpit UI bundle not found in ${candidates.join(" or ")}. ` +
+        `Build web-dist (e.g. \`just web-dist-build\`) before deploying (use --dry-run to syntax-check without UI assets).`,
+    );
+  }
   const code = `export default ${JSON.stringify({ indexHtml, appJs, appCss })};\n`;
-  return { code, sourceDir, bundled: Boolean(indexHtml) };
+  return { code, sourceDir, bundled };
 }
 
 const workerPlaceholder = "const BUNDLED_CONTROL_WASM";
 const webAssetsPlaceholder = "const BUNDLED_WEB_ASSETS";
-const webAssetsBundle = loadBundledWebAssetsModule();
+const webAssetsBundle = loadBundledWebAssetsModule(opts.dryRun);
 const modules = {
   "wasm-bridge.js": compileModule("cloudflare/control/src/wasm-bridge.ts", []),
   "r2-presign.js": compileModule("cloudflare/control/src/r2-presign.ts", []),
@@ -625,6 +632,7 @@ for (const optSecret of [
   "KATA_GATEWAY_PEER_PUBKEYS_HEX",
   "KATA_EXPECTED_EXECUTOR_TERM_HEX",
   "KATA_GITHUB_WEBHOOK_SECRET",
+  "KATA_CONTENT_PLANE_TOKEN",
   "R2_ACCESS_KEY_ID",
   "R2_SECRET_ACCESS_KEY",
 ]) {

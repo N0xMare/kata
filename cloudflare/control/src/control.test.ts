@@ -246,6 +246,35 @@ function signTunnelHelloFrame(
   return { kind: "tunnel_hello", payload, signature_hex: sig.toString("hex") };
 }
 
+function signEffectsRpcResponseEnvelope(
+  serverFrame: Record<string, unknown>,
+  privateKey: ReturnType<typeof createPrivateKey>,
+  effectsPubkeyHex: string,
+  timestampUnixMs: number,
+): Record<string, unknown> {
+  const responseJson = JSON.stringify(serverFrame);
+  const bodySha = createHash("sha256").update(responseJson, "utf8").digest("hex");
+  const preimage = Buffer.from(
+    `kata-effects-rpc-resp-v2\n${timestampUnixMs}\n${bodySha}`,
+    "utf8",
+  );
+  const sigHex = edSign(null, preimage, privateKey).toString("hex");
+  return {
+    protocol_version: 2,
+    effects_pubkey_hex: effectsPubkeyHex,
+    timestamp_unix_ms: timestampUnixMs,
+    signature_hex: sigHex,
+    response_json: responseJson,
+  };
+}
+
+async function waitForSent(ws: MockWebSocket, prevLen: number): Promise<void> {
+  for (let i = 0; i < 50 && ws.sent.length <= prevLen; i += 1) {
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.ok(ws.sent.length > prevLen, `expected websocket to receive frame beyond ${prevLen}`);
+}
+
 function makeNodeSqliteAdapter(): { db: DatabaseSync; adapter: SqlStorageAdapter } {
   const db = new DatabaseSync(":memory:");
   const adapter: SqlStorageAdapter = {
@@ -920,7 +949,11 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   );
   assert.equal(JSON.parse(nodeWs.sent[1]).frame, "lease_granted");
 
-  // CompileBundle offload round-trip over hibernatable node WS.
+  // CompileBundle offload round-trip over hibernatable node WS (cryptographically Ed25519-signed).
+  const { programJson: shipProgJson, programHash: shipProgHash } = buildCheckedExecutionProgramJson(
+    wasmMod,
+    { workflowName: "ship-it", stages: [{ id: "s", prompt: "hi" }] },
+  );
   const compilePromise = engine.offloadCompileBundle(
     "node-1",
     { "main.star": "s = stage(id='s', prompt='hi')\nworkflow('ship-it', root=[s])\n" },
@@ -934,23 +967,32 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   };
   assert.equal(compileFrame.frame, "compile_bundle");
   assert.equal(compileFrame.bundle_digest_hex.length, 64);
+  const shipSig = signCompileBundleResultHex(
+    nodeKp.privateKey,
+    compileFrame.request_id,
+    compileFrame.bundle_digest_hex,
+    true,
+    shipProgHash,
+    null,
+  );
   await engine.handleWebSocketMessage(
     nodeWs,
     JSON.stringify({
       frame: "bundle_compiled",
       request_id: compileFrame.request_id,
       bundle_digest_hex: compileFrame.bundle_digest_hex,
-      program_digest_hex: "cc".repeat(32),
-      program_json: '{"workflow_name":"ship-it"}',
+      program_digest_hex: shipProgHash,
+      program_json: shipProgJson,
+      signature_hex: shipSig,
     }),
   );
   const compiledRes = await compilePromise;
-  assert.equal(compiledRes.program_digest_hex, "cc".repeat(32));
+  assert.equal(compiledRes.program_digest_hex, shipProgHash);
   const compileRow = db
     .prepare("SELECT status, program_digest_hex FROM compile_requests WHERE request_id = ?")
     .get(compileFrame.request_id) as { status: string; program_digest_hex: string };
   assert.equal(compileRow.status, "compiled");
-  assert.equal(compileRow.program_digest_hex, "cc".repeat(32));
+  assert.equal(compileRow.program_digest_hex, shipProgHash);
 
   // 4. Outbound Effects & Gateway WSS tunnels + multiplexed RPC + unpinned refusal.
   const effectsWs = wsHarness.createSocket();
@@ -989,18 +1031,47 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   await engine.handleWebSocketMessage(effectsWs, JSON.stringify({ kind: "ping", ts_ms: clockMs }));
   assert.equal(JSON.parse(effectsWs.sent[1]).kind, "pong");
 
+  const beforeEffRpcLen = effectsWs.sent.length;
   const rpcPromise = engine.invokeEffectsRpc({ op: "workspace_head" });
-  const rpcReq = JSON.parse(effectsWs.sent[2]) as { kind: string; stream_id: string };
+  await waitForSent(effectsWs, beforeEffRpcLen);
+  const rpcReq = JSON.parse(effectsWs.sent[effectsWs.sent.length - 1]) as {
+    kind: string;
+    stream_id: string;
+    envelope: {
+      protocol_version: number;
+      control_pubkey_hex: string;
+      timestamp_unix_ms: number;
+      signature_hex: string;
+      request_json: string;
+    };
+  };
   assert.equal(rpcReq.kind, "effects_rpc_request");
+  assert.equal(rpcReq.envelope.protocol_version, 2);
+  assert.equal(rpcReq.envelope.control_pubkey_hex, controlKp.publicKeyHex);
+  const reqBodySha = createHash("sha256").update(rpcReq.envelope.request_json, "utf8").digest("hex");
+  const reqPreimage = Buffer.from(
+    `kata-effects-rpc-v2\n${rpcReq.envelope.timestamp_unix_ms}\n\n${reqBodySha}`,
+    "utf8",
+  );
+  assert.equal(
+    verifyEd25519Hex(controlKp.publicKeyHex, reqPreimage, rpcReq.envelope.signature_hex),
+    true,
+    "outgoing effects_rpc_request must carry valid Ed25519 SignedRequestEnvelope",
+  );
   await engine.handleWebSocketMessage(
     effectsWs,
     JSON.stringify({
       kind: "effects_rpc_response",
       stream_id: rpcReq.stream_id,
-      envelope: { head: "abc123" },
+      envelope: signEffectsRpcResponseEnvelope(
+        { frame: "final_ok", head: "abc123" },
+        effectsKp.privateKey,
+        effectsKp.publicKeyHex,
+        clockMs,
+      ),
     }),
   );
-  assert.deepEqual(await rpcPromise, { head: "abc123" });
+  assert.deepEqual(await rpcPromise, { frame: "final_ok", head: "abc123" });
 
   const gwWs = wsHarness.createSocket();
   engine.acceptInternalWebSocket("gateway", gwWs);
@@ -2024,19 +2095,34 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
   });
 
   // 3. Post-hibernation RPC over hibernated effects & gateway tunnels + immediate rejection on close.
+  const beforeHibEffLen = effectsWs.sent.length;
   const effPromise = engineAfter.invokeEffectsRpc({ op: "ping_rpc" });
+  await waitForSent(effectsWs, beforeHibEffLen);
   const effReq = JSON.parse(effectsWs.sent[effectsWs.sent.length - 1]) as { stream_id: string };
   await engineAfter.handleWebSocketMessage(
     effectsWs,
-    JSON.stringify({ kind: "effects_rpc_response", stream_id: effReq.stream_id, envelope: { ok: 1 } }),
+    JSON.stringify({
+      kind: "effects_rpc_response",
+      stream_id: effReq.stream_id,
+      envelope: signEffectsRpcResponseEnvelope(
+        { frame: "final_ok", ok: 1 },
+        effectsKp.privateKey,
+        effectsKp.publicKeyHex,
+        clockMs,
+      ),
+    }),
   );
-  assert.deepEqual(await effPromise, { ok: 1 });
+  assert.deepEqual(await effPromise, { frame: "final_ok", ok: 1 });
 
   const gwPending = engineAfter.invokeGatewayHttp("gw-hib-1", "GET", "/control/v1/marks");
   engineAfter.handleWebSocketClose(gwWs);
   await assert.rejects(gwPending, /websocket closed before response/);
 
   // 4. bundle_compiled refuses spoofed node (node-2 answering node-1's compile) & mismatched digest!
+  const { programJson: hibProgJson, programHash: hibProgHash } = buildCheckedExecutionProgramJson(
+    wasmMod,
+    { workflowName: "hib-wf", stages: [{ id: "s1", prompt: "ok" }] },
+  );
   const compilePending = engineAfter.offloadCompileBundle(
     "node-1",
     { "main.star": "x = 1\n" },
@@ -2070,18 +2156,26 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
     .prepare("SELECT status FROM compile_requests WHERE request_id = ?")
     .get(cmpFrame.request_id) as { status: string };
   assert.equal(stillPending.status, "pending");
-  // Closing node1Ws rejects the pending compile promise cleanly.
-  // First verify valid response works on a fresh request, or close node1Ws later after lease_renew test:
+  const hibSig = signCompileBundleResultHex(
+    node1Kp.privateKey,
+    cmpFrame.request_id,
+    cmpFrame.bundle_digest_hex,
+    true,
+    hibProgHash,
+    null,
+  );
   await engineAfter.handleWebSocketMessage(
     node1Ws,
     JSON.stringify({
       frame: "bundle_compiled",
       request_id: cmpFrame.request_id,
       bundle_digest_hex: cmpFrame.bundle_digest_hex,
-      program_digest_hex: "aa".repeat(32),
+      program_digest_hex: hibProgHash,
+      program_json: hibProgJson,
+      signature_hex: hibSig,
     }),
   );
-  assert.equal((await compilePending).program_digest_hex, "aa".repeat(32));
+  assert.equal((await compilePending).program_digest_hex, hibProgHash);
 
   // 5. Revoked node cannot renew lease (`lease_renew` refused even if lease row is not yet lapsed).
   db.prepare("UPDATE nodes SET state = 'revoked' WHERE node_id = 'node-2'").run();
@@ -2936,13 +3030,13 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   assert.equal(submitJson.id, "exec-dag-1");
   assert.equal(submitJson.program_hash, programHash);
 
-  // Two parallel AssignAttempt frames (build_a + build_b) must have been sent over /internal/node-ws!
+  // Two parallel ControlToNodeFrame::Dispatch frames (build_a + build_b) must be sent over /internal/node-ws!
   const dispatchedFrames = nodeWs.sent
     .slice(sentCountBefore + 1)
-    .map((s) => JSON.parse(s) as Record<string, unknown>)
-    .filter((f) => f.frame === "assign_attempt");
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
+    .filter((f) => f.frame === "dispatch" && Boolean(f.capsule));
   assert.equal(dispatchedFrames.length, 2, "parallel root stages build_a and build_b must both dispatch");
-  const dispatchedStages = dispatchedFrames.map((f) => String(f.runtime_stage)).sort();
+  const dispatchedStages = dispatchedFrames.map((f) => String(f.capsule!.runtime_stage)).sort();
   assert.deepEqual(dispatchedStages, ["build_a", "build_b"]);
 
   // 5. Second submission of identical SourceBundle hits compile_requests cache (ZERO new compile_bundle frame)!
@@ -2961,17 +3055,21 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
     "cached SourceBundle must not re-offload CompileBundle",
   );
 
-  // 6. Worker completes build_a and build_b -> deploy parks on ApprovalGate!
+  // 6. Worker completes build_a and build_b via canonical Rust NodeToControlFrame::WorkerMessage -> deploy parks on ApprovalGate!
   for (const df of dispatchedFrames) {
     clockMs += 100;
+    const cap = df.capsule!;
     await engine.handleWebSocketMessage(
       nodeWs,
       JSON.stringify({
-        frame: "attempt_completed",
-        attempt_id: df.attempt_id,
-        execution_id: "exec-dag-1",
-        runtime_stage: df.runtime_stage,
-        envelope: { ok: true, content: `done ${String(df.runtime_stage)}` },
+        frame: "worker_message",
+        kind: "completed_capsule",
+        data: {
+          attempt_id: cap.attempt_id,
+          execution_id: "exec-dag-1",
+          runtime_stage: cap.runtime_stage,
+          envelope: { ok: true, content: `done ${String(cap.runtime_stage)}` },
+        },
       }),
     );
   }
@@ -2988,7 +3086,7 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   const deployGate = approvals.find((a) => a.execution_id === "exec-dag-1" && a.stage_name === "deploy");
   assert.ok(deployGate, "deploy stage must park on approval gate after parallel join");
 
-  // 7. Operator approves deploy with guidance -> dispatches deploy AssignAttempt -> completes execution!
+  // 7. Operator approves deploy with guidance -> dispatches deploy ControlToNodeFrame::Dispatch -> completes execution!
   const beforeApproveLen = nodeWs.sent.length;
   const approveResp = await apiCall("POST", "/api/v1/executions/exec-dag-1/approve", operatorTok, {
     assignment_id: deployGate.assignment_id,
@@ -2997,19 +3095,22 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   assert.equal(approveResp.status, 200);
   const deployFrame = nodeWs.sent
     .slice(beforeApproveLen)
-    .map((s) => JSON.parse(s) as Record<string, unknown>)
-    .find((f) => f.frame === "assign_attempt" && f.runtime_stage === "deploy");
-  assert.ok(deployFrame, "approving deploy gate must dispatch deploy AssignAttempt");
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
+    .find((f) => f.frame === "dispatch" && f.capsule?.runtime_stage === "deploy");
+  assert.ok(deployFrame?.capsule, "approving deploy gate must dispatch deploy ControlToNodeFrame::Dispatch");
 
   clockMs += 100;
   await engine.handleWebSocketMessage(
     nodeWs,
     JSON.stringify({
-      frame: "attempt_completed",
-      attempt_id: deployFrame.attempt_id,
-      execution_id: "exec-dag-1",
-      runtime_stage: "deploy",
-      envelope: { ok: true, deployed: true, version: "v3" },
+      frame: "worker_message",
+      kind: "completed_capsule",
+      data: {
+        attempt_id: deployFrame.capsule.attempt_id,
+        execution_id: "exec-dag-1",
+        runtime_stage: "deploy",
+        envelope: { ok: true, deployed: true, version: "v3" },
+      },
     }),
   );
 
@@ -3527,7 +3628,10 @@ test("GitHub HMAC-SHA256 webhooks, durable cron triggers, and DO alarm() cron sl
   assert.equal(cronCreate.status, 201);
   const cronView = (await cronCreate.json()) as { next_fire_ms: number };
   assert.equal(cronView.next_fire_ms, Date.UTC(2026, 0, 1, 0, 5, 0));
-  assert.ok(alarms.includes(cronView.next_fire_ms), "cron trigger registration must schedule DO alarm");
+  assert.ok(
+    alarms.length > 0 && alarms[alarms.length - 1] <= cronView.next_fire_ms,
+    "cron trigger registration must schedule DO alarm at or before next_fire_ms",
+  );
 
   clockMs = cronView.next_fire_ms;
   const alarmRes1 = await engine.runAlarm(clockMs);
@@ -3714,4 +3818,707 @@ test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict C
   assert.ok(cssResp.headers.get("cache-control")?.includes("immutable"));
 
   assert.equal(doFetchCalls, 0, "static Cockpit UI routes MUST NEVER wake the Durable Object");
+});
+
+// ── Test 16: Regression — forged/unsigned BundleCompiled rejected BEFORE caching ──
+test("Forged or unsigned BundleCompiled is rejected fail-closed BEFORE compile_requests caching", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xb1);
+  const apiKp = ed25519KeypairFromSeedByte(0xb2);
+  const nodeKp = ed25519KeypairFromSeedByte(0xb3);
+  const { db, adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  let clockMs = 1_730_000_000_000;
+  let rngSeq = 0;
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      nowFn: () => clockMs,
+      rngHexFn: () => (++rngSeq).toString(16).padStart(12, "0").padEnd(64, "b"),
+    },
+    null,
+    wsHarness.host,
+  );
+  engine.admitNodeRecord({
+    node_id: "node-poison",
+    node_name: "poison-test-worker",
+    public_key_hex: nodeKp.publicKeyHex,
+    slots: 2,
+  });
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "b4".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2",
+          executor_term_hex: "bb".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(nodeWs.sent[0]).type, "welcome");
+
+  const submitterTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "ci",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+  const { programJson, programHash } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "cache-poison-wf",
+    stages: [{ id: "step1", prompt: "echo ok" }],
+  });
+  const bundlePayload = {
+    source_bundle: {
+      entry: "main.star",
+      files: { "main.star": "workflow('cache-poison-wf', root=[stage(id='step1', prompt='echo ok')])\n" },
+    },
+  };
+
+  // 1. Unsigned BundleCompiled -> rejected 400 AND compile_requests row is marked failed with NULL program_json.
+  const prevLen1 = nodeWs.sent.length;
+  const sub1Promise = engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${submitterTok}`, "content-type": "application/json" },
+      body: JSON.stringify(bundlePayload),
+    }),
+  );
+  await waitForSent(nodeWs, prevLen1);
+  const req1 = JSON.parse(nodeWs.sent[nodeWs.sent.length - 1]) as {
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: req1.request_id,
+      bundle_digest_hex: req1.bundle_digest_hex,
+      program_digest_hex: programHash,
+      program_json: programJson,
+      // Intentionally omit signature_hex!
+    }),
+  );
+  const sub1Resp = await sub1Promise;
+  assert.equal(sub1Resp.status, 400);
+  const row1 = db
+    .prepare("SELECT status, program_json, program_digest_hex FROM compile_requests WHERE request_id = ?")
+    .get(req1.request_id) as { status: string; program_json: string | null; program_digest_hex: string | null };
+  assert.equal(row1.status, "failed");
+  assert.equal(row1.program_json, null);
+  assert.equal(row1.program_digest_hex, null);
+
+  // 2. Second identical submission MUST NOT hit cache — it must offload a fresh compile_bundle frame!
+  const prevLen2 = nodeWs.sent.length;
+  const sub2Promise = engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${submitterTok}`, "content-type": "application/json" },
+      body: JSON.stringify(bundlePayload),
+    }),
+  );
+  await waitForSent(nodeWs, prevLen2);
+  const req2 = JSON.parse(nodeWs.sent[nodeWs.sent.length - 1]) as {
+    frame: string;
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  assert.equal(req2.frame, "compile_bundle");
+  assert.notEqual(req2.request_id, req1.request_id);
+
+  // Properly sign second reply -> succeeds 201 and caches verified program!
+  const validSig = signCompileBundleResultHex(
+    nodeKp.privateKey,
+    req2.request_id,
+    req2.bundle_digest_hex,
+    true,
+    programHash,
+    null,
+  );
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: req2.request_id,
+      bundle_digest_hex: req2.bundle_digest_hex,
+      program_digest_hex: programHash,
+      program_json: programJson,
+      signature_hex: validSig,
+    }),
+  );
+  assert.equal((await sub2Promise).status, 201);
+});
+
+// ── Test 17: Regression — Ed25519 Signed Effects RPC fail-closed + KATA_CONTENT_PLANE_TOKEN auth ──
+test("Effects RPC verifies Ed25519 SignedResponseEnvelope fail-closed and /content/v1 accepts KATA_CONTENT_PLANE_TOKEN", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xc1);
+  const apiKp = ed25519KeypairFromSeedByte(0xc2);
+  const effectsKp = ed25519KeypairFromSeedByte(0xc3);
+  const evilKp = ed25519KeypairFromSeedByte(0xc4);
+  const { adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const nowMs = 1_730_000_000_000;
+  const contentToken = "kata-content-plane-static-secret-token";
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
+      contentPlaneToken: contentToken,
+      r2Endpoint: "https://acct.r2.cloudflarestorage.com",
+      r2Bucket: "kata-cas-auth",
+      r2Region: "auto",
+      r2AccessKeyId: "AKIA-TEST",
+      r2SecretAccessKey: "SECRET-TEST",
+      nowFn: () => nowMs,
+      rngHexFn: () => "c5".repeat(32),
+    },
+    null,
+    wsHarness.host,
+  );
+
+  // Connect authenticated effects tunnel.
+  const effWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("effects", effWs);
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          nonce_hex: "c6".repeat(32),
+          peer_id: "effects-signed",
+          protocol_version: 1,
+          public_key_hex: effectsKp.publicKeyHex,
+          role: "effects",
+          timestamp_unix_ms: nowMs,
+        },
+        "effects",
+        effectsKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(effWs.sent[0]).kind, "tunnel_welcome");
+
+  // 1. Unsigned effects_rpc_response -> rejected!
+  let prevLen = effWs.sent.length;
+  const p1 = engine.invokeEffectsRpc({ op: "workspace_head" });
+  await waitForSent(effWs, prevLen);
+  const r1 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as { stream_id: string };
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({ kind: "effects_rpc_response", stream_id: r1.stream_id, envelope: { head: "fake" } }),
+  );
+  await assert.rejects(p1, /protocol_version/);
+
+  // 2. Response signed by wrong keypair (evilKp) -> rejected!
+  prevLen = effWs.sent.length;
+  const p2 = engine.invokeEffectsRpc({ op: "workspace_head" });
+  await waitForSent(effWs, prevLen);
+  const r2 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as { stream_id: string };
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_response",
+      stream_id: r2.stream_id,
+      envelope: signEffectsRpcResponseEnvelope(
+        { frame: "final_ok", head: "evil" },
+        evilKp.privateKey,
+        evilKp.publicKeyHex,
+        nowMs,
+      ),
+    }),
+  );
+  await assert.rejects(p2, /pubkey does not match/);
+
+  // 3. Response signed by effectsKp with tampered response_json -> rejected!
+  prevLen = effWs.sent.length;
+  const p3 = engine.invokeEffectsRpc({ op: "workspace_head" });
+  await waitForSent(effWs, prevLen);
+  const r3 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as { stream_id: string };
+  const tamperedEnv = signEffectsRpcResponseEnvelope(
+    { frame: "final_ok", head: "good" },
+    effectsKp.privateKey,
+    effectsKp.publicKeyHex,
+    nowMs,
+  );
+  tamperedEnv.response_json = JSON.stringify({ frame: "final_ok", head: "tampered" });
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({ kind: "effects_rpc_response", stream_id: r3.stream_id, envelope: tamperedEnv }),
+  );
+  await assert.rejects(p3, /Ed25519 verification failed/);
+
+  // 4. Valid signed ServerFrame::FinalErr -> rejects with final_err!
+  prevLen = effWs.sent.length;
+  const p4 = engine.invokeEffectsRpc({ op: "workspace_head" });
+  await waitForSent(effWs, prevLen);
+  const r4 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as { stream_id: string };
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_response",
+      stream_id: r4.stream_id,
+      envelope: signEffectsRpcResponseEnvelope(
+        { frame: "final_err", message: "repo locked" },
+        effectsKp.privateKey,
+        effectsKp.publicKeyHex,
+        nowMs,
+      ),
+    }),
+  );
+  await assert.rejects(p4, /final_err: repo locked/);
+
+  // 5. /content/v1/presign/put/:sha256 accepts matching KATA_CONTENT_PLANE_TOKEN, rejects wrong token 401, still accepts Ed25519 API token!
+  const sha = createHash("sha256").update("token-check").digest("hex");
+  const okStatic = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${contentToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 11 }),
+    }),
+  );
+  assert.equal(okStatic.status, 200);
+
+  const badStatic = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${sha}`, {
+      method: "POST",
+      headers: { authorization: "Bearer wrong-static-token", "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 11 }),
+    }),
+  );
+  assert.equal(badStatic.status, 401);
+
+  const apiTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "worker-api",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+  const okApiTok = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 11 }),
+    }),
+  );
+  assert.equal(okApiTok.status, 200);
+});
+
+// ── Test 18: Regression — unplaced stage durable dispatch_retry wakes on slot release & worker connect ──
+test("Unplaced stages persist durable dispatch_retry timers and wake automatically on slot release and worker welcome", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xd1);
+  const apiKp = ed25519KeypairFromSeedByte(0xd2);
+  const nodeKp = ed25519KeypairFromSeedByte(0xd3);
+  const { db, adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const alarms: number[] = [];
+  let clockMs = 1_730_000_000_000;
+  let rngSeq = 0;
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      nowFn: () => clockMs,
+      rngHexFn: () => (++rngSeq).toString(16).padStart(12, "0").padEnd(64, "d"),
+    },
+    { setAlarm: (ts) => void alarms.push(ts) },
+    wsHarness.host,
+  );
+  const submitterTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "ci",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+  const { programJson } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "retry-wake-wf",
+    stages: [{ id: "work", prompt: "echo work" }],
+  });
+
+  // 1. Submit exec-offline while ZERO workers are online -> persisted as durable dispatch_retry!
+  const offlineResp = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${submitterTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ execution_id: "exec-offline", program_json: programJson }),
+    }),
+  );
+  assert.equal(offlineResp.status, 201);
+  const pendingRetry1 = db
+    .prepare("SELECT kind, due_at_ms, fired_at_ms FROM execution_timers WHERE execution_id = 'exec-offline'")
+    .get() as { kind: string; due_at_ms: number; fired_at_ms: number | null };
+  assert.equal(pendingRetry1.kind, "dispatch_retry");
+  assert.equal(pendingRetry1.fired_at_ms, null);
+  assert.ok(alarms.includes(pendingRetry1.due_at_ms), "unplaced stage must schedule DO alarm");
+
+  // 2. Admit & connect a 1-slot worker -> welcome immediately wakes & dispatches exec-offline!
+  engine.admitNodeRecord({
+    node_id: "node-1slot",
+    node_name: "single-slot-worker",
+    public_key_hex: nodeKp.publicKeyHex,
+    slots: 1,
+  });
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "d4".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2",
+          executor_term_hex: "dd".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 1,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  const firstDispatch = nodeWs.sent
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
+    .find((f) => f.frame === "dispatch" && f.capsule?.execution_id === "exec-offline");
+  assert.ok(firstDispatch?.capsule, "worker welcome must immediately wake queued dispatch_retry stage");
+
+  // 3. Submit exec-queued while the 1-slot worker is saturated -> queues durable dispatch_retry!
+  const beforeQueued = nodeWs.sent.length;
+  const queuedResp = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${submitterTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ execution_id: "exec-queued", program_json: programJson }),
+    }),
+  );
+  assert.equal(queuedResp.status, 201);
+  assert.equal(nodeWs.sent.length, beforeQueued, "saturated worker must not receive over-capacity dispatch");
+  const pendingRetry2 = db
+    .prepare("SELECT kind, fired_at_ms FROM execution_timers WHERE execution_id = 'exec-queued'")
+    .get() as { kind: string; fired_at_ms: number | null };
+  assert.equal(pendingRetry2.kind, "dispatch_retry");
+  assert.equal(pendingRetry2.fired_at_ms, null);
+
+  // 4. Worker completes exec-offline via canonical WorkerMessage -> frees slot -> immediately wakes exec-queued!
+  clockMs += 500;
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "worker_message",
+      kind: "completed_capsule",
+      data: {
+        attempt_id: firstDispatch.capsule.attempt_id,
+        execution_id: "exec-offline",
+        runtime_stage: "work",
+        envelope: { ok: true, output: "done-1" },
+      },
+    }),
+  );
+  const secondDispatch = nodeWs.sent
+    .slice(beforeQueued)
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
+    .find((f) => f.frame === "dispatch" && f.capsule?.execution_id === "exec-queued");
+  assert.ok(secondDispatch?.capsule, "freeing worker slot must immediately wake queued dispatch_retry stage");
+  const clearedRetry2 = db
+    .prepare("SELECT fired_at_ms FROM execution_timers WHERE execution_id = 'exec-queued'")
+    .get() as { fired_at_ms: number | null };
+  assert.notEqual(clearedRetry2.fired_at_ms, null);
+});
+
+// ── Test 19: Regression — GitHub 503 retry cleanup, global /events/ws rowid replay, Worker ETag 304 + CSP ──
+test("GitHub 503 releases delivery_id for retry, global /api/v1/events/ws replays by rowid, and Worker UI serves ETag 304 + CSP", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xe1);
+  const apiKp = ed25519KeypairFromSeedByte(0xe2);
+  const nodeKp = ed25519KeypairFromSeedByte(0xe3);
+  const { db, adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  let clockMs = 1_730_000_000_000;
+  let rngSeq = 0;
+  const webhookSecret = "gh-retry-test-secret";
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      githubWebhookSecret: webhookSecret,
+      nowFn: () => clockMs,
+      rngHexFn: () => (++rngSeq).toString(16).padStart(12, "0").padEnd(64, "e"),
+    },
+    null,
+    wsHarness.host,
+  );
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "admin",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+
+  // Register a GitHub trigger requiring remote SourceBundle compile (fails 503 when no worker is connected).
+  const createTrg = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "gh-bundle-trg",
+        github: { event: "push", repos: ["org/kata"] },
+        source_bundle: {
+          entry: "main.star",
+          files: { "main.star": "workflow('gh-wf', root=[stage(id='s', prompt='hi')])\n" },
+        },
+      }),
+    }),
+  );
+  assert.equal(createTrg.status, 201);
+
+  const ghBody = JSON.stringify({ repository: { full_name: "org/kata" } });
+  const sig = `sha256=${createHmac("sha256", webhookSecret).update(ghBody).digest("hex")}`;
+  const sendHook = () =>
+    engine.handleHttpRequest(
+      new Request("https://ctrl.example.test/api/v1/webhooks/github", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "push",
+          "x-github-delivery": "deliv-transient-503",
+          "x-hub-signature-256": sig,
+        },
+        body: ghBody,
+      }),
+    );
+
+  // 1. No worker connected -> returns 503 and releases `github:deliv-transient-503`!
+  const fail503 = await sendHook();
+  assert.equal(fail503.status, 503);
+  const delivCount = db
+    .prepare("SELECT COUNT(*) AS c FROM webhook_deliveries WHERE delivery_id = 'github:deliv-transient-503'")
+    .get() as { c: number };
+  assert.equal(delivCount.c, 0, "transient 503 webhook failure must release delivery_id for GitHub retry");
+
+  // 2. Connect worker, retry exact same X-GitHub-Delivery -> succeeds 202!
+  engine.admitNodeRecord({
+    node_id: "node-gh",
+    node_name: "gh-compiler",
+    public_key_hex: nodeKp.publicKeyHex,
+    slots: 2,
+  });
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "e4".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2",
+          executor_term_hex: "ee".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  const { programJson, programHash } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "gh-wf",
+    stages: [{ id: "s", prompt: "hi" }],
+  });
+  const prevLen = nodeWs.sent.length;
+  const retryPromise = sendHook();
+  await waitForSent(nodeWs, prevLen);
+  const cmp = JSON.parse(nodeWs.sent[nodeWs.sent.length - 1]) as {
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: cmp.request_id,
+      bundle_digest_hex: cmp.bundle_digest_hex,
+      program_digest_hex: programHash,
+      program_json: programJson,
+      signature_hex: signCompileBundleResultHex(
+        nodeKp.privateKey,
+        cmp.request_id,
+        cmp.bundle_digest_hex,
+        true,
+        programHash,
+        null,
+      ),
+    }),
+  );
+  const ok202 = await retryPromise;
+  assert.equal(ok202.status, 202);
+  const ok202Json = (await ok202.json()) as { duplicate: boolean; admissions: Array<{ status: string }> };
+  assert.equal(ok202Json.duplicate, false);
+  assert.equal(ok202Json.admissions[0].status, "admitted");
+  // Third delivery deduplicates properly!
+  const dup200 = await sendHook();
+  assert.equal(dup200.status, 200);
+  assert.equal(((await dup200.json()) as { duplicate: boolean }).duplicate, true);
+
+  // 3. Global /api/v1/events/ws replay across multiple executions uses monotonic SQLite rowid!
+  const sub1 = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ execution_id: "ev-global-1", workflow_name: "wf1" }),
+    }),
+  );
+  assert.equal(sub1.status, 201);
+  const sub2 = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ execution_id: "ev-global-2", workflow_name: "wf2" }),
+    }),
+  );
+  assert.equal(sub2.status, 201);
+
+  const allWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(allWs);
+  await engine.handleWebSocketMessage(allWs, JSON.stringify({ type: "auth", token: viewerTok, since: 0 }));
+  const allEvents = allWs.sent.slice(1).map((s) => JSON.parse(s) as { id: number; data: { execution_id: string } });
+  const ev1 = allEvents.find((e) => e.data.execution_id === "ev-global-1");
+  const ev2 = allEvents.find((e) => e.data.execution_id === "ev-global-2");
+  assert.ok(ev1 && ev2 && ev2.id > ev1.id, "global replay event ids must be strictly monotonic across executions");
+
+  const resumedWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(resumedWs);
+  await engine.handleWebSocketMessage(
+    resumedWs,
+    JSON.stringify({ type: "auth", token: viewerTok, since: ev1.id }),
+  );
+  const resumedEvents = resumedWs.sent
+    .slice(1)
+    .map((s) => JSON.parse(s) as { id: number; data: { execution_id: string } });
+  assert.ok(
+    resumedEvents.some((e) => e.data.execution_id === "ev-global-2"),
+    "global since replay must include newer execution ev-global-2 even though its per-exec seq is 1",
+  );
+  assert.ok(
+    !resumedEvents.some((e) => e.data.execution_id === "ev-global-1"),
+    "global since replay must not re-send already-seen ev-global-1",
+  );
+
+  // 4. Worker static Cockpit UI: strong SHA-256 ETag, If-None-Match -> 304 Not Modified, and aligned CSP!
+  let doCalls = 0;
+  const handler = createControlWorkerFetchHandler(
+    () => ({
+      fetch: async () => {
+        doCalls += 1;
+        return new Response("ok");
+      },
+    }),
+    {
+      webAssets: {
+        indexHtml: "<!doctype html><html><body>cockpit-v3</body></html>",
+        appJs: "export const v = 3;",
+        appCss: "body{margin:0}",
+      },
+    },
+  );
+  const env: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+    KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+    REQUIRE_CF_ACCESS: "false",
+  };
+  const rHtml = await handler(new Request("https://ctrl.example.test/"), env);
+  assert.equal(rHtml.status, 200);
+  const csp = rHtml.headers.get("content-security-policy") ?? "";
+  assert.ok(
+    csp.includes("connect-src 'self' http: https: ws: wss:"),
+    `expected aligned connect-src in CSP, got: ${csp}`,
+  );
+  const htmlEtag = rHtml.headers.get("etag") ?? "";
+  assert.match(htmlEtag, /^"[0-9a-f]{64}"$/);
+
+  const rHtml304 = await handler(
+    new Request("https://ctrl.example.test/", { headers: { "if-none-match": htmlEtag } }),
+    env,
+  );
+  assert.equal(rHtml304.status, 304);
+  assert.equal(await rHtml304.text(), "");
+
+  const rJs = await handler(new Request("https://ctrl.example.test/assets/app.js"), env);
+  const jsEtag = rJs.headers.get("etag") ?? "";
+  assert.match(jsEtag, /^"[0-9a-f]{64}"$/);
+  const rJs304 = await handler(
+    new Request("https://ctrl.example.test/assets/app.js", { headers: { "if-none-match": jsEtag } }),
+    env,
+  );
+  assert.equal(rJs304.status, 304);
+  assert.equal(doCalls, 0);
 });

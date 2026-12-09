@@ -114,6 +114,8 @@ export interface ControlDOConfig {
   r2SecretAccessKey?: string | null;
   /** Shared HMAC-SHA256 secret for `POST /api/v1/webhooks/github`. */
   githubWebhookSecret?: string | null;
+  /** Optional shared bearer token for `/content/v1/presign/*` and `/content/v1/index/*` (`kata-worker --content-plane-token`). */
+  contentPlaneToken?: string | null;
   /** Optional fetch override for R2 HEAD / PUT requests in offline tests. */
   r2FetchFn?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   nowFn?: () => number;
@@ -135,6 +137,7 @@ export interface ControlDOEnv {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   KATA_GITHUB_WEBHOOK_SECRET?: string;
+  KATA_CONTENT_PLANE_TOKEN?: string;
   CONTROL_WASM_MODULE?: WebAssembly.Module;
 }
 
@@ -155,6 +158,7 @@ interface WsSessionMeta {
   kind: WsKind;
   authenticated: boolean;
   peerId?: string;
+  peerPublicKeyHex?: string;
   nodeId?: string;
   nodeName?: string;
   gatewayId?: string;
@@ -183,6 +187,64 @@ class GateAlreadyResolvedError extends Error {
   constructor(gateId: string) {
     super(`approval gate ${gateId} already resolved`);
   }
+}
+
+class InputWaitAlreadyResolvedError extends Error {
+  constructor(requestId: string) {
+    super(`input wait ${requestId} already resolved`);
+  }
+}
+
+class CompileVerificationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+interface StepperPostCommitPlan {
+  wsSends: Array<{ ws: WebSocketLike; payload: string }>;
+  broadcasts: Array<{
+    eventType: "ledger" | "progress" | "escrow";
+    executionId: string;
+    data: Record<string, unknown>;
+    seq?: number;
+  }>;
+  needsAlarmReschedule: boolean;
+  effectsRpcs: Array<{
+    execId: string;
+    effKind: "execute_workspace_effect" | "apply_work_delta" | "merge_work_fan_in";
+    eff: Record<string, unknown>;
+  }>;
+  childSpawns: Array<{
+    parentExecId: string;
+    parentStage: string;
+    childExecId: string;
+    boundProgram: Record<string, unknown>;
+    childParams: Array<{ name: string; value: unknown }>;
+  }>;
+  childCancels: Array<{ parentExecId: string; childIds: string[]; reason: string }>;
+  parentWakeups: Array<{
+    parentExecId: string;
+    parentStageId: string;
+    childExecId: string;
+    terminalStatus: string;
+    childOutput: unknown;
+    childError: string | null;
+  }>;
+}
+
+function emptyPostCommitPlan(): StepperPostCommitPlan {
+  return {
+    wsSends: [],
+    broadcasts: [],
+    needsAlarmReschedule: false,
+    effectsRpcs: [],
+    childSpawns: [],
+    childCancels: [],
+    parentWakeups: [],
+  };
 }
 
 export function isHex64(value: unknown): value is string {
@@ -303,6 +365,169 @@ function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
     diff |= a[i] ^ b[i];
   }
   return diff === 0;
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  return constantTimeEqualBytes(enc.encode(a), enc.encode(b));
+}
+
+const EFFECTS_RPC_PROTOCOL_VERSION = 2;
+const EFFECTS_RPC_MAX_AUTH_SKEW_MS = 30_000;
+const DISPATCH_RETRY_DELAY_MS = 5_000;
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+function hexToBytes(hexStr: string): Uint8Array | null {
+  const clean = hexStr.trim();
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function decodeBase64UrlBytes(b64url: string): Uint8Array {
+  const padded = b64url + "=".repeat((4 - (b64url.length % 4)) % 4);
+  const b64 = padded.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function importEd25519SigningKey(
+  seedHex: string,
+): Promise<{ privateKey: CryptoKey; publicKeyHex: string }> {
+  const seed = hexToBytes(seedHex);
+  if (!seed || seed.byteLength !== 32) {
+    throw new Error("Ed25519 signing seed must be 32 bytes (64 hex chars)");
+  }
+  const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.length + 32);
+  pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+  pkcs8.set(seed, ED25519_PKCS8_PREFIX.length);
+  const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", true, ["sign"]);
+  const jwk = (await crypto.subtle.exportKey("jwk", privateKey)) as { x?: string };
+  if (!jwk.x) throw new Error("Ed25519 key export missing public coordinate x");
+  const publicKeyHex = bytesToHex(decodeBase64UrlBytes(jwk.x));
+  return { privateKey, publicKeyHex };
+}
+
+/**
+ * Sign an `EffectsRpcRequest` payload into an exact Rust `SignedRequestEnvelope`
+ * (`crates/effects-rpc/src/protocol.rs`, protocol_version = 2).
+ */
+export async function signEffectsRpcRequestEnvelope(
+  request: unknown,
+  controlSigningKeyHex: string,
+  timestampUnixMs: number,
+  repo?: string | null,
+): Promise<{
+  protocol_version: number;
+  control_pubkey_hex: string;
+  timestamp_unix_ms: number;
+  repo?: string;
+  signature_hex: string;
+  request_json: string;
+}> {
+  const requestJson = typeof request === "string" ? request : JSON.stringify(request);
+  const bodySha = await sha256HexBytes(new TextEncoder().encode(requestJson));
+  const repoLabel = repo ?? "";
+  const preimage = new TextEncoder().encode(
+    `kata-effects-rpc-v${EFFECTS_RPC_PROTOCOL_VERSION}\n${timestampUnixMs}\n${repoLabel}\n${bodySha}`,
+  );
+  const { privateKey, publicKeyHex } = await importEd25519SigningKey(controlSigningKeyHex);
+  const sigBytes = new Uint8Array(
+    await crypto.subtle.sign("Ed25519", privateKey, preimage as BufferSource),
+  );
+  return {
+    protocol_version: EFFECTS_RPC_PROTOCOL_VERSION,
+    control_pubkey_hex: publicKeyHex,
+    timestamp_unix_ms: timestampUnixMs,
+    ...(repo ? { repo } : {}),
+    signature_hex: bytesToHex(sigBytes),
+    request_json: requestJson,
+  };
+}
+
+/**
+ * Cryptographically verify a Rust `SignedResponseEnvelope` (`crates/effects-rpc/src/protocol.rs`)
+ * against the authenticated effects peer's pinned Ed25519 verifying key and unwrap
+ * `ServerFrame::FinalOk` / `ServerFrame::FinalErr`.
+ */
+export async function verifyEffectsRpcResponseEnvelope(
+  envelope: unknown,
+  expectedEffectsPubkeyHex: string,
+  nowMs: number,
+  maxSkewMs = EFFECTS_RPC_MAX_AUTH_SKEW_MS,
+): Promise<unknown> {
+  if (!isPlainObject(envelope)) {
+    throw new Error("effects_rpc_response missing SignedResponseEnvelope object");
+  }
+  const proto = Number(envelope.protocol_version);
+  if (proto !== EFFECTS_RPC_PROTOCOL_VERSION) {
+    throw new Error(
+      `unsupported effects rpc response protocol_version ${String(envelope.protocol_version)}`,
+    );
+  }
+  const ts = Number(envelope.timestamp_unix_ms);
+  if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > maxSkewMs) {
+    throw new Error(`effects rpc response timestamp skew exceeds ${maxSkewMs}ms`);
+  }
+  const gotPub =
+    typeof envelope.effects_pubkey_hex === "string"
+      ? envelope.effects_pubkey_hex.trim().toLowerCase()
+      : "";
+  const expectedPub = expectedEffectsPubkeyHex.trim().toLowerCase();
+  if (!gotPub || !constantTimeEqualStrings(gotPub, expectedPub)) {
+    throw new Error("effects rpc response pubkey does not match authenticated tunnel peer");
+  }
+  const pubBytes = hexToBytes(gotPub);
+  const sigBytes =
+    typeof envelope.signature_hex === "string" ? hexToBytes(envelope.signature_hex) : null;
+  if (!pubBytes || pubBytes.byteLength !== 32 || !sigBytes || sigBytes.byteLength !== 64) {
+    throw new Error("effects rpc response carries malformed pubkey or Ed25519 signature");
+  }
+  if (typeof envelope.response_json !== "string") {
+    throw new Error("effects rpc response missing response_json");
+  }
+  const spki = new Uint8Array(ED25519_SPKI_PREFIX.length + 32);
+  spki.set(ED25519_SPKI_PREFIX, 0);
+  spki.set(pubBytes, ED25519_SPKI_PREFIX.length);
+  const verifyingKey = await crypto.subtle.importKey("spki", spki, "Ed25519", false, ["verify"]);
+  const bodySha = await sha256HexBytes(new TextEncoder().encode(envelope.response_json));
+  const preimage = new TextEncoder().encode(
+    `kata-effects-rpc-resp-v${proto}\n${ts}\n${bodySha}`,
+  );
+  const ok = await crypto.subtle.verify(
+    "Ed25519",
+    verifyingKey,
+    sigBytes as BufferSource,
+    preimage as BufferSource,
+  );
+  if (!ok) {
+    throw new Error("effects rpc SignedResponseEnvelope Ed25519 verification failed");
+  }
+  const serverFrame = JSON.parse(envelope.response_json) as Record<string, unknown>;
+  if (!isPlainObject(serverFrame) || typeof serverFrame.frame !== "string") {
+    throw new Error("effects rpc response_json is not a valid ServerFrame");
+  }
+  if (serverFrame.frame === "final_err") {
+    const errMsg =
+      typeof serverFrame.message === "string"
+        ? serverFrame.message
+        : JSON.stringify(serverFrame);
+    throw new Error(`effects rpc final_err: ${errMsg}`);
+  }
+  if (serverFrame.frame !== "final_ok") {
+    throw new Error(`unexpected effects rpc ServerFrame '${serverFrame.frame}'`);
+  }
+  return serverFrame;
 }
 
 async function verifyGitHubHmacSha256(
@@ -924,7 +1149,7 @@ export class ControlDOEngine {
       const rows = executionId
         ? since !== null
           ? this.sql.exec(
-              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+              `SELECT rowid AS event_id, execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
                FROM execution_transitions
                WHERE execution_id = ? AND seq > ?
                ORDER BY seq ASC LIMIT 200`,
@@ -932,7 +1157,7 @@ export class ControlDOEngine {
               since,
             )
           : this.sql.exec(
-              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+              `SELECT rowid AS event_id, execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
                FROM execution_transitions
                WHERE execution_id = ?
                ORDER BY seq ASC LIMIT 200`,
@@ -940,24 +1165,25 @@ export class ControlDOEngine {
             )
         : since !== null
           ? this.sql.exec(
-              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+              `SELECT rowid AS event_id, execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
                FROM execution_transitions
-               WHERE seq > ?
-               ORDER BY recorded_at_ms ASC, seq ASC LIMIT 200`,
+               WHERE rowid > ?
+               ORDER BY rowid ASC LIMIT 200`,
               since,
             )
           : this.sql.exec(
-              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+              `SELECT rowid AS event_id, execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
                FROM execution_transitions
-               ORDER BY recorded_at_ms ASC, seq ASC LIMIT 200`,
+               ORDER BY rowid ASC LIMIT 200`,
             );
       for (const r of rows) {
         const seqNum = Number(r.seq);
+        const frameId = executionId ? seqNum : Number(r.event_id ?? seqNum);
         ws.send(
           JSON.stringify({
             type: "event",
             event: "ledger",
-            id: seqNum,
+            id: frameId,
             data: {
               execution_id: String(r.execution_id),
               assignment_id: `${String(r.execution_id)}#${seqNum}`,
@@ -1330,6 +1556,8 @@ export class ControlDOEngine {
             ? resp.welcome_wire_json
             : JSON.stringify({ type: "welcome", ...welcome }),
         );
+        // Immediately wake any stages queued on `dispatch_retry` now that this worker is online.
+        await this.flushDispatchRetries(nowMs);
       } else {
         ws.send(
           JSON.stringify({
@@ -1383,11 +1611,13 @@ export class ControlDOEngine {
           control_boottime_ns: nowMs * 1_000_000,
         }),
       );
+      await this.flushDispatchRetries(nowMs);
       return;
     }
 
     if (frameKind === "attempt_settled" && meta.nodeId && typeof frame.attempt_id === "string") {
       this.recordAttemptSettled(meta.nodeId, frame.attempt_id);
+      await this.flushDispatchRetries(nowMs);
       return;
     }
 
@@ -1424,27 +1654,97 @@ export class ControlDOEngine {
         return;
       }
 
-      const error = frame.error ? String(frame.error) : null;
-      const progDigest = frame.program_digest_hex ? String(frame.program_digest_hex) : null;
-      const progJson = frame.program_json ? String(frame.program_json) : null;
+      const waiter = this.pendingCompiles.get(reqId);
+      const rawError = frame.error ? String(frame.error) : null;
+      const progDigest =
+        typeof frame.program_digest_hex === "string" ? frame.program_digest_hex : null;
+      const progJson = typeof frame.program_json === "string" ? frame.program_json : null;
+      const sigHex = typeof frame.signature_hex === "string" ? frame.signature_hex : null;
+
+      if (rawError) {
+        this.inTransaction(() => {
+          this.sql.exec(
+            `UPDATE compile_requests
+             SET status = 'failed', program_digest_hex = NULL, program_json = NULL, error = ?, completed_at_ms = ?
+             WHERE request_id = ? AND node_id = ? AND status = 'pending'`,
+            rawError,
+            nowMs,
+            reqId,
+            meta.nodeId!,
+          );
+        });
+        if (waiter && waiter.ws === ws) {
+          this.pendingCompiles.delete(reqId);
+          waiter.resolve(frame);
+        }
+        return;
+      }
+
+      // Fail closed BEFORE caching: cryptographically verify node Ed25519 signature,
+      // schema version, carried stage execution classes, and re-derived program hash via WASM!
+      const nodeRow = this.sql.exec(
+        "SELECT public_key_hex FROM nodes WHERE node_id = ?",
+        meta.nodeId,
+      )[0];
+      const nodePubkeyHex = nodeRow?.public_key_hex ? String(nodeRow.public_key_hex) : "";
+      let verifyCode = "invalid_compiled_program";
+      let verifyReason = "worker BundleCompiled missing program_json, program_digest_hex, or signature_hex";
+      let verifiedHash: string | null = null;
+
+      if (progJson && progDigest && sigHex && nodePubkeyHex) {
+        const verResp = this.wasm<Record<string, unknown>>({
+          op: "verify_compiled_program",
+          program_json: progJson,
+          program_digest_hex: progDigest,
+          node_signature: {
+            node_public_key_hex: nodePubkeyHex,
+            request_id: reqId,
+            bundle_digest_hex: gotDigest,
+            signature_hex: sigHex,
+          },
+        });
+        if (verResp.outcome === "valid" && typeof verResp.program_hash === "string") {
+          verifiedHash = verResp.program_hash;
+        } else {
+          verifyCode = String(verResp.code ?? "invalid_compiled_program");
+          verifyReason = String(verResp.reason ?? "compiled program verification failed");
+        }
+      }
+
+      if (!verifiedHash) {
+        this.inTransaction(() => {
+          this.sql.exec(
+            `UPDATE compile_requests
+             SET status = 'failed', program_digest_hex = NULL, program_json = NULL, error = ?, completed_at_ms = ?
+             WHERE request_id = ? AND node_id = ? AND status = 'pending'`,
+            `${verifyCode}: ${verifyReason}`,
+            nowMs,
+            reqId,
+            meta.nodeId!,
+          );
+        });
+        if (waiter && waiter.ws === ws) {
+          this.pendingCompiles.delete(reqId);
+          waiter.reject(new CompileVerificationError(verifyCode, verifyReason));
+        }
+        return;
+      }
+
       this.inTransaction(() => {
         this.sql.exec(
           `UPDATE compile_requests
-           SET status = ?, program_digest_hex = ?, program_json = ?, error = ?, completed_at_ms = ?
+           SET status = 'compiled', program_digest_hex = ?, program_json = ?, error = NULL, completed_at_ms = ?
            WHERE request_id = ? AND node_id = ? AND status = 'pending'`,
-          error ? "failed" : "compiled",
-          progDigest,
+          verifiedHash,
           progJson,
-          error,
           nowMs,
           reqId,
           meta.nodeId!,
         );
       });
-      const waiter = this.pendingCompiles.get(reqId);
       if (waiter && waiter.ws === ws) {
         this.pendingCompiles.delete(reqId);
-        waiter.resolve(frame);
+        waiter.resolve({ ...frame, program_digest_hex: verifiedHash });
       }
     }
   }
@@ -1457,9 +1757,24 @@ export class ControlDOEngine {
     let kind = String(frame.frame ?? "");
     let payload: Record<string, unknown> = frame;
 
-    // Unwrap Rust `NodeToControlFrame::WorkerMessage(Box<WorkerMessage>)` shapes when present.
+    // Unwrap exact Rust `NodeToControlFrame::WorkerMessage(Box<WorkerMessage>)` Serde JSON:
+    // `#[serde(tag = "kind", content = "data", rename_all = "snake_case")]` as well as legacy PascalCase forms.
     if (kind === "worker_message") {
-      if (isPlainObject(frame.CompletedCapsule)) {
+      const wmKind = typeof frame.kind === "string" ? frame.kind : "";
+      const wmData = isPlainObject(frame.data) ? frame.data : null;
+      if (wmKind === "completed_capsule" && wmData) {
+        kind = "attempt_completed";
+        payload = wmData;
+      } else if (wmKind === "failed" && wmData) {
+        kind = "attempt_failed";
+        payload = wmData;
+      } else if ((wmKind === "checkpoint" || wmKind === "progress") && wmData) {
+        kind = "stage_progress";
+        payload = wmData;
+      } else if (wmKind === "cancelled" && wmData) {
+        kind = "attempt_cancelled";
+        payload = wmData;
+      } else if (isPlainObject(frame.CompletedCapsule)) {
         kind = "attempt_completed";
         payload = frame.CompletedCapsule;
       } else if (isPlainObject(frame.Failed)) {
@@ -1477,7 +1792,12 @@ export class ControlDOEngine {
       }
     }
 
-    const attemptId = typeof payload.attempt_id === "string" ? payload.attempt_id : "";
+    const attemptId =
+      typeof payload.attempt_id === "string"
+        ? payload.attempt_id
+        : typeof payload.assignment_id === "string"
+          ? payload.assignment_id
+          : "";
     const openAttempts = this.loadOpenAttempts(nodeId);
     const matched = attemptId ? openAttempts.find((a) => a.attempt_id === attemptId) : undefined;
     const executionId =
@@ -1486,7 +1806,9 @@ export class ControlDOEngine {
       "";
     const runtimeStage =
       (typeof payload.runtime_stage === "string" && payload.runtime_stage) ||
-      (typeof payload.stage_name === "string" && payload.stage_name) ||
+      (typeof payload.stage_name === "string" && payload.stage_name !== "capsule"
+        ? payload.stage_name
+        : "") ||
       matched?.runtime_stage ||
       "";
 
@@ -1496,8 +1818,15 @@ export class ControlDOEngine {
         execution_id: executionId,
         assignment_id: attemptId || runtimeStage,
         stage_name: runtimeStage || matched?.base_stage || "",
-        byte_offset: Number(payload.byte_offset ?? 0),
-        preview: typeof payload.preview === "string" ? payload.preview : String(payload.message ?? ""),
+        byte_offset: Number(payload.byte_offset ?? payload.sequence ?? 0),
+        preview:
+          typeof payload.preview === "string"
+            ? payload.preview
+            : typeof payload.message === "string"
+              ? payload.message
+              : payload.output !== undefined
+                ? JSON.stringify(payload.output)
+                : "",
         dropped: Number(payload.dropped ?? 0),
         at_ms: nowMs,
       });
@@ -1518,7 +1847,10 @@ export class ControlDOEngine {
       this.settleOpenSlice(matched.slice_id, executionId, inTok, outTok, costMicros, nowMs);
     }
 
-    if (!executionId || !runtimeStage) return;
+    if (!executionId || !runtimeStage) {
+      await this.flushDispatchRetries(nowMs);
+      return;
+    }
 
     if (kind === "attempt_completed") {
       const envelope =
@@ -1554,6 +1886,7 @@ export class ControlDOEngine {
         },
         nowMs,
       );
+      await this.flushDispatchRetries(nowMs);
       return;
     }
 
@@ -1578,6 +1911,7 @@ export class ControlDOEngine {
         },
         nowMs,
       );
+      await this.flushDispatchRetries(nowMs);
       return;
     }
 
@@ -1591,6 +1925,7 @@ export class ControlDOEngine {
         },
         nowMs,
       );
+      await this.flushDispatchRetries(nowMs);
     }
   }
 
@@ -1617,6 +1952,9 @@ export class ControlDOEngine {
 
       if (resp.status === "welcome") {
         const peerId = String(resp.peer_id);
+        const peerPublicKeyHex = resp.peer_public_key_hex
+          ? String(resp.peer_public_key_hex).toLowerCase()
+          : undefined;
         const gatewayId = resp.gateway_id ? String(resp.gateway_id) : undefined;
         const targetId = meta.kind === "effects" ? peerId : gatewayId;
         if (targetId) {
@@ -1631,6 +1969,7 @@ export class ControlDOEngine {
           kind: meta.kind,
           authenticated: true,
           peerId,
+          peerPublicKeyHex,
           gatewayId,
         };
         this.setMeta(ws, nextMeta);
@@ -1662,7 +2001,21 @@ export class ControlDOEngine {
       const pending = this.pendingEffectsRpc.get(streamId);
       if (pending && pending.ws === ws) {
         this.pendingEffectsRpc.delete(streamId);
-        pending.resolve(frame.envelope);
+        const pinnedPubkey = meta.peerPublicKeyHex ?? "";
+        if (!pinnedPubkey) {
+          pending.reject(new Error("effects tunnel session missing authenticated peerPublicKeyHex"));
+          return;
+        }
+        try {
+          const verifiedFrame = await verifyEffectsRpcResponseEnvelope(
+            frame.envelope,
+            pinnedPubkey,
+            nowMs,
+          );
+          pending.resolve(verifiedFrame);
+        } catch (err) {
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+        }
       }
       return;
     }
@@ -1919,13 +2272,36 @@ export class ControlDOEngine {
     return promise;
   }
 
-  /** Send one multiplexed `effects_rpc_request` over `/internal/effects-ws` (hibernation-safe). */
-  async invokeEffectsRpc(envelope: unknown, peerId?: string): Promise<unknown> {
+  /**
+   * Send one multiplexed, Ed25519-signed `effects_rpc_request` over `/internal/effects-ws`
+   * (hibernation-safe). Automatically signs plain request objects into a Rust v2
+   * `SignedRequestEnvelope` (`crates/effects-rpc/src/protocol.rs`) unless the caller already
+   * supplied a pre-signed v2 envelope.
+   */
+  async invokeEffectsRpc(
+    requestOrEnvelope: unknown,
+    peerId?: string,
+    repo?: string | null,
+  ): Promise<unknown> {
     const found = this.findAuthenticatedSocket("effects", peerId);
     if (!found) {
       throw new Error("no authenticated effects tunnel connected");
     }
-    const streamId = makeId("efx", this.nowFn(), this.rngHexFn());
+    const nowMs = this.nowFn();
+    const isPresigned =
+      isPlainObject(requestOrEnvelope) &&
+      Number(requestOrEnvelope.protocol_version) === EFFECTS_RPC_PROTOCOL_VERSION &&
+      typeof requestOrEnvelope.signature_hex === "string" &&
+      typeof requestOrEnvelope.request_json === "string";
+    const envelope = isPresigned
+      ? requestOrEnvelope
+      : await signEffectsRpcRequestEnvelope(
+          requestOrEnvelope,
+          this.config.controlSigningKeyHex,
+          nowMs,
+          repo,
+        );
+    const streamId = makeId("efx", nowMs, this.rngHexFn());
     const promise = new Promise<unknown>((resolve, reject) => {
       this.pendingEffectsRpc.set(streamId, { ws: found.ws, resolve, reject });
     });
@@ -2111,24 +2487,77 @@ export class ControlDOEngine {
   }
 
   /**
-   * Full Durable Object `alarm()` handler: sweeps expired node leases, fires due
-   * `execution_timers` (`TimerFired`), times out expired `execution_input_waits`
-   * (`HumanInputTimedOut`), fires due cron `triggers` (deduped via `webhook_deliveries`
-   * slot key `cron:<id>:<slot>`), and reschedules the next earliest alarm.
+   * Retry any durable `dispatch_retry` stage placements queued in `execution_timers`.
+   * Called on worker `welcome` / `lease_renew` / `attempt_settled` and on DO `alarm()`.
+   */
+  async flushDispatchRetries(nowMs = this.nowFn()): Promise<string[]> {
+    const rows = this.sql.exec(
+      `SELECT timer_id, execution_id, stage_id, payload_json
+       FROM execution_timers
+       WHERE kind = 'dispatch_retry' AND fired_at_ms IS NULL
+       ORDER BY due_at_ms ASC, timer_id ASC`,
+    );
+    if (rows.length === 0) return [];
+
+    const dispatched: string[] = [];
+    const plan = emptyPostCommitPlan();
+
+    this.inTransaction(() => {
+      for (const row of rows) {
+        const timerId = String(row.timer_id);
+        const execId = String(row.execution_id);
+        const execRow = this.sql.exec(
+          "SELECT status, program_json FROM executions WHERE execution_id = ?",
+          execId,
+        )[0];
+        if (
+          !execRow ||
+          !execRow.program_json ||
+          ["completed", "failed", "cancelled"].includes(String(execRow.status))
+        ) {
+          this.sql.exec(
+            "UPDATE execution_timers SET fired_at_ms = ? WHERE timer_id = ? AND fired_at_ms IS NULL",
+            nowMs,
+            timerId,
+          );
+          continue;
+        }
+        const program = parseJsonSafe<Record<string, unknown>>(execRow.program_json, {});
+        const programStages = isPlainObject(program.stages) ? program.stages : {};
+        const eff = parseJsonSafe<Record<string, unknown>>(row.payload_json, {});
+        const placed = this.placeAndPersistDispatchInTx(execId, programStages, eff, nowMs, plan);
+        if (placed) {
+          dispatched.push(String(eff.runtime_stage ?? row.stage_id ?? timerId));
+        }
+      }
+    });
+
+    await this.executePostCommitPlan(plan, nowMs);
+    return dispatched;
+  }
+
+  /**
+   * Full Durable Object `alarm()` handler: sweeps expired node leases, retries
+   * unplaced stage dispatches (`dispatch_retry`), fires due `execution_timers`
+   * (`TimerFired`), times out expired `execution_input_waits` (`HumanInputTimedOut`),
+   * fires due cron `triggers` (deduped via `webhook_deliveries` slot key
+   * `cron:<id>:<slot>`), and reschedules the next earliest alarm.
    */
   async runAlarm(nowMs = this.nowFn()): Promise<{
     expired_leases: number;
+    retried_dispatches: string[];
     fired_timers: string[];
     timed_out_inputs: string[];
     fired_cron_triggers: Array<{ trigger_id: string; slot_key: string; execution_id: string | null }>;
     next_alarm_at_ms: number | null;
   }> {
     const leaseRes = await this.sweepExpiredLeases(nowMs);
+    const retriedDispatches = await this.flushDispatchRetries(nowMs);
 
-    // 1. Fire due execution_timers.
+    // 1. Fire due non-retry execution_timers.
     const dueTimers = this.sql.exec(
       `SELECT timer_id, execution_id FROM execution_timers
-       WHERE fired_at_ms IS NULL AND due_at_ms <= ?
+       WHERE fired_at_ms IS NULL AND kind != 'dispatch_retry' AND due_at_ms <= ?
        ORDER BY due_at_ms ASC, timer_id ASC`,
       nowMs,
     );
@@ -2289,6 +2718,7 @@ export class ControlDOEngine {
     const nextAlarm = await this.scheduleNextAlarm();
     return {
       expired_leases: leaseRes.expired.length,
+      retried_dispatches: retriedDispatches,
       fired_timers: firedTimers,
       timed_out_inputs: timedOutInputs,
       fired_cron_triggers: firedCronTriggers,
@@ -2343,12 +2773,13 @@ export class ControlDOEngine {
     return null;
   }
 
-  private maybeMintEscrowSlice(
+  private maybeMintEscrowSliceInTx(
     execId: string,
     attemptId: string,
     nodeId: string,
     nodeIncarnation: number,
     nowMs: number,
+    plan: StepperPostCommitPlan,
   ): { slice_id: string; gateway_id: string } | null {
     const gw = this.findAuthenticatedSocket("gateway");
     const execRow = this.sql.exec(
@@ -2413,65 +2844,63 @@ export class ControlDOEngine {
     const updatedScopes = Array.isArray(resp.updated_scopes)
       ? (resp.updated_scopes as Array<Record<string, unknown>>)
       : [];
-    this.inTransaction(() => {
+    this.sql.exec(
+      `INSERT INTO gateway_slices (
+         slice_id, gateway_id, gateway_generation, execution_id, attempt_id, node_id,
+         node_incarnation, status, grant_tokens, grant_cost_micros, spent_tokens,
+         spent_cost_micros, has_unknown_usage, scopes_json, created_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      String(slice.slice_id),
+      String(slice.gateway_id),
+      Number(slice.gateway_generation ?? 1),
+      String(slice.execution_id),
+      String(slice.attempt_id),
+      String(slice.node_id),
+      Number(slice.node_incarnation ?? 0),
+      String(slice.status ?? "open"),
+      slice.grant_tokens !== undefined && slice.grant_tokens !== null
+        ? Number(slice.grant_tokens)
+        : null,
+      slice.grant_cost_micros !== undefined && slice.grant_cost_micros !== null
+        ? Number(slice.grant_cost_micros)
+        : null,
+      Number(slice.spent_tokens ?? 0),
+      Number(slice.spent_cost_micros ?? 0),
+      slice.has_unknown_usage ? 1 : 0,
+      JSON.stringify(slice.scope_ids ?? []),
+      Number(slice.created_at_ms ?? nowMs),
+    );
+    for (const sc of updatedScopes) {
       this.sql.exec(
-        `INSERT INTO gateway_slices (
-           slice_id, gateway_id, gateway_generation, execution_id, attempt_id, node_id,
-           node_incarnation, status, grant_tokens, grant_cost_micros, spent_tokens,
-           spent_cost_micros, has_unknown_usage, scopes_json, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        String(slice.slice_id),
-        String(slice.gateway_id),
-        Number(slice.gateway_generation ?? 1),
-        String(slice.execution_id),
-        String(slice.attempt_id),
-        String(slice.node_id),
-        Number(slice.node_incarnation ?? 0),
-        String(slice.status ?? "open"),
-        slice.grant_tokens !== undefined && slice.grant_tokens !== null
-          ? Number(slice.grant_tokens)
+        `INSERT INTO gateway_budget_scopes (
+           scope_id, execution_id, token_limit, tokens_escrowed, tokens_spent,
+           cost_limit_micros, cost_escrowed_micros, cost_spent_micros, frozen_reason, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_id) DO UPDATE SET
+           token_limit = excluded.token_limit,
+           tokens_escrowed = excluded.tokens_escrowed,
+           tokens_spent = excluded.tokens_spent,
+           cost_limit_micros = excluded.cost_limit_micros,
+           cost_escrowed_micros = excluded.cost_escrowed_micros,
+           cost_spent_micros = excluded.cost_spent_micros,
+           frozen_reason = excluded.frozen_reason`,
+        String(sc.scope_id),
+        sc.execution_id ? String(sc.execution_id) : execId,
+        sc.token_limit !== undefined && sc.token_limit !== null ? Number(sc.token_limit) : null,
+        Number(sc.tokens_escrowed ?? 0),
+        Number(sc.tokens_spent ?? 0),
+        sc.cost_limit_micros !== undefined && sc.cost_limit_micros !== null
+          ? Number(sc.cost_limit_micros)
           : null,
-        slice.grant_cost_micros !== undefined && slice.grant_cost_micros !== null
-          ? Number(slice.grant_cost_micros)
-          : null,
-        Number(slice.spent_tokens ?? 0),
-        Number(slice.spent_cost_micros ?? 0),
-        slice.has_unknown_usage ? 1 : 0,
-        JSON.stringify(slice.scope_ids ?? []),
-        Number(slice.created_at_ms ?? nowMs),
+        Number(sc.cost_escrowed_micros ?? 0),
+        Number(sc.cost_spent_micros ?? 0),
+        sc.frozen_reason ? String(sc.frozen_reason) : null,
+        Number(sc.created_at_ms ?? nowMs),
       );
-      for (const sc of updatedScopes) {
-        this.sql.exec(
-          `INSERT INTO gateway_budget_scopes (
-             scope_id, execution_id, token_limit, tokens_escrowed, tokens_spent,
-             cost_limit_micros, cost_escrowed_micros, cost_spent_micros, frozen_reason, created_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(scope_id) DO UPDATE SET
-             token_limit = excluded.token_limit,
-             tokens_escrowed = excluded.tokens_escrowed,
-             tokens_spent = excluded.tokens_spent,
-             cost_limit_micros = excluded.cost_limit_micros,
-             cost_escrowed_micros = excluded.cost_escrowed_micros,
-             cost_spent_micros = excluded.cost_spent_micros,
-             frozen_reason = excluded.frozen_reason`,
-          String(sc.scope_id),
-          sc.execution_id ? String(sc.execution_id) : execId,
-          sc.token_limit !== undefined && sc.token_limit !== null ? Number(sc.token_limit) : null,
-          Number(sc.tokens_escrowed ?? 0),
-          Number(sc.tokens_spent ?? 0),
-          sc.cost_limit_micros !== undefined && sc.cost_limit_micros !== null
-            ? Number(sc.cost_limit_micros)
-            : null,
-          Number(sc.cost_escrowed_micros ?? 0),
-          Number(sc.cost_spent_micros ?? 0),
-          sc.frozen_reason ? String(sc.frozen_reason) : null,
-          Number(sc.created_at_ms ?? nowMs),
-        );
-      }
-    });
+    }
     const escrowSummary = this.buildExecutionEscrowSummary(execId, nowMs);
     if (escrowSummary) {
-      this.broadcastCockpitEvent("escrow", execId, escrowSummary);
+      plan.broadcasts.push({ eventType: "escrow", executionId: execId, data: escrowSummary });
     }
     return { slice_id: sliceId, gateway_id: gatewayId };
   }
@@ -2539,11 +2968,13 @@ export class ControlDOEngine {
     }
   }
 
-  private persistStepperSnapshot(
+  /** Must be called INSIDE an active `inTransaction` block. */
+  private persistStepperSnapshotInTx(
     execId: string,
     snapshot: Record<string, unknown>,
     eventRecord: Record<string, unknown> | null,
     nowMs: number,
+    plan: StepperPostCommitPlan,
   ): void {
     const stagesMap = isPlainObject(snapshot.stages) ? snapshot.stages : {};
     const stageList = Object.values(stagesMap).map((st) => {
@@ -2561,256 +2992,270 @@ export class ControlDOEngine {
       ? (snapshot.transitions as Array<Record<string, unknown>>)
       : [];
 
-    const newlyInserted: Array<Record<string, unknown>> = [];
-    this.inTransaction(() => {
-      this.sql.exec(
-        `UPDATE executions
-         SET status = ?,
-             stepper_snapshot_json = ?,
-             outputs_json = ?,
-             error = ?,
-             cancel_requested = ?,
-             pause_requested = ?,
-             started_at_ms = ?,
-             finished_at_ms = ?,
-             cost_micro_usd = MAX(cost_micro_usd, ?),
-             stages_json = ?,
-             next_transition_seq = ?
-         WHERE execution_id = ?`,
-        String(snapshot.status ?? "pending"),
-        JSON.stringify(snapshot),
-        isPlainObject(snapshot.outputs) && Object.keys(snapshot.outputs).length > 0
-          ? JSON.stringify(snapshot.outputs)
-          : null,
-        snapshot.error ? String(snapshot.error) : null,
-        snapshot.cancel_requested ? 1 : 0,
-        snapshot.pause_requested ? 1 : 0,
-        snapshot.started_at_ms !== undefined && snapshot.started_at_ms !== null
-          ? Number(snapshot.started_at_ms)
-          : null,
-        snapshot.finished_at_ms !== undefined && snapshot.finished_at_ms !== null
-          ? Number(snapshot.finished_at_ms)
-          : null,
-        budgetMicro,
-        JSON.stringify(stageList),
-        Number(snapshot.next_transition_seq ?? 2),
-        execId,
-      );
-
-      if (eventRecord) {
-        const maxSeqRow = this.sql.exec(
-          "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_stepper_events WHERE execution_id = ?",
-          execId,
-        )[0];
-        const nextSeq = Number(maxSeqRow?.m ?? 0) + 1;
-        this.sql.exec(
-          `INSERT INTO execution_stepper_events (execution_id, seq, event_json, recorded_at_ms)
-           VALUES (?, ?, ?, ?)`,
-          execId,
-          nextSeq,
-          JSON.stringify(eventRecord),
-          nowMs,
-        );
-      }
-
-      for (const tr of transitions) {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO execution_transitions
-             (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          String(tr.execution_id ?? execId),
-          Number(tr.seq),
-          String(tr.from_status ?? "pending"),
-          String(tr.to_status ?? "pending"),
-          tr.reason ? String(tr.reason) : null,
-          tr.actor ? String(tr.actor) : null,
-          Number(tr.recorded_at_ms ?? nowMs),
-        );
-        if (Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1) {
-          newlyInserted.push(tr);
-        }
-      }
-    });
-
-    for (const tr of newlyInserted) {
-      const seqNum = Number(tr.seq);
-      this.broadcastCockpitEvent(
-        "ledger",
-        execId,
-        {
-          execution_id: execId,
-          assignment_id: `${execId}#${seqNum}`,
-          stage_name: "",
-          seq: seqNum,
-          from_status: String(tr.from_status ?? "pending"),
-          to_status: String(tr.to_status ?? "pending"),
-          new_status: {
-            kind: String(tr.to_status ?? "pending"),
-            reason: tr.reason ? String(tr.reason) : null,
-          },
-          reason: tr.reason ? String(tr.reason) : null,
-          actor: tr.actor ? String(tr.actor) : null,
-          recorded_at_ms: Number(tr.recorded_at_ms ?? nowMs),
-        },
-        seqNum,
-      );
-    }
-  }
-
-  /** Advance one stepper-backed execution by a single `StepEvent` and execute all returned `StepEffect`s. */
-  async stepExecution(
-    execId: string,
-    event: Record<string, unknown>,
-    nowMs = this.nowFn(),
-  ): Promise<{ snapshot: Record<string, unknown>; effects: Array<Record<string, unknown>> } | null> {
-    const rows = this.sql.exec(
-      "SELECT program_json, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+    this.sql.exec(
+      `UPDATE executions
+       SET status = ?,
+           stepper_snapshot_json = ?,
+           outputs_json = ?,
+           error = ?,
+           cancel_requested = ?,
+           pause_requested = ?,
+           started_at_ms = ?,
+           finished_at_ms = ?,
+           cost_micro_usd = MAX(cost_micro_usd, ?),
+           stages_json = ?,
+           next_transition_seq = ?
+       WHERE execution_id = ?`,
+      String(snapshot.status ?? "pending"),
+      JSON.stringify(snapshot),
+      isPlainObject(snapshot.outputs) && Object.keys(snapshot.outputs).length > 0
+        ? JSON.stringify(snapshot.outputs)
+        : null,
+      snapshot.error ? String(snapshot.error) : null,
+      snapshot.cancel_requested ? 1 : 0,
+      snapshot.pause_requested ? 1 : 0,
+      snapshot.started_at_ms !== undefined && snapshot.started_at_ms !== null
+        ? Number(snapshot.started_at_ms)
+        : null,
+      snapshot.finished_at_ms !== undefined && snapshot.finished_at_ms !== null
+        ? Number(snapshot.finished_at_ms)
+        : null,
+      budgetMicro,
+      JSON.stringify(stageList),
+      Number(snapshot.next_transition_seq ?? 2),
       execId,
     );
-    if (rows.length === 0 || !rows[0].program_json || !rows[0].stepper_snapshot_json) {
-      return null;
-    }
-    const program = JSON.parse(String(rows[0].program_json)) as Record<string, unknown>;
-    const snapshot = JSON.parse(String(rows[0].stepper_snapshot_json)) as Record<string, unknown>;
 
-    const resp = this.wasm<Record<string, unknown>>({
-      op: "step_dag",
-      program,
-      snapshot,
-      event,
-      now_ms: nowMs,
-    });
-    if (resp.kind === "error") {
-      throw new Error(`step_dag(${execId}) failed: ${String(resp.message ?? resp.code)}`);
+    if (eventRecord) {
+      const maxSeqRow = this.sql.exec(
+        "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_stepper_events WHERE execution_id = ?",
+        execId,
+      )[0];
+      const nextSeq = Number(maxSeqRow?.m ?? 0) + 1;
+      this.sql.exec(
+        `INSERT INTO execution_stepper_events (execution_id, seq, event_json, recorded_at_ms)
+         VALUES (?, ?, ?, ?)`,
+        execId,
+        nextSeq,
+        JSON.stringify(eventRecord),
+        nowMs,
+      );
     }
-    const nextSnapshot = resp.snapshot as Record<string, unknown>;
-    const effects = Array.isArray(resp.effects)
-      ? (resp.effects as Array<Record<string, unknown>>)
-      : [];
 
-    this.persistStepperSnapshot(execId, nextSnapshot, event, nowMs);
-    await this.runStepperEffects(execId, program, effects, nowMs);
-    return { snapshot: nextSnapshot, effects };
+    for (const tr of transitions) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO execution_transitions
+           (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        String(tr.execution_id ?? execId),
+        Number(tr.seq),
+        String(tr.from_status ?? "pending"),
+        String(tr.to_status ?? "pending"),
+        tr.reason ? String(tr.reason) : null,
+        tr.actor ? String(tr.actor) : null,
+        Number(tr.recorded_at_ms ?? nowMs),
+      );
+      if (Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1) {
+        const seqNum = Number(tr.seq);
+        plan.broadcasts.push({
+          eventType: "ledger",
+          executionId: execId,
+          seq: seqNum,
+          data: {
+            execution_id: execId,
+            assignment_id: `${execId}#${seqNum}`,
+            stage_name: "",
+            seq: seqNum,
+            from_status: String(tr.from_status ?? "pending"),
+            to_status: String(tr.to_status ?? "pending"),
+            new_status: {
+              kind: String(tr.to_status ?? "pending"),
+              reason: tr.reason ? String(tr.reason) : null,
+            },
+            reason: tr.reason ? String(tr.reason) : null,
+            actor: tr.actor ? String(tr.actor) : null,
+            recorded_at_ms: Number(tr.recorded_at_ms ?? nowMs),
+          },
+        });
+      }
+    }
   }
 
-  /** Execute every `StepEffect` emitted by WASM `init_dag` / `step_dag`. */
-  async runStepperEffects(
+  /**
+   * Place a `dispatch_command` / `dispatch_agent` effect inside the active transaction.
+   * When placed, writes `node_leases.open_attempts_json` + optional escrow slice and
+   * enqueues the canonical Rust `ControlToNodeFrame::Dispatch` (`{ frame: "dispatch", capsule }`)
+   * in `plan.wsSends`. When unplaced (no free slots / offline), persists a durable
+   * `execution_timers` (`kind = 'dispatch_retry'`) row in the same transaction so the stage
+   * wakes automatically on worker `welcome` / `lease_renew` / `attempt_settled` or DO `alarm()`.
+   */
+  private placeAndPersistDispatchInTx(
+    execId: string,
+    programStages: Record<string, unknown>,
+    eff: Record<string, unknown>,
+    nowMs: number,
+    plan: StepperPostCommitPlan,
+  ): boolean {
+    const effKind = String(eff.effect ?? "");
+    const runtimeStage = String(eff.runtime_stage ?? "");
+    const baseStage = String(eff.base_stage ?? runtimeStage);
+    const retryTimerId = `retry:${execId}:${runtimeStage}`;
+    const stageDef = isPlainObject(programStages[baseStage])
+      ? (programStages[baseStage] as Record<string, unknown>)
+      : undefined;
+    const execClass = isPlainObject(stageDef?.execution_class)
+      ? (stageDef!.execution_class as Record<string, unknown>)
+      : null;
+    const containment = String(execClass?.containment ?? "").toLowerCase();
+    const network = String(execClass?.network ?? "").toLowerCase();
+    const requiredIsolation = containment.includes("micro") ? "micro_vm" : "oci";
+    const workKind =
+      effKind === "dispatch_agent"
+        ? "agent"
+        : network.includes("egress")
+          ? "egress_shell"
+          : "offline_shell";
+    const requiresBuildCache = Boolean(stageDef?.build_cache);
+
+    const placementResp = this.wasm<Record<string, unknown>>({
+      op: "place_stage",
+      request: {
+        stage_id: runtimeStage,
+        work_kind: workKind,
+        required_isolation: requiredIsolation,
+        requires_build_cache: requiresBuildCache,
+        required_capabilities: [],
+      },
+      nodes: this.buildPlacementNodes(),
+    });
+
+    if (placementResp.decision !== "placed") {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO execution_timers (
+           timer_id, execution_id, stage_id, kind, payload_json, due_at_ms, fired_at_ms
+         ) VALUES (?, ?, ?, 'dispatch_retry', ?, ?, NULL)`,
+        retryTimerId,
+        execId,
+        runtimeStage,
+        JSON.stringify(eff),
+        nowMs + DISPATCH_RETRY_DELAY_MS,
+      );
+      plan.needsAlarmReschedule = true;
+      return false;
+    }
+
+    const nodeId = String(placementResp.node_id);
+    const nodeSess = this.findAuthenticatedSocket("node", nodeId);
+    const attemptId = makeId("att", nowMs, this.rngHexFn());
+    let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
+    if (effKind === "dispatch_agent") {
+      sliceGrant = this.maybeMintEscrowSliceInTx(
+        execId,
+        attemptId,
+        nodeId,
+        nodeSess?.meta.incarnation ?? 0,
+        nowMs,
+        plan,
+      );
+    }
+
+    const currentOpen = this.loadOpenAttempts(nodeId).filter((a) => a.attempt_id !== attemptId);
+    currentOpen.push({
+      attempt_id: attemptId,
+      uses_gateway_marks: effKind === "dispatch_agent",
+      has_external_effects: workKind !== "offline_shell",
+      frame_written: true,
+      execution_id: execId,
+      runtime_stage: runtimeStage,
+      base_stage: baseStage,
+      ...(sliceGrant ? { slice_id: sliceGrant.slice_id } : {}),
+    });
+    this.saveOpenAttempts(nodeId, currentOpen);
+    this.sql.exec(
+      "UPDATE execution_timers SET fired_at_ms = ? WHERE timer_id = ? AND fired_at_ms IS NULL",
+      nowMs,
+      retryTimerId,
+    );
+
+    if (nodeSess) {
+      if (sliceGrant) {
+        plan.wsSends.push({
+          ws: nodeSess.ws,
+          payload: JSON.stringify({
+            frame: "gateway_slice",
+            attempt_id: attemptId,
+            gateway_url: `gateway://${sliceGrant.gateway_id}`,
+            slice_id: sliceGrant.slice_id,
+            login_mode: "api_key",
+          }),
+        });
+      }
+      const leaseEpoch = Number(nodeSess.meta.incarnation ?? 1);
+      plan.wsSends.push({
+        ws: nodeSess.ws,
+        payload: JSON.stringify({
+          frame: "dispatch",
+          capsule: {
+            attempt_id: attemptId,
+            execution_id: execId,
+            runtime_stage: runtimeStage,
+            base_stage: baseStage,
+            lease_epoch: leaseEpoch,
+            kind: effKind === "dispatch_agent" ? "agent" : "command",
+            ...(effKind === "dispatch_command"
+              ? { command: eff.command }
+              : {
+                  agent_label: eff.agent_label,
+                  prompt: eff.prompt,
+                  output_schema: eff.output_schema ?? null,
+                  panel_member_index: eff.panel_member_index ?? 0,
+                }),
+            work_coordinate: eff.work_coordinate,
+            cacheable: Boolean(eff.cacheable),
+            produces_files: eff.produces_files ?? [],
+            timeout_ms: Number(eff.timeout_ms ?? 3_600_000),
+            attempt_ordinal: Number(eff.attempt_ordinal ?? 1),
+            iteration: Number(eff.iteration ?? 0),
+            ...(sliceGrant ? { gateway_slice: sliceGrant } : {}),
+          },
+        }),
+      });
+    }
+
+    plan.broadcasts.push({
+      eventType: "ledger",
+      executionId: execId,
+      data: {
+        execution_id: execId,
+        assignment_id: attemptId,
+        stage_name: runtimeStage,
+        new_status: { kind: "running", worker_id: nodeId },
+        recorded_at_ms: nowMs,
+      },
+    });
+    return true;
+  }
+
+  /**
+   * Persist every durable SQLite side-effect emitted by WASM `init_dag` / `step_dag`
+   * inside the caller's SINGLE atomic `inTransaction` block, and collect all async
+   * post-commit work (WS frame writes, alarm scheduling, signed effects RPCs, child
+   * spawns/wakeups) into `plan`.
+   */
+  private persistStepperEffectsInTx(
     execId: string,
     program: Record<string, unknown>,
     effects: Array<Record<string, unknown>>,
-    nowMs = this.nowFn(),
-  ): Promise<void> {
+    nowMs: number,
+    plan: StepperPostCommitPlan,
+  ): void {
     const programStages = isPlainObject(program.stages) ? program.stages : {};
-    let needsAlarmReschedule = false;
 
     for (const eff of effects) {
       const effKind = String(eff.effect ?? "");
 
       if (effKind === "dispatch_command" || effKind === "dispatch_agent") {
-        const runtimeStage = String(eff.runtime_stage ?? "");
-        const baseStage = String(eff.base_stage ?? runtimeStage);
-        const stageDef = isPlainObject(programStages[baseStage])
-          ? (programStages[baseStage] as Record<string, unknown>)
-          : undefined;
-        const execClass = isPlainObject(stageDef?.execution_class)
-          ? (stageDef!.execution_class as Record<string, unknown>)
-          : null;
-        const containment = String(execClass?.containment ?? "").toLowerCase();
-        const network = String(execClass?.network ?? "").toLowerCase();
-        const requiredIsolation = containment.includes("micro") ? "micro_vm" : "oci";
-        const workKind =
-          effKind === "dispatch_agent"
-            ? "agent"
-            : network.includes("egress")
-              ? "egress_shell"
-              : "offline_shell";
-        const requiresBuildCache = Boolean(stageDef?.build_cache);
-
-        const placementResp = this.wasm<Record<string, unknown>>({
-          op: "place_stage",
-          request: {
-            stage_id: runtimeStage,
-            work_kind: workKind,
-            required_isolation: requiredIsolation,
-            requires_build_cache: requiresBuildCache,
-            required_capabilities: [],
-          },
-          nodes: this.buildPlacementNodes(),
-        });
-
-        if (placementResp.decision === "placed") {
-          const nodeId = String(placementResp.node_id);
-          const nodeSess = this.findAuthenticatedSocket("node", nodeId);
-          const attemptId = makeId("att", nowMs, this.rngHexFn());
-          let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
-          if (effKind === "dispatch_agent") {
-            sliceGrant = this.maybeMintEscrowSlice(
-              execId,
-              attemptId,
-              nodeId,
-              nodeSess?.meta.incarnation ?? 0,
-              nowMs,
-            );
-          }
-
-          this.recordAttemptDispatched(nodeId, {
-            attempt_id: attemptId,
-            uses_gateway_marks: effKind === "dispatch_agent",
-            has_external_effects: workKind !== "offline_shell",
-            frame_written: true,
-            execution_id: execId,
-            runtime_stage: runtimeStage,
-            base_stage: baseStage,
-            ...(sliceGrant ? { slice_id: sliceGrant.slice_id } : {}),
-          });
-
-          if (nodeSess) {
-            if (sliceGrant) {
-              nodeSess.ws.send(
-                JSON.stringify({
-                  frame: "gateway_slice",
-                  attempt_id: attemptId,
-                  gateway_url: `gateway://${sliceGrant.gateway_id}`,
-                  slice_id: sliceGrant.slice_id,
-                  login_mode: "api_key",
-                }),
-              );
-            }
-            nodeSess.ws.send(
-              JSON.stringify({
-                frame: "assign_attempt",
-                attempt_id: attemptId,
-                execution_id: execId,
-                runtime_stage: runtimeStage,
-                base_stage: baseStage,
-                kind: effKind === "dispatch_agent" ? "agent" : "command",
-                ...(effKind === "dispatch_command"
-                  ? { command: eff.command }
-                  : {
-                      agent_label: eff.agent_label,
-                      prompt: eff.prompt,
-                      output_schema: eff.output_schema ?? null,
-                      panel_member_index: eff.panel_member_index ?? 0,
-                    }),
-                work_coordinate: eff.work_coordinate,
-                cacheable: Boolean(eff.cacheable),
-                produces_files: eff.produces_files ?? [],
-                timeout_ms: Number(eff.timeout_ms ?? 3_600_000),
-                attempt_ordinal: Number(eff.attempt_ordinal ?? 1),
-                iteration: Number(eff.iteration ?? 0),
-                ...(sliceGrant ? { gateway_slice: sliceGrant } : {}),
-              }),
-            );
-          }
-
-          this.broadcastCockpitEvent("ledger", execId, {
-            execution_id: execId,
-            assignment_id: attemptId,
-            stage_name: runtimeStage,
-            new_status: { kind: "running", worker_id: nodeId },
-            recorded_at_ms: nowMs,
-          });
-        }
+        this.placeAndPersistDispatchInTx(execId, programStages, eff, nowMs, plan);
         continue;
       }
 
@@ -2835,20 +3280,26 @@ export class ControlDOEngine {
           reason,
           awaitingSince,
         );
-        this.broadcastCockpitEvent("ledger", execId, {
-          execution_id: execId,
-          assignment_id: assignmentId,
-          stage_name: stageName,
-          new_status: { kind: "awaiting_approval", reason },
-          recorded_at_ms: nowMs,
+        plan.broadcasts.push({
+          eventType: "ledger",
+          executionId: execId,
+          data: {
+            execution_id: execId,
+            assignment_id: assignmentId,
+            stage_name: stageName,
+            new_status: { kind: "awaiting_approval", reason },
+            recorded_at_ms: nowMs,
+          },
         });
         continue;
       }
 
-      if (effKind === "park_timer") {
+      if (effKind === "park_timer" || effKind === "schedule_retry_wake") {
         const timerId = String(eff.timer_id ?? makeId("tmr", nowMs, this.rngHexFn()));
-        const stageName = String(eff.stage_name ?? "");
-        const timerKind = String(eff.kind ?? "durable_sleep");
+        const stageName = String(eff.stage_name ?? eff.runtime_stage ?? "");
+        const timerKind = String(
+          eff.kind ?? (effKind === "schedule_retry_wake" ? "retry_wake" : "durable_sleep"),
+        );
         const wakeAt = Number(eff.wake_at_ms ?? nowMs);
         this.sql.exec(
           `INSERT OR REPLACE INTO execution_timers (
@@ -2861,7 +3312,7 @@ export class ControlDOEngine {
           JSON.stringify(eff),
           wakeAt,
         );
-        needsAlarmReschedule = true;
+        plan.needsAlarmReschedule = true;
         continue;
       }
 
@@ -2883,7 +3334,7 @@ export class ControlDOEngine {
           deadlineMs,
           nowMs,
         );
-        if (deadlineMs !== null) needsAlarmReschedule = true;
+        if (deadlineMs !== null) plan.needsAlarmReschedule = true;
         continue;
       }
 
@@ -2892,94 +3343,7 @@ export class ControlDOEngine {
         effKind === "apply_work_delta" ||
         effKind === "merge_work_fan_in"
       ) {
-        const effectsSess = this.findAuthenticatedSocket("effects");
-        if (!effectsSess) continue;
-        try {
-          const reply = (await this.invokeEffectsRpc(
-            {
-              op: effKind,
-              execution_id: execId,
-              effect: eff,
-            },
-            effectsSess.id,
-          )) as Record<string, unknown> | undefined;
-          if (effKind === "execute_workspace_effect") {
-            if (reply && reply.error) {
-              await this.stepExecution(
-                execId,
-                {
-                  event: "workspace_effect_failed",
-                  runtime_stage: String(eff.runtime_stage),
-                  op: eff.op,
-                  error: String(reply.error),
-                },
-                this.nowFn(),
-              );
-            } else {
-              await this.stepExecution(
-                execId,
-                {
-                  event: "workspace_effect_completed",
-                  runtime_stage: String(eff.runtime_stage),
-                  op: eff.op,
-                  output: reply?.output ?? reply ?? {},
-                  ...(reply?.new_candidate_commit_id
-                    ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
-                    : {}),
-                  ...(reply?.new_committed_commit_id
-                    ? { new_committed_commit_id: String(reply.new_committed_commit_id) }
-                    : {}),
-                  ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
-                },
-                this.nowFn(),
-              );
-            }
-          } else if (effKind === "apply_work_delta") {
-            await this.stepExecution(
-              execId,
-              {
-                event: "work_delta_applied",
-                runtime_stage: String(eff.runtime_stage),
-                work_coordinate: String(eff.work_coordinate),
-                ...(reply?.new_candidate_commit_id
-                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
-                  : {}),
-                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
-              },
-              this.nowFn(),
-            );
-          } else if (effKind === "merge_work_fan_in") {
-            await this.stepExecution(
-              execId,
-              {
-                event: "work_fan_in_merged",
-                join_stage: String(eff.join_stage),
-                target_coordinate: String(eff.target_coordinate),
-                ...(reply?.new_candidate_commit_id
-                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
-                  : {}),
-                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
-                ...(Array.isArray(reply?.contested_paths)
-                  ? { contested_paths: reply.contested_paths }
-                  : {}),
-              },
-              this.nowFn(),
-            );
-          }
-        } catch (err) {
-          if (effKind === "execute_workspace_effect") {
-            await this.stepExecution(
-              execId,
-              {
-                event: "workspace_effect_failed",
-                runtime_stage: String(eff.runtime_stage),
-                op: eff.op,
-                error: err instanceof Error ? err.message : String(err),
-              },
-              this.nowFn(),
-            );
-          }
-        }
+        plan.effectsRpcs.push({ execId, effKind, eff });
         continue;
       }
 
@@ -3000,27 +3364,12 @@ export class ControlDOEngine {
           `${execId}/${parentStage}`,
           nowMs,
         );
-        await this.stepExecution(
-          execId,
-          {
-            event: "child_execution_spawned",
-            parent_stage: parentStage,
-            child_execution_id: childExecId,
-          },
-          nowMs,
-        );
-        await this.initCompiledExecution({
-          execId: childExecId,
-          programObj: boundProgram,
-          programJson: JSON.stringify(boundProgram),
-          programHash: String(boundProgram.program_hash ?? eff.child_program_hash ?? ""),
-          invocationParams: childParams,
-          principal: `parent:${execId}`,
-          scope: "admin",
-          repo: null,
-          spendCapMicros: null,
-          nowMs,
-          auditRoute: "/internal/subworkflow",
+        plan.childSpawns.push({
+          parentExecId: execId,
+          parentStage,
+          childExecId,
+          boundProgram,
+          childParams,
         });
         continue;
       }
@@ -3030,13 +3379,7 @@ export class ControlDOEngine {
           ? eff.child_execution_ids.filter((s): s is string => typeof s === "string")
           : [];
         const reason = typeof eff.reason === "string" ? eff.reason : "parent cancelled";
-        for (const cid of childIds) {
-          await this.stepExecution(
-            cid,
-            { event: "cancel_requested", actor: `parent:${execId}`, reason },
-            nowMs,
-          );
-        }
+        plan.childCancels.push({ parentExecId: execId, childIds, reason });
         continue;
       }
 
@@ -3067,25 +3410,233 @@ export class ControlDOEngine {
             nowMs,
             execId,
           );
-          await this.stepExecution(
+          plan.parentWakeups.push({
             parentExecId,
+            parentStageId,
+            childExecId: execId,
+            terminalStatus,
+            childOutput,
+            childError,
+          });
+        }
+      }
+    }
+  }
+
+  /** Execute all post-commit async I/O collected during an atomic stepper transaction. */
+  private async executePostCommitPlan(
+    plan: StepperPostCommitPlan,
+    nowMs: number,
+  ): Promise<void> {
+    for (const send of plan.wsSends) {
+      try {
+        send.ws.send(send.payload);
+      } catch {
+        // Socket may close between commit and write; lease sweep handles recovery.
+      }
+    }
+    for (const b of plan.broadcasts) {
+      this.broadcastCockpitEvent(b.eventType, b.executionId, b.data, b.seq);
+    }
+    if (plan.needsAlarmReschedule) {
+      await this.scheduleNextAlarm();
+    }
+
+    for (const rpc of plan.effectsRpcs) {
+      const effectsSess = this.findAuthenticatedSocket("effects");
+      if (!effectsSess) continue;
+      const eff = rpc.eff;
+      try {
+        const reply = (await this.invokeEffectsRpc(
+          {
+            op: rpc.effKind,
+            execution_id: rpc.execId,
+            effect: eff,
+          },
+          effectsSess.id,
+        )) as Record<string, unknown> | undefined;
+        if (rpc.effKind === "execute_workspace_effect") {
+          if (reply && reply.error) {
+            await this.stepExecution(
+              rpc.execId,
+              {
+                event: "workspace_effect_failed",
+                runtime_stage: String(eff.runtime_stage),
+                op: eff.op,
+                error: String(reply.error),
+              },
+              this.nowFn(),
+            );
+          } else {
+            await this.stepExecution(
+              rpc.execId,
+              {
+                event: "workspace_effect_completed",
+                runtime_stage: String(eff.runtime_stage),
+                op: eff.op,
+                output: reply?.output ?? reply ?? {},
+                ...(reply?.new_candidate_commit_id
+                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                  : {}),
+                ...(reply?.new_committed_commit_id
+                  ? { new_committed_commit_id: String(reply.new_committed_commit_id) }
+                  : {}),
+                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
+              },
+              this.nowFn(),
+            );
+          }
+        } else if (rpc.effKind === "apply_work_delta") {
+          await this.stepExecution(
+            rpc.execId,
             {
-              event: "child_execution_terminal",
-              parent_stage: parentStageId,
-              child_execution_id: execId,
-              status: terminalStatus,
-              ...(childOutput !== null ? { output: childOutput } : {}),
-              ...(childError !== null ? { error: childError } : {}),
+              event: "work_delta_applied",
+              runtime_stage: String(eff.runtime_stage),
+              work_coordinate: String(eff.work_coordinate),
+              ...(reply?.new_candidate_commit_id
+                ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                : {}),
+              ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
             },
-            nowMs,
+            this.nowFn(),
+          );
+        } else if (rpc.effKind === "merge_work_fan_in") {
+          await this.stepExecution(
+            rpc.execId,
+            {
+              event: "work_fan_in_merged",
+              join_stage: String(eff.join_stage),
+              target_coordinate: String(eff.target_coordinate),
+              ...(reply?.new_candidate_commit_id
+                ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                : {}),
+              ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
+              ...(Array.isArray(reply?.contested_paths)
+                ? { contested_paths: reply.contested_paths }
+                : {}),
+            },
+            this.nowFn(),
+          );
+        }
+      } catch (err) {
+        if (rpc.effKind === "execute_workspace_effect") {
+          await this.stepExecution(
+            rpc.execId,
+            {
+              event: "workspace_effect_failed",
+              runtime_stage: String(eff.runtime_stage),
+              op: eff.op,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            this.nowFn(),
           );
         }
       }
     }
 
-    if (needsAlarmReschedule) {
-      await this.scheduleNextAlarm();
+    for (const spawn of plan.childSpawns) {
+      await this.stepExecution(
+        spawn.parentExecId,
+        {
+          event: "child_execution_spawned",
+          parent_stage: spawn.parentStage,
+          child_execution_id: spawn.childExecId,
+        },
+        nowMs,
+      );
+      await this.initCompiledExecution({
+        execId: spawn.childExecId,
+        programObj: spawn.boundProgram,
+        programJson: JSON.stringify(spawn.boundProgram),
+        programHash: String(spawn.boundProgram.program_hash ?? ""),
+        invocationParams: spawn.childParams,
+        principal: `parent:${spawn.parentExecId}`,
+        scope: "admin",
+        repo: null,
+        spendCapMicros: null,
+        nowMs,
+        auditRoute: "/internal/subworkflow",
+      });
     }
+
+    for (const cancel of plan.childCancels) {
+      for (const cid of cancel.childIds) {
+        await this.stepExecution(
+          cid,
+          { event: "cancel_requested", actor: `parent:${cancel.parentExecId}`, reason: cancel.reason },
+          nowMs,
+        );
+      }
+    }
+
+    for (const wake of plan.parentWakeups) {
+      await this.stepExecution(
+        wake.parentExecId,
+        {
+          event: "child_execution_terminal",
+          parent_stage: wake.parentStageId,
+          child_execution_id: wake.childExecId,
+          status: wake.terminalStatus,
+          ...(wake.childOutput !== null ? { output: wake.childOutput } : {}),
+          ...(wake.childError !== null ? { error: wake.childError } : {}),
+        },
+        nowMs,
+      );
+    }
+  }
+
+  /** Advance one stepper-backed execution by a single `StepEvent` atomically and run post-commit I/O. */
+  async stepExecution(
+    execId: string,
+    event: Record<string, unknown>,
+    nowMs = this.nowFn(),
+  ): Promise<{ snapshot: Record<string, unknown>; effects: Array<Record<string, unknown>> } | null> {
+    const rows = this.sql.exec(
+      "SELECT program_json, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+      execId,
+    );
+    if (rows.length === 0 || !rows[0].program_json || !rows[0].stepper_snapshot_json) {
+      return null;
+    }
+    const program = JSON.parse(String(rows[0].program_json)) as Record<string, unknown>;
+    const snapshot = JSON.parse(String(rows[0].stepper_snapshot_json)) as Record<string, unknown>;
+
+    const resp = this.wasm<Record<string, unknown>>({
+      op: "step_dag",
+      program,
+      snapshot,
+      event,
+      now_ms: nowMs,
+    });
+    if (resp.kind === "error") {
+      throw new Error(`step_dag(${execId}) failed: ${String(resp.message ?? resp.code)}`);
+    }
+    const nextSnapshot = resp.snapshot as Record<string, unknown>;
+    const effects = Array.isArray(resp.effects)
+      ? (resp.effects as Array<Record<string, unknown>>)
+      : [];
+
+    const plan = emptyPostCommitPlan();
+    this.inTransaction(() => {
+      this.persistStepperSnapshotInTx(execId, nextSnapshot, event, nowMs, plan);
+      this.persistStepperEffectsInTx(execId, program, effects, nowMs, plan);
+    });
+    await this.executePostCommitPlan(plan, nowMs);
+    return { snapshot: nextSnapshot, effects };
+  }
+
+  /** Execute every `StepEffect` emitted by WASM `init_dag` / `step_dag` atomically. */
+  async runStepperEffects(
+    execId: string,
+    program: Record<string, unknown>,
+    effects: Array<Record<string, unknown>>,
+    nowMs = this.nowFn(),
+  ): Promise<void> {
+    const plan = emptyPostCommitPlan();
+    this.inTransaction(() => {
+      this.persistStepperEffectsInTx(execId, program, effects, nowMs, plan);
+    });
+    await this.executePostCommitPlan(plan, nowMs);
   }
 
   private async initCompiledExecution(opts: {
@@ -3126,6 +3677,7 @@ export class ControlDOEngine {
       };
     });
 
+    const plan = emptyPostCommitPlan();
     this.inTransaction(() => {
       this.sql.exec(
         `INSERT INTO executions (
@@ -3200,9 +3752,10 @@ export class ControlDOEngine {
         opts.execId,
         `admitted workflow=${wfName} hash=${opts.programHash.slice(0, 12)}`,
       );
+      this.persistStepperEffectsInTx(opts.execId, opts.programObj, effects, opts.nowMs, plan);
     });
 
-    await this.runStepperEffects(opts.execId, opts.programObj, effects, opts.nowMs);
+    await this.executePostCommitPlan(plan, opts.nowMs);
     return { snapshot, effects };
   }
 
@@ -3324,6 +3877,14 @@ export class ControlDOEngine {
             { subworkflows, expectedProgramHash, deploymentFactsJson },
           );
         } catch (err) {
+          if (err instanceof CompileVerificationError) {
+            return {
+              ok: false,
+              status: 400,
+              code: err.code,
+              message: err.message,
+            };
+          }
           return {
             ok: false,
             status: 503,
@@ -5035,7 +5596,7 @@ export class ControlDOEngine {
     if (request.method === "POST" && humanAnswerMatch) {
       const execId = decodeURIComponent(humanAnswerMatch[1]);
       const row = this.sql.exec(
-        "SELECT execution_id, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+        "SELECT execution_id, program_json, stepper_snapshot_json FROM executions WHERE execution_id = ?",
         execId,
       )[0];
       if (!row) {
@@ -5068,41 +5629,83 @@ export class ControlDOEngine {
           409,
         );
       }
-      this.inTransaction(() => {
-        this.sql.exec(
-          `UPDATE execution_input_waits
-           SET status = 'answered', resolved_at_ms = ?
-           WHERE execution_id = ? AND request_id = ? AND status = 'pending'`,
-          nowMs,
-          execId,
-          requestId,
-        );
-        this.recordAudit(
-          nowMs,
-          auth.principal,
-          auth.scope,
-          "POST",
-          "/api/v1/executions/:id/human-request-answer",
-          "allow",
-          execId,
-          `answered request_id=${requestId}`,
-        );
-      });
-      const stepRes = await this.stepExecution(
-        execId,
-        {
-          event: "human_input_answered",
-          request_id: requestId,
-          answer,
-          principal: auth.principal,
-        },
-        nowMs,
-      );
+
+      const stepEvent = {
+        event: "human_input_answered",
+        request_id: requestId,
+        answer,
+        principal: auth.principal,
+      };
+      let programObj: Record<string, unknown> | null = null;
+      let nextSnapshot: Record<string, unknown> | null = null;
+      let effects: Array<Record<string, unknown>> = [];
+      if (row.program_json && row.stepper_snapshot_json) {
+        programObj = JSON.parse(String(row.program_json)) as Record<string, unknown>;
+        const snapshot = JSON.parse(String(row.stepper_snapshot_json)) as Record<string, unknown>;
+        const stepResp = this.wasm<Record<string, unknown>>({
+          op: "step_dag",
+          program: programObj,
+          snapshot,
+          event: stepEvent,
+          now_ms: nowMs,
+        });
+        if (stepResp.kind === "error") {
+          return jsonResponse(
+            {
+              code: String(stepResp.code ?? "step_failed"),
+              message: String(stepResp.message ?? "step_dag failed"),
+            },
+            409,
+          );
+        }
+        nextSnapshot = stepResp.snapshot as Record<string, unknown>;
+        effects = Array.isArray(stepResp.effects)
+          ? (stepResp.effects as Array<Record<string, unknown>>)
+          : [];
+      }
+
+      const plan = emptyPostCommitPlan();
+      try {
+        this.inTransaction(() => {
+          this.sql.exec(
+            `UPDATE execution_input_waits
+             SET status = 'answered', resolved_at_ms = ?
+             WHERE execution_id = ? AND request_id = ? AND status = 'pending'`,
+            nowMs,
+            execId,
+            requestId,
+          );
+          if (Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) !== 1) {
+            throw new InputWaitAlreadyResolvedError(requestId);
+          }
+          this.recordAudit(
+            nowMs,
+            auth.principal,
+            auth.scope,
+            "POST",
+            "/api/v1/executions/:id/human-request-answer",
+            "allow",
+            execId,
+            `answered request_id=${requestId}`,
+          );
+          if (programObj && nextSnapshot) {
+            this.persistStepperSnapshotInTx(execId, nextSnapshot, stepEvent, nowMs, plan);
+            this.persistStepperEffectsInTx(execId, programObj, effects, nowMs, plan);
+          }
+        });
+      } catch (err) {
+        if (err instanceof InputWaitAlreadyResolvedError) {
+          return jsonResponse({ code: "already_resolved", message: err.message }, 409);
+        }
+        throw err;
+      }
+
+      await this.executePostCommitPlan(plan, nowMs);
       return jsonResponse({
         status: "answered",
         execution_id: execId,
         request_id: requestId,
-        ...(stepRes ? { execution_status: stepRes.snapshot.status } : {}),
+        ...(nextSnapshot ? { execution_status: nextSnapshot.status } : {}),
       });
     }
 
@@ -5582,14 +6185,29 @@ export class ControlDOEngine {
       );
     }
 
-    // Verify Ed25519 API bearer token via WASM without triggering workflow/repo submit gates.
-    const isMutating = path.startsWith("/content/v1/presign/put/") || path.startsWith("/content/v1/presign/commit/");
-    const auth = this.authorize(
-      request,
-      isMutating ? "/api/v1/executions/content/external-inputs" : "/api/v1/version",
-      nowMs,
-    );
-    if (!auth.ok) return auth.response;
+    // Authenticate content plane callers with EITHER the dedicated `KATA_CONTENT_PLANE_TOKEN`
+    // static bearer token (matching Rust `kata-worker` / `kata-content` clients) OR an
+    // Ed25519 `kata.v2.api.token` verified via WASM `authorize_request`.
+    const configuredContentToken = (this.config.contentPlaneToken ?? "").trim();
+    const rawAuthHeader = (request.headers.get("authorization") ?? "").trim();
+    let contentAuthorized = false;
+    if (configuredContentToken && /^bearer\s+/i.test(rawAuthHeader)) {
+      const providedToken = rawAuthHeader.replace(/^bearer\s+/i, "").trim();
+      if (providedToken.length > 0 && constantTimeEqualStrings(providedToken, configuredContentToken)) {
+        contentAuthorized = true;
+      }
+    }
+    if (!contentAuthorized) {
+      const isMutating =
+        path.startsWith("/content/v1/presign/put/") ||
+        path.startsWith("/content/v1/presign/commit/");
+      const auth = this.authorize(
+        request,
+        isMutating ? "/api/v1/executions/content/external-inputs" : "/api/v1/version",
+        nowMs,
+      );
+      if (!auth.ok) return auth.response;
+    }
 
     const presignMatch = /^\/content\/v1\/presign\/(get|put|commit)\/([^/]+)$/.exec(path);
     if (request.method === "POST" && presignMatch) {
@@ -5986,10 +6604,12 @@ export class ControlDOEngine {
       return jsonResponse({ ok: true, event: "ping", delivery_id: deliveryId }, 200);
     }
 
-    // Deduplicate X-GitHub-Delivery atomically in webhook_deliveries.
+    // Deduplicate X-GitHub-Delivery atomically in webhook_deliveries under the `github:`
+    // namespace (strictly disjoint from `cron:<trigger_id>:<slot>` keys).
+    const deliveryKey = `github:${deliveryId}`;
     const existingRows = this.sql.exec(
       "SELECT delivery_id, trigger_id, execution_id FROM webhook_deliveries WHERE delivery_id = ?",
-      deliveryId,
+      deliveryKey,
     );
     if (existingRows.length > 0) {
       return jsonResponse(
@@ -6075,7 +6695,7 @@ export class ControlDOEngine {
       this.sql.exec(
         `INSERT OR IGNORE INTO webhook_deliveries (delivery_id, source, trigger_id, execution_id, received_at_ms)
          VALUES (?, 'github', ?, NULL, ?)`,
-        deliveryId,
+        deliveryKey,
         matched.length > 0 ? String(matched[0].trigger_id) : null,
         nowMs,
       );
@@ -6086,6 +6706,9 @@ export class ControlDOEngine {
     }
 
     const admissions: Array<Record<string, unknown>> = [];
+    let admittedCount = 0;
+    let retryableFailures = 0;
+    let nonRetryableFailures = 0;
     for (const row of matched) {
       const triggerId = String(row.trigger_id);
       const spec = parseJsonSafe<Record<string, unknown>>(row.spec_json, {});
@@ -6121,11 +6744,12 @@ export class ControlDOEngine {
         auditRoute: "/api/v1/webhooks/github",
       });
       if (submitted.ok) {
+        admittedCount += 1;
         this.sql.exec(
           "UPDATE webhook_deliveries SET trigger_id = ?, execution_id = ? WHERE delivery_id = ?",
           triggerId,
           submitted.executionId,
-          deliveryId,
+          deliveryKey,
         );
         admissions.push({
           trigger_id: triggerId,
@@ -6133,12 +6757,41 @@ export class ControlDOEngine {
           execution_id: submitted.executionId,
         });
       } else {
+        if (submitted.status === 503) {
+          retryableFailures += 1;
+        } else {
+          nonRetryableFailures += 1;
+        }
         admissions.push({
           trigger_id: triggerId,
           status: "refused",
+          code: submitted.code,
           detail: submitted.message,
         });
       }
+    }
+
+    // If matched triggers all failed with retryable 503 (e.g. no online compile worker),
+    // release the delivery_id slot and return 503 so GitHub retries are not silently lost.
+    if (
+      matched.length > 0 &&
+      admittedCount === 0 &&
+      nonRetryableFailures === 0 &&
+      retryableFailures > 0
+    ) {
+      this.sql.exec("DELETE FROM webhook_deliveries WHERE delivery_id = ?", deliveryKey);
+      return jsonResponse(
+        {
+          ok: false,
+          code: "webhook_dispatch_unavailable",
+          message: "all matched triggers failed with transient 503; delivery released for retry",
+          delivery_id: deliveryId,
+          event: eventName,
+          matched_triggers: matched.length,
+          admissions,
+        },
+        503,
+      );
     }
 
     return jsonResponse(
@@ -6306,15 +6959,16 @@ export class ControlDOEngine {
     const execId = String(gateRow.execution_id);
     const gateId = String(gateRow.gate_id);
     const execRow = this.sql.exec(
-      "SELECT stepper_snapshot_json FROM executions WHERE execution_id = ?",
+      "SELECT program_json, stepper_snapshot_json FROM executions WHERE execution_id = ?",
       execId,
     )[0];
     if (!execRow) {
       return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
     }
 
-    // Stepper-backed executions resolve gates directly via WASM `step_dag` (`ApprovalDecided`).
-    if (execRow.stepper_snapshot_json) {
+    // Stepper-backed executions resolve gates atomically in ONE transaction alongside
+    // WASM `step_dag` (`ApprovalDecided`), snapshot persistence, and emitted effects.
+    if (execRow.program_json && execRow.stepper_snapshot_json) {
       if (guidance !== null) {
         const errMsg = validateGuidanceText(guidance);
         if (errMsg) {
@@ -6332,6 +6986,37 @@ export class ControlDOEngine {
       const guidanceDigest =
         guidance !== null ? await sha256HexBytes(new TextEncoder().encode(guidance)) : null;
 
+      const programObj = JSON.parse(String(execRow.program_json)) as Record<string, unknown>;
+      const snapshot = JSON.parse(String(execRow.stepper_snapshot_json)) as Record<string, unknown>;
+      const approvalEvent = {
+        event: "approval_decided",
+        gate_id: gateId,
+        approved,
+        principal,
+        ...(guidance !== null ? { guidance } : {}),
+      };
+      const stepResp = this.wasm<Record<string, unknown>>({
+        op: "step_dag",
+        program: programObj,
+        snapshot,
+        event: approvalEvent,
+        now_ms: nowMs,
+      });
+      if (stepResp.kind === "error") {
+        return jsonResponse(
+          {
+            code: String(stepResp.code ?? "step_failed"),
+            message: String(stepResp.message ?? "step_dag approval_decided failed"),
+          },
+          409,
+        );
+      }
+      const nextSnapshot = stepResp.snapshot as Record<string, unknown>;
+      const effects = Array.isArray(stepResp.effects)
+        ? (stepResp.effects as Array<Record<string, unknown>>)
+        : [];
+
+      const plan = emptyPostCommitPlan();
       try {
         this.inTransaction(() => {
           this.sql.exec(
@@ -6381,6 +7066,8 @@ export class ControlDOEngine {
             gateId,
             approved ? "approved" : "rejected",
           );
+          this.persistStepperSnapshotInTx(execId, nextSnapshot, approvalEvent, nowMs, plan);
+          this.persistStepperEffectsInTx(execId, programObj, effects, nowMs, plan);
         });
       } catch (err) {
         if (err instanceof GateAlreadyResolvedError) {
@@ -6389,17 +7076,7 @@ export class ControlDOEngine {
         throw err;
       }
 
-      const stepRes = await this.stepExecution(
-        execId,
-        {
-          event: "approval_decided",
-          gate_id: gateId,
-          approved,
-          principal,
-          ...(guidance !== null ? { guidance } : {}),
-        },
-        nowMs,
-      );
+      await this.executePostCommitPlan(plan, nowMs);
       return jsonResponse({
         status: approved ? "approved" : "rejected",
         gate: {
@@ -6412,7 +7089,7 @@ export class ControlDOEngine {
           decided_at_ms: nowMs,
           ...(guidance !== null ? { guidance, guidance_bytes: guidanceBytes, guidance_digest: guidanceDigest } : {}),
         },
-        execution: stepRes?.snapshot ?? null,
+        execution: nextSnapshot,
       });
     }
 
@@ -6572,6 +7249,7 @@ export class ControlDO {
         r2AccessKeyId: env.R2_ACCESS_KEY_ID || null,
         r2SecretAccessKey: env.R2_SECRET_ACCESS_KEY || null,
         githubWebhookSecret: env.KATA_GITHUB_WEBHOOK_SECRET || null,
+        contentPlaneToken: env.KATA_CONTENT_PLANE_TOKEN || null,
       },
       { setAlarm: (ts) => state.storage.setAlarm(ts) },
       wsHost,
