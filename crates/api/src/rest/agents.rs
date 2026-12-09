@@ -1,7 +1,7 @@
 //! Agent status endpoints and BYO agent-run route.
 
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -11,8 +11,23 @@ use kata_types::agent_run::{
 };
 
 use super::{err_json, require_executor};
-use crate::executor::{ExecutorError, WorkflowExecutor};
+use crate::auth::{
+    AuditTargetId, VerifiedApiToken, enforce_admission_constraints, forbidden_policy,
+};
+use crate::executor::{ExecutorError, SubmissionPrincipal, WorkflowExecutor};
 use crate::state::AppState;
+
+/// Canonical synthetic `workflow_name` produced by
+/// `compile_agent_run_execution_program` for `POST /api/v1/agents/run`.
+///
+/// Refused set under signed-token policy constraints (fail-closed):
+/// * `allowed_workflows = Some(list)` — refused `403 Forbidden` unless
+///   `"api.agent_run"` is explicitly present in `list` (so a token scoped to
+///   specific workflow packs or an empty list cannot bypass `allowed_workflows`
+///   via direct agent runs).
+/// * `allowed_repos = Some(list)` — refused `403 Forbidden` unless this node's
+///   resolved target repository matches an entry in `list`.
+const DIRECT_AGENT_WORKFLOW_NAME: &str = "api.agent_run";
 
 /// Agent routes.
 pub fn router() -> Router<AppState> {
@@ -31,6 +46,7 @@ async fn get_agent_run(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn run_agent(
     State(state): State<AppState>,
+    verified_token: Option<Extension<VerifiedApiToken>>,
     payload: Result<Json<AgentRunRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let Json(request) = match payload {
@@ -47,6 +63,33 @@ async fn run_agent(
         return err_json(StatusCode::BAD_REQUEST, error);
     }
 
+    let verified_token = verified_token.map(|Extension(token)| token);
+    if verified_token
+        .as_ref()
+        .is_some_and(|t| t.allowed_workflows.is_some() || t.allowed_repos.is_some())
+    {
+        let target_repo = if verified_token
+            .as_ref()
+            .is_some_and(|t| t.allowed_repos.is_some())
+        {
+            state.resolve_target_repo().await
+        } else {
+            None
+        };
+        if let Err(reason) = enforce_admission_constraints(
+            verified_token.as_ref(),
+            DIRECT_AGENT_WORKFLOW_NAME,
+            target_repo.as_deref(),
+        ) {
+            return forbidden_policy(reason);
+        }
+    }
+
+    let submission_principal = verified_token.as_ref().map(|token| SubmissionPrincipal {
+        submitted_by: token.issued_for.to_string(),
+        spend_cap_micros: token.spend_cap_micros,
+    });
+
     let executor = match require_executor(&state, "agent run execution is unavailable on this node")
     {
         Ok(executor) => executor,
@@ -56,8 +99,13 @@ async fn run_agent(
     // The agent-run route surfaces its own operator-facing text for these
     // variants (distinct from the canonical `ExecutorError` bodies), so it keeps
     // its arms explicit.
-    match Box::pin(executor.run_agent(request)).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+    match Box::pin(executor.run_agent_as(request, submission_principal)).await {
+        Ok(result) => {
+            let run_id = result.run_id.0.to_string();
+            let mut resp = (StatusCode::OK, Json(result)).into_response();
+            resp.extensions_mut().insert(AuditTargetId(run_id));
+            resp
+        }
         Err(ExecutorError::UnsupportedAgent(agent)) => err_json(
             StatusCode::BAD_REQUEST,
             format!("unsupported agent: {agent}"),

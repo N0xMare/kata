@@ -29,6 +29,54 @@ use smol_str::SmolStr;
 
 use crate::sign::{Signature, SigningKey, VerifyingKey};
 
+/// Maximum accepted wire length of a base64url-encoded API bearer token (bytes)
+/// checked BEFORE base64 decoding allocates.
+pub const MAX_API_TOKEN_ENCODED_BYTES: usize = 64 * 1024;
+/// Maximum number of entries in `allowed_repos` or `allowed_workflows`.
+pub const MAX_API_TOKEN_ALLOWLIST_ENTRIES: usize = 64;
+/// Maximum UTF-8 byte length of `issued_for` or any single allowlist entry.
+pub const MAX_API_TOKEN_LABEL_BYTES: usize = 256;
+
+fn validate_token_claims(
+    issued_for: &str,
+    allowed_repos: Option<&[SmolStr]>,
+    allowed_workflows: Option<&[SmolStr]>,
+) -> Result<(), String> {
+    if issued_for.trim().is_empty() {
+        return Err("api token issued_for must not be blank".to_owned());
+    }
+    if issued_for.trim() != issued_for {
+        return Err("api token issued_for must not have leading or trailing whitespace".to_owned());
+    }
+    if issued_for.len() > MAX_API_TOKEN_LABEL_BYTES {
+        return Err(format!(
+            "api token issued_for exceeds maximum length of {MAX_API_TOKEN_LABEL_BYTES} bytes"
+        ));
+    }
+    for (field, list) in [
+        ("allowed_repos", allowed_repos),
+        ("allowed_workflows", allowed_workflows),
+    ] {
+        let Some(entries) = list else {
+            continue;
+        };
+        if entries.len() > MAX_API_TOKEN_ALLOWLIST_ENTRIES {
+            return Err(format!(
+                "api token {field} exceeds maximum of {MAX_API_TOKEN_ALLOWLIST_ENTRIES} entries"
+            ));
+        }
+        for entry in entries {
+            if entry.len() > MAX_API_TOKEN_LABEL_BYTES {
+                return Err(format!(
+                    "api token {field} entry exceeds maximum length of \
+                     {MAX_API_TOKEN_LABEL_BYTES} bytes"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sign `token` in place with the main's `signing_key`, populating
 /// [`ApiToken::signature`] with an ed25519 signature over
 /// [`ApiToken::signing_payload`].
@@ -75,14 +123,17 @@ impl ApiTokenConstraints {
 ///
 /// The main calls this to mint a token for a given `scope` and `issued_for`
 /// label. `expires_at == None` mints a non-expiring token.
-#[must_use]
+///
+/// # Errors
+///
+/// Refuses blank, untrimmed, or over-length `issued_for`.
 pub fn mint_api_token(
     signing_key: &SigningKey,
     scope: ApiScope,
     issued_for: impl Into<SmolStr>,
     issued_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
-) -> ApiToken {
+) -> KataResult<ApiToken> {
     mint_api_token_with_constraints(
         signing_key,
         scope,
@@ -95,7 +146,11 @@ pub fn mint_api_token(
 
 /// Construct and sign a scoped [`ApiToken`] carrying optional repository /
 /// workflow allowlists and a cumulative per-principal spend cap.
-#[must_use]
+///
+/// # Errors
+///
+/// Refuses blank, untrimmed, or over-length `issued_for`, or allowlists
+/// exceeding [`MAX_API_TOKEN_ALLOWLIST_ENTRIES`] / [`MAX_API_TOKEN_LABEL_BYTES`].
 pub fn mint_api_token_with_constraints(
     signing_key: &SigningKey,
     scope: ApiScope,
@@ -103,10 +158,17 @@ pub fn mint_api_token_with_constraints(
     issued_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
     constraints: ApiTokenConstraints,
-) -> ApiToken {
+) -> KataResult<ApiToken> {
+    let issued_for = issued_for.into();
+    validate_token_claims(
+        &issued_for,
+        constraints.allowed_repos.as_deref(),
+        constraints.allowed_workflows.as_deref(),
+    )
+    .map_err(KataError::Validation)?;
     let mut token = ApiToken {
         scope,
-        issued_for: issued_for.into(),
+        issued_for,
         issued_at,
         expires_at,
         allowed_repos: constraints.allowed_repos,
@@ -115,7 +177,7 @@ pub fn mint_api_token_with_constraints(
         signature: FixedBytes::zero(),
     };
     sign_api_token(signing_key, &mut token);
-    token
+    Ok(token)
 }
 
 /// Verify a presented API token at the API's authentication boundary.
@@ -145,7 +207,16 @@ pub fn verify_api_token(
         KataError::Authentication("api token signature is invalid".to_string())
     })?;
 
-    // 2. Validity window.
+    // 2. Principal and claim bounds — reject blank/untrimmed `issued_for`
+    //    or over-length allowlists even if signed directly via `sign_api_token`.
+    validate_token_claims(
+        &token.issued_for,
+        token.allowed_repos.as_deref(),
+        token.allowed_workflows.as_deref(),
+    )
+    .map_err(KataError::Authentication)?;
+
+    // 3. Validity window (exact nanosecond precision, matching `signing_payload`).
     if now < token.issued_at {
         return Err(KataError::Authentication(
             "api token is not yet valid (issued_at is in the future)".to_string(),
@@ -176,15 +247,33 @@ pub fn encode_api_token(token: &ApiToken) -> String {
     URL_SAFE_NO_PAD.encode(json)
 }
 
-/// Decode a token from its [`encode_api_token`] wire form. A malformed base64 or
-/// JSON body is a [`KataError::Authentication`] (an unreadable token is
-/// indistinguishable from a bad one at the trust boundary — fail closed).
+/// Decode a token from its [`encode_api_token`] wire form. Enforces
+/// [`MAX_API_TOKEN_ENCODED_BYTES`] before allocating for base64 decoding, and
+/// enforces [`MAX_API_TOKEN_ALLOWLIST_ENTRIES`] / [`MAX_API_TOKEN_LABEL_BYTES`]
+/// plus non-blank trimmed `issued_for` on the decoded claims. A malformed or
+/// out-of-bounds token is a [`KataError::Authentication`] (fail closed).
 pub fn decode_api_token(encoded: &str) -> KataResult<ApiToken> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err(KataError::Authentication("api token is empty".to_string()));
+    }
+    if trimmed.len() > MAX_API_TOKEN_ENCODED_BYTES {
+        return Err(KataError::Authentication(format!(
+            "api token exceeds maximum encoded size of {MAX_API_TOKEN_ENCODED_BYTES} bytes"
+        )));
+    }
     let bytes = URL_SAFE_NO_PAD
-        .decode(encoded.trim().as_bytes())
+        .decode(trimmed.as_bytes())
         .map_err(|_| KataError::Authentication("api token is not valid base64".to_string()))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| KataError::Authentication("api token is not a valid token".to_string()))
+    let token: ApiToken = serde_json::from_slice(&bytes)
+        .map_err(|_| KataError::Authentication("api token is not a valid token".to_string()))?;
+    validate_token_claims(
+        &token.issued_for,
+        token.allowed_repos.as_deref(),
+        token.allowed_workflows.as_deref(),
+    )
+    .map_err(KataError::Authentication)?;
+    Ok(token)
 }
 
 #[cfg(test)]
@@ -207,7 +296,7 @@ mod tests {
 
     fn mint(seed: u8, scope: ApiScope, expiry: Option<DateTime<Utc>>) -> (SigningKey, ApiToken) {
         let sk = SigningKey::from_seed([seed; 32]);
-        let token = mint_api_token(&sk, scope, "test", issued_at(), expiry);
+        let token = mint_api_token(&sk, scope, "test", issued_at(), expiry).expect("valid mint");
         (sk, token)
     }
 
@@ -252,7 +341,8 @@ mod tests {
                 allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
                 spend_cap_micros: Some(5_000_000),
             },
-        );
+        )
+        .expect("valid constrained mint");
         verify_api_token(&sk.verifying_key(), &token, valid_now())
             .expect("unmodified constrained token verifies");
 
@@ -299,7 +389,8 @@ mod tests {
             "attacker",
             issued_at(),
             Some(expires_at()),
-        );
+        )
+        .expect("valid mint");
         let real_home = SigningKey::from_seed([0x10; 32]);
         let err = verify_api_token(&real_home.verifying_key(), &forged, valid_now())
             .expect_err("a token not signed by the home key must be rejected");
@@ -354,5 +445,135 @@ mod tests {
         let not_json = URL_SAFE_NO_PAD.encode(b"not a token");
         let err = decode_api_token(&not_json).expect_err("non-token JSON must not decode");
         assert!(matches!(err, KataError::Authentication(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn mint_and_verify_reject_blank_or_untrimmed_issued_for() {
+        let sk = SigningKey::from_seed([0x11; 32]);
+        for bad in ["", "   ", " alice", "alice ", "\talice"] {
+            let err = mint_api_token(&sk, ApiScope::Submitter, bad, issued_at(), None)
+                .expect_err("mint must reject blank or untrimmed issued_for");
+            assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+
+            // Even if signed directly via `sign_api_token`, `verify_api_token`
+            // and `decode_api_token` both refuse it fail-closed.
+            let mut raw = ApiToken {
+                scope: ApiScope::Submitter,
+                issued_for: SmolStr::new(bad),
+                issued_at: issued_at(),
+                expires_at: None,
+                allowed_repos: None,
+                allowed_workflows: None,
+                spend_cap_micros: Some(1_000),
+                signature: FixedBytes::zero(),
+            };
+            sign_api_token(&sk, &mut raw);
+            let verify_err = verify_api_token(&sk.verifying_key(), &raw, valid_now())
+                .expect_err("verify must reject blank or untrimmed issued_for");
+            assert!(
+                matches!(verify_err, KataError::Authentication(_)),
+                "got {verify_err:?}"
+            );
+            let wire = encode_api_token(&raw);
+            let decode_err = decode_api_token(&wire)
+                .expect_err("decode must reject blank or untrimmed issued_for");
+            assert!(
+                matches!(decode_err, KataError::Authentication(_)),
+                "got {decode_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_rejects_sub_millisecond_timestamp_tampering() {
+        let (sk, mut token) = mint(0x12, ApiScope::Submitter, Some(expires_at()));
+        token.expires_at = Some(expires_at() + Duration::nanoseconds(500_000));
+        let err = verify_api_token(&sk.verifying_key(), &token, valid_now())
+            .expect_err("sub-ms tamper of expires_at must invalidate signature");
+        assert!(matches!(err, KataError::Authentication(_)), "got {err:?}");
+        assert!(err.to_string().contains("signature is invalid"));
+    }
+
+    #[test]
+    fn decode_and_mint_enforce_size_and_allowlist_bounds() {
+        let sk = SigningKey::from_seed([0x13; 32]);
+
+        // Raw encoded token exceeding MAX_API_TOKEN_ENCODED_BYTES is refused before base64 decode.
+        let huge = "A".repeat(MAX_API_TOKEN_ENCODED_BYTES + 1);
+        let err = decode_api_token(&huge).expect_err("oversized wire token must fail");
+        assert!(matches!(err, KataError::Authentication(_)), "got {err:?}");
+        assert!(err.to_string().contains("maximum encoded size"));
+
+        // Over-many allowlist entries refused at mint, decode, and verify.
+        let too_many_repos: Vec<SmolStr> = (0..=MAX_API_TOKEN_ALLOWLIST_ENTRIES)
+            .map(|i| SmolStr::new(format!("org/repo-{i}")))
+            .collect();
+        let err = mint_api_token_with_constraints(
+            &sk,
+            ApiScope::Submitter,
+            "alice",
+            issued_at(),
+            None,
+            ApiTokenConstraints {
+                allowed_repos: Some(too_many_repos.clone()),
+                allowed_workflows: None,
+                spend_cap_micros: None,
+            },
+        )
+        .expect_err("over-many allowed_repos must fail mint");
+        assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+
+        let mut raw_many = ApiToken {
+            scope: ApiScope::Submitter,
+            issued_for: SmolStr::new("alice"),
+            issued_at: issued_at(),
+            expires_at: None,
+            allowed_repos: Some(too_many_repos),
+            allowed_workflows: None,
+            spend_cap_micros: None,
+            signature: FixedBytes::zero(),
+        };
+        sign_api_token(&sk, &mut raw_many);
+        assert!(matches!(
+            decode_api_token(&encode_api_token(&raw_many)),
+            Err(KataError::Authentication(_))
+        ));
+        assert!(matches!(
+            verify_api_token(&sk.verifying_key(), &raw_many, valid_now()),
+            Err(KataError::Authentication(_))
+        ));
+
+        // Over-long label entry refused at mint and decode.
+        let long_entry = SmolStr::new("x".repeat(MAX_API_TOKEN_LABEL_BYTES + 1));
+        let err = mint_api_token_with_constraints(
+            &sk,
+            ApiScope::Submitter,
+            "alice",
+            issued_at(),
+            None,
+            ApiTokenConstraints {
+                allowed_repos: None,
+                allowed_workflows: Some(vec![long_entry.clone()]),
+                spend_cap_micros: None,
+            },
+        )
+        .expect_err("over-long allowlist entry must fail mint");
+        assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+
+        let mut raw_long = ApiToken {
+            scope: ApiScope::Submitter,
+            issued_for: SmolStr::new("alice"),
+            issued_at: issued_at(),
+            expires_at: None,
+            allowed_repos: None,
+            allowed_workflows: Some(vec![long_entry]),
+            spend_cap_micros: None,
+            signature: FixedBytes::zero(),
+        };
+        sign_api_token(&sk, &mut raw_long);
+        assert!(matches!(
+            decode_api_token(&encode_api_token(&raw_long)),
+            Err(KataError::Authentication(_))
+        ));
     }
 }

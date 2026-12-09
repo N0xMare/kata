@@ -100,7 +100,8 @@ fn mint_encoded_token(
         issued_at,
         expires_at,
         constraints,
-    );
+    )
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
     Ok(encode_api_token(&token))
 }
 

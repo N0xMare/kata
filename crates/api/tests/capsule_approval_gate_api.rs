@@ -237,7 +237,8 @@ async fn a_signed_token_approval_records_the_tokens_issued_for_label() {
         "gate-operator",
         chrono::Utc::now() - chrono::Duration::hours(1),
         None,
-    );
+    )
+    .expect("mint operator token");
     let request = Request::builder()
         .method(http::Method::POST)
         .uri(format!("/api/v1/executions/{}/approve", gate.execution))
@@ -667,13 +668,16 @@ async fn an_outstanding_stop(gate: &Gate) -> i64 {
 
 /// An Operator token whose signature binds `issued_for`, in its bearer wire form.
 fn approve_token_for(issued_for: &str) -> String {
-    encode_api_token(&mint_api_token(
-        &home_key(),
-        ApiScope::Operator,
-        issued_for,
-        chrono::Utc::now() - chrono::Duration::hours(1),
-        None,
-    ))
+    encode_api_token(
+        &mint_api_token(
+            &home_key(),
+            ApiScope::Operator,
+            issued_for,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+            None,
+        )
+        .expect("mint operator token"),
+    )
 }
 
 /// `POST /api/v1/ops/discharge_stop` for the gate's stop, under `token`, naming `operator`.
@@ -772,16 +776,11 @@ async fn a_signed_token_discharge_records_the_tokens_issued_for_label() {
     );
 }
 
-/// SIGNED-TOKEN AUTH, the label's form: the request's `operator` and the token's
-/// `issued_for` are compared in the same trimmed form. The comparison was the trimmed
-/// `operator` against the raw label, so a token whose label carried surrounding
-/// whitespace could never discharge a stop, even when the caller sent the label byte for
-/// byte. A token whose label is blank names no one: its discharge is refused with a
-/// refusal that says so, not one asking for an `operator` of ``. (`kata api-token mint`
-/// refuses both labels; a token signed by other means can still carry one.)
-///
-/// **Would red if:** the comparison read the raw `issued_for` again (the padded label's
-/// discharge is refused), or a blank label fell through to the mismatch refusal.
+/// SIGNED-TOKEN AUTH, the label's form: tokens with blank or untrimmed
+/// `issued_for` are refused fail-closed with `401 Unauthorized` at the token
+/// boundary even if signed directly via `sign_api_token`, while a valid trimmed
+/// token admits a discharge whose request `operator` has surrounding spaces and
+/// records the trimmed label.
 #[tokio::test]
 async fn a_signed_token_discharge_compares_the_trimmed_label_and_refuses_a_blank_one() {
     let gate = parked_gate().await;
@@ -790,39 +789,46 @@ async fn a_signed_token_discharge_compares_the_trimmed_label_and_refuses_a_blank
         .unwrap()
         .into_router();
 
-    let blank = envelope_of(
-        router
+    for bad_label in ["  ", " stop-operator "] {
+        let mut raw = kata_types::identity::ApiToken {
+            scope: ApiScope::Operator,
+            issued_for: smol_str::SmolStr::new(bad_label),
+            issued_at: chrono::Utc::now() - chrono::Duration::hours(1),
+            expires_at: None,
+            allowed_repos: None,
+            allowed_workflows: None,
+            spend_cap_micros: None,
+            signature: kata_types::FixedBytes::zero(),
+        };
+        kata_crypto::sign_api_token(&home_key(), &mut raw);
+        let resp = router
             .clone()
             .oneshot(discharge_request(
                 &gate,
                 lease_epoch,
-                &approve_token_for("  "),
-                "anyone",
+                &encode_api_token(&raw),
+                "stop-operator",
             ))
             .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(blank["ok"], false, "{blank}");
-    assert_eq!(blank["error"]["code"], "usage", "{blank}");
-    assert!(
-        blank["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("blank `issued_for`")),
-        "the refusal says the token names no one: {blank}"
-    );
-    assert_eq!(
-        stop_row(&gate).1,
-        None,
-        "a refused discharge writes nothing"
-    );
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "blank or untrimmed issued_for ({bad_label:?}) must be refused 401 at auth boundary"
+        );
+        assert_eq!(
+            stop_row(&gate).1,
+            None,
+            "a refused discharge writes nothing"
+        );
+    }
 
     let padded = envelope_of(
         router
             .oneshot(discharge_request(
                 &gate,
                 lease_epoch,
-                &approve_token_for(" stop-operator "),
+                &approve_token_for("stop-operator"),
                 " stop-operator ",
             ))
             .await

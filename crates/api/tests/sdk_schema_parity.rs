@@ -521,20 +521,26 @@ workflow(
     )
     .expect("write verifying key");
     let issued_at = chrono::Utc::now() - chrono::Duration::minutes(5);
-    let approve_token = encode_api_token(&mint_api_token(
-        &signing_key,
-        ApiScope::Operator,
-        "sdk-e2e-operator",
-        issued_at,
-        None,
-    ));
-    let operate_token = encode_api_token(&mint_api_token(
-        &signing_key,
-        ApiScope::Submitter,
-        "sdk-e2e-agent",
-        issued_at,
-        None,
-    ));
+    let approve_token = encode_api_token(
+        &mint_api_token(
+            &signing_key,
+            ApiScope::Operator,
+            "sdk-e2e-operator",
+            issued_at,
+            None,
+        )
+        .expect("mint operator token"),
+    );
+    let operate_token = encode_api_token(
+        &mint_api_token(
+            &signing_key,
+            ApiScope::Submitter,
+            "sdk-e2e-agent",
+            issued_at,
+            None,
+        )
+        .expect("mint submitter token"),
+    );
 
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);

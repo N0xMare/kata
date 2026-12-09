@@ -420,11 +420,15 @@ impl ApiToken {
         push_len_prefixed(&mut buf, API_TOKEN_SIGNING_DOMAIN.as_bytes());
         buf.push(self.scope.wire_tag());
         push_len_prefixed(&mut buf, self.issued_for.as_bytes());
-        buf.extend_from_slice(&self.issued_at.timestamp_millis().to_be_bytes());
+        // Bind full `(secs, subsec_nanos)` so `signing_payload` is a lossless
+        // bijection over `DateTime<Utc>` with zero unhashed sub-ms precision.
+        buf.extend_from_slice(&self.issued_at.timestamp().to_be_bytes());
+        buf.extend_from_slice(&self.issued_at.timestamp_subsec_nanos().to_be_bytes());
         match self.expires_at {
             Some(expires_at) => {
                 buf.push(0x01);
-                buf.extend_from_slice(&expires_at.timestamp_millis().to_be_bytes());
+                buf.extend_from_slice(&expires_at.timestamp().to_be_bytes());
+                buf.extend_from_slice(&expires_at.timestamp_subsec_nanos().to_be_bytes());
             }
             None => buf.push(0x00),
         }
@@ -584,5 +588,26 @@ mod api_token_signing_tests {
         no_expiry.expires_at = None;
         let with_expiry = sample_token();
         assert_ne!(no_expiry.signing_payload(), with_expiry.signing_payload());
+    }
+
+    #[test]
+    fn sub_millisecond_timestamp_tampering_changes_signing_payload() {
+        let base = sample_token().signing_payload();
+
+        let mut issued_ns = sample_token();
+        issued_ns.issued_at = Utc.timestamp_opt(1_700_000_000, 1).unwrap();
+        assert_ne!(
+            issued_ns.signing_payload(),
+            base,
+            "1ns shift on issued_at must change signing_payload"
+        );
+
+        let mut expiry_ns = sample_token();
+        expiry_ns.expires_at = Some(Utc.timestamp_opt(1_700_003_600, 1).unwrap());
+        assert_ne!(
+            expiry_ns.signing_payload(),
+            base,
+            "1ns shift on expires_at must change signing_payload"
+        );
     }
 }

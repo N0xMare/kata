@@ -2,13 +2,21 @@
 //! children, and the checked-program/invocation header decoders.
 
 use kata_types::error::{KataError, KataResult};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use ulid::Ulid;
 
 use crate::operational::{
     ClaimOutcome, InvocationRecord, LifecycleRow, LifecycleState, OperationalDb, ProgramRecord,
     SubmitOutcome, TransitionEffect, TransitionScope, TransitionWrite, now_ms, record_transition,
 };
+
+/// Authenticated API principal and optional cumulative per-principal spend cap
+/// persisted atomically on `execution_lifecycle` at execution admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionSubmissionPrincipal {
+    pub submitted_by: String,
+    pub spend_cap_micros: Option<u64>,
+}
 
 /// Durable pause metadata for an execution parked by an operator/agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,46 +72,26 @@ impl OperationalDb {
         program: &ProgramRecord,
         invocation: &InvocationRecord,
     ) -> KataResult<SubmitOutcome> {
-        self.in_writer_txn(|tx| {
-            submit_execution_in_tx(tx, execution_id, program, invocation, b"{}")
-        })
+        self.submit_execution_with_principal(execution_id, program, invocation, None)
     }
 
-    /// Persist the submitting API principal and optional per-principal spend cap
-    /// (micro-USD) on `execution_lifecycle`.
-    pub fn set_execution_submission_principal(
+    /// Submit an execution with an optional authenticated API principal and
+    /// cumulative per-principal spend cap persisted atomically on
+    /// `execution_lifecycle` inside the single admission writer transaction.
+    ///
+    /// Zero uncapped `Admitting` window exists on crash or error: either the
+    /// program, invocation, lifecycle (with `submitted_by` and
+    /// `principal_spend_cap_micros`), and initial `submitted` transition all
+    /// commit together, or none do.
+    pub fn submit_execution_with_principal(
         &self,
         execution_id: Ulid,
-        submitted_by: &str,
-        spend_cap_micros: Option<u64>,
-    ) -> KataResult<()> {
-        let cap_i64 = spend_cap_micros
-            .map(|cap| {
-                i64::try_from(cap).map_err(|_| {
-                    KataError::Validation("principal_spend_cap_micros exceeds i64 range".to_owned())
-                })
-            })
-            .transpose()?;
+        program: &ProgramRecord,
+        invocation: &InvocationRecord,
+        principal: Option<&ExecutionSubmissionPrincipal>,
+    ) -> KataResult<SubmitOutcome> {
         self.in_writer_txn(|tx| {
-            let updated = tx
-                .execute(
-                    "UPDATE execution_lifecycle
-                        SET submitted_by = ?1,
-                            principal_spend_cap_micros = ?2
-                      WHERE execution_id = ?3",
-                    params![submitted_by, cap_i64, execution_id.to_bytes().as_ref()],
-                )
-                .map_err(|e| {
-                    KataError::Storage(format!(
-                        "operational.db set execution submission principal: {e}"
-                    ))
-                })?;
-            if updated == 0 {
-                return Err(KataError::Validation(format!(
-                    "cannot record submission principal for unknown execution {execution_id}"
-                )));
-            }
-            Ok(())
+            submit_execution_in_tx(tx, execution_id, program, invocation, b"{}", principal)
         })
     }
 
@@ -114,28 +102,8 @@ impl OperationalDb {
         execution_id: Ulid,
     ) -> KataResult<Option<(String, Option<u64>)>> {
         self.with_read(|conn| {
-            let row: Option<(Option<String>, Option<i64>)> = conn
-                .query_row(
-                    "SELECT submitted_by, principal_spend_cap_micros
-                       FROM execution_lifecycle
-                      WHERE execution_id = ?1",
-                    [execution_id.to_bytes().as_ref()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| {
-                    KataError::Storage(format!(
-                        "operational.db read execution submission principal: {e}"
-                    ))
-                })?;
-            let Some((Some(submitted_by), cap)) = row else {
-                return Ok(None);
-            };
-            if submitted_by.trim().is_empty() {
-                return Ok(None);
-            }
-            let cap_u64 = cap.map(|v| u64::try_from(v).unwrap_or(0));
-            Ok(Some((submitted_by, cap_u64)))
+            Ok(read_execution_submission_principal(conn, execution_id)?
+                .map(|p| (p.submitted_by, p.spend_cap_micros)))
         })
     }
 
@@ -804,12 +772,18 @@ pub(in crate::operational) fn dynamic_child_in_tx(
             idempotency_key: Some(bound_key),
         },
     )?;
+    // Inherit the parent's `(submitted_by, principal_spend_cap_micros)` inside
+    // the SAME writer transaction so a capped principal cannot escape its
+    // `principal:<submitted_by>` spend cap by spawning `subworkflow(...)`
+    // children (transitively across arbitrarily nested subworkflows).
+    let parent_principal = read_execution_submission_principal(tx, parent_execution_id)?;
     match submit_execution_in_tx(
         tx,
         child_execution_id,
         child_program,
         child_invocation,
         b"{}",
+        parent_principal.as_ref(),
     )? {
         SubmitOutcome::Submitted { seq } => Ok(ClaimOutcome::Recorded { seq }),
         // The caller mints a fresh child id per bound consumption.
@@ -839,9 +813,33 @@ pub(super) fn submit_execution_in_tx(
     program: &ProgramRecord,
     invocation: &InvocationRecord,
     submit_payload: &[u8],
+    principal: Option<&ExecutionSubmissionPrincipal>,
 ) -> KataResult<SubmitOutcome> {
     crate::operational::imports::require_imports_reconciled(tx)?;
-    if let Some(outcome) = converge_existing_execution(tx, execution_id, program, invocation)? {
+    let (submitted_by, cap_i64) = match principal {
+        Some(p) => {
+            if p.submitted_by.trim().is_empty() || p.submitted_by.trim() != p.submitted_by {
+                return Err(KataError::Validation(
+                    "execution submitted_by principal must be non-empty and trimmed".to_owned(),
+                ));
+            }
+            let cap = p
+                .spend_cap_micros
+                .map(|cap| {
+                    i64::try_from(cap).map_err(|_| {
+                        KataError::Validation(
+                            "principal_spend_cap_micros exceeds i64 range".to_owned(),
+                        )
+                    })
+                })
+                .transpose()?;
+            (Some(p.submitted_by.as_str()), cap)
+        }
+        None => (None, None),
+    };
+    if let Some(outcome) =
+        converge_existing_execution(tx, execution_id, program, invocation, principal)?
+    {
         return Ok(outcome);
     }
     let now = now_ms();
@@ -873,9 +871,9 @@ pub(super) fn submit_execution_in_tx(
     .map_err(|error| KataError::Storage(format!("insert invocation: {error}")))?;
     tx.execute(
         "INSERT INTO execution_lifecycle
-             (execution_id, state, created_at_ms, terminal_outcome, terminal_reason_json, finished_at_ms)
-         VALUES (?1, 'admitting', ?2, NULL, NULL, NULL)",
-        params![execution_id.to_bytes().as_ref(), now],
+             (execution_id, state, created_at_ms, terminal_outcome, terminal_reason_json, finished_at_ms, submitted_by, principal_spend_cap_micros)
+         VALUES (?1, 'admitting', ?2, NULL, NULL, NULL, ?3, ?4)",
+        params![execution_id.to_bytes().as_ref(), now, submitted_by, cap_i64],
     )
     .map_err(|error| KataError::Storage(format!("insert lifecycle: {error}")))?;
     let seq = record_transition(
@@ -891,14 +889,54 @@ pub(super) fn submit_execution_in_tx(
     Ok(SubmitOutcome::Submitted { seq })
 }
 
+fn read_execution_submission_principal(
+    conn: &Connection,
+    execution_id: Ulid,
+) -> KataResult<Option<ExecutionSubmissionPrincipal>> {
+    let row: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT submitted_by, principal_spend_cap_micros
+               FROM execution_lifecycle
+              WHERE execution_id = ?1",
+            [execution_id.to_bytes().as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            KataError::Storage(format!(
+                "operational.db read execution submission principal: {e}"
+            ))
+        })?;
+    let Some((Some(submitted_by), cap)) = row else {
+        return Ok(None);
+    };
+    if submitted_by.trim().is_empty() {
+        return Ok(None);
+    }
+    let spend_cap_micros = cap
+        .map(|v| {
+            u64::try_from(v).map_err(|_| {
+                KataError::Storage(format!(
+                    "operational.db negative principal_spend_cap_micros {v} on execution {execution_id}"
+                ))
+            })
+        })
+        .transpose()?;
+    Ok(Some(ExecutionSubmissionPrincipal {
+        submitted_by,
+        spend_cap_micros,
+    }))
+}
+
 /// `Some(AlreadySubmitted)` when an identical submission already exists, `None`
-/// when the execution is new, or a typed refusal when the stored program hash /
-/// admission digest diverges from the presented one.
+/// when the execution is new, or a typed refusal when the stored program hash,
+/// admission digest, or submission principal diverges from the presented one.
 fn converge_existing_execution(
     tx: &Transaction<'_>,
     execution_id: Ulid,
     program: &ProgramRecord,
     invocation: &InvocationRecord,
+    principal: Option<&ExecutionSubmissionPrincipal>,
 ) -> KataResult<Option<SubmitOutcome>> {
     let existing: Option<(Vec<u8>, Option<Vec<u8>>)> = tx
         .query_row(
@@ -923,6 +961,13 @@ fn converge_existing_execution(
         return Err(KataError::Validation(format!(
             "operational.db refuses to re-submit execution {execution_id} with a different \
              admission digest: one invocation binds to exactly one resolved typed-input set"
+        )));
+    }
+    let stored_principal = read_execution_submission_principal(tx, execution_id)?;
+    if stored_principal.as_ref() != principal {
+        return Err(KataError::Validation(format!(
+            "operational.db refuses to re-submit execution {execution_id} with a different \
+             submission principal: an execution's principal and spend cap are immutable"
         )));
     }
     Ok(Some(SubmitOutcome::AlreadySubmitted))

@@ -15448,7 +15448,7 @@ binary = "lib"
 test = "auth::tests::ops_route_scope_is_per_operation"
 kind = "host-free"
 layer = "L1"
-pins = "required_scope on the /ops template: run, observe, check, author Operate; approve, reject, cancel, promote Approve; bogus Admin"
+pins = "required_scope on the /ops template: observe, check, author, list, wait, stage_output, candidate_diff, cluster_status Viewer; run, pause, resume, cancel Submitter; approve, reject, promote, discharge_stop, forge_reconcile Operator; bogus Admin"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15456,7 +15456,7 @@ binary = "route_authz_tests"
 test = "operate_token_cannot_reach_approve_via_ops_route"
 kind = "host-free"
 layer = "L1"
-pins = "through the real router under signed-token auth, an Operate token is 403 at /ops/approve, /ops/reject, /ops/cancel, /ops/promote and neither 403 nor 401 at /ops/run"
+pins = "through the real router under signed-token auth, a Submitter token is 403 at /ops/approve, /ops/reject, /ops/promote, /ops/discharge_stop, /ops/forge_reconcile and neither 403 nor 401 at /ops/{run,wait,pause,resume,cancel,stage_output,candidate_diff,cluster_status}"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15464,7 +15464,7 @@ binary = "route_authz_tests"
 test = "operate_token_is_forbidden_on_a_fail_closed_route"
 kind = "host-free"
 layer = "L1"
-pins = "an Operate token at POST /api/v1/ops/not-an-operation is 403 (the unknown name fails closed to Admin)"
+pins = "a Submitter token at POST /api/v1/ops/not-an-operation is 403 (the unknown name fails closed to Admin)"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15472,13 +15472,7 @@ binary = "route_authz_tests"
 test = "a_fail_closed_route_requires_admin_scope"
 kind = "host-free"
 layer = "L1"
-pins = "under signed-token auth through the real router, `POST /api/v1/ops/not-an-operation` is 403 for an Approve token and neither 401 nor 403 for an Admin token (an unknown name fails closed to Admin)"
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "an Operate token is refused (403) at POST /api/v1/ops/discharge_stop and /ops/forge_reconcile; and `list` at `/ops` requires Operate"
-reason = "the HTTP authz cells (operate_token_cannot_reach_approve_via_ops_route) and the classifier unit (ops_route_scope_is_per_operation) list approve/reject/cancel/promote only; the two operations added later are pinned Approve only by the unit-free complement in the_mcp_tool_names_are_exactly_the_api_operations_it_exposes, which never reaches auth_middleware. Searched crates/api/tests, crates/api/src/auth.rs tests, bin/kata/tests. `ops_route_scope_is_per_operation` asserts Operate for run, observe, check and author onl…. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-201]"
-acknowledged = true
+pins = "under signed-token auth through the real router, `POST /api/v1/ops/not-an-operation` is 403 for an Operator token and neither 401 nor 403 for an Admin token (an unknown name fails closed to Admin)"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -15502,12 +15496,12 @@ acknowledged = true
 
 [[construct]]
 id = "api-route-scope"
-statement = "Every protected route requires a scope classified from its matched route template: reads and workload-driving mutations Operate; the human-gate mutations (approve, reject, cancel, promote, park, human-request-answer, factory apply, factory finalize) Approve; /ops per operation; anything unmatched or unclassified Admin (fail closed). The scopes form admin ⊇ approve ⊇ operate. A bearer is admitted only when its ed25519 signature over its bound fields (scope included) verifies under the configured key. Disabled auth admits every route without a token; a route that does not exist answers the router's generic 404"
+statement = "Every protected route requires a scope classified from its matched route template on the 4-tier monotone ladder admin ⊇ operator ⊇ submitter ⊇ viewer: read-only GET endpoints (excluding /api/v1/audit) Viewer; workload-driving mutations (execution submit/cancel/pause/resume/external-inputs, direct agent runs, memory writes) Submitter; human-gate & lifecycle-authority mutations (approve, reject, promote, park, human-request-answer, factory apply, factory finalize, discharge_stop, forge_reconcile) Operator; trigger mutations, GET /api/v1/audit, remote /system/status, and anything unmatched or unclassified Admin (fail closed). A v2 bearer is admitted only when its ed25519 signature over its bound fields (scope, principal, full timestamps, optional repo/workflow allowlists, optional spend cap) verifies under the configured key. Allowlists fail closed with 403 at execution and direct-agent admission; submitting principal and spend cap persist atomically on admission and propagate to subworkflow children; mutations and 401/403 refusals append durably to api_audit_log without logging bearer tokens or bodies. Disabled auth admits every route without a token; a route that does not exist answers the router's generic 404"
 host_dependent = false
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "a scope required per matched route template, unclassified routes failing closed to Admin"
+quote = "a 4-tier scope (`Viewer < Submitter < Operator < Admin`) required per matched route template, allowlists and spend caps enforced fail-closed at admission, mutations and denials logged to `api_audit_log`, unclassified routes failing closed to Admin"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15531,7 +15525,7 @@ binary = "lib"
 test = "auth::tests::operate_routes_classify_as_operate"
 kind = "host-free"
 layer = "L1"
-pins = "GET /api/v1/workflows, POST /api/v1/executions and POST /api/v1/executions/{id}/external-inputs classify Operate"
+pins = "read-only GET routes classify Viewer, GET /api/v1/audit classifies Admin, and execution submit/cancel/pause/resume/external-inputs classify Submitter"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15539,7 +15533,7 @@ binary = "route_authz_tests"
 test = "operate_token_is_accepted_on_operate_routes"
 kind = "host-free"
 layer = "L1"
-pins = "an Operate token gets 200 on GET /api/v1/workflows and /api/v1/workers through the signed router"
+pins = "a Viewer token gets 200 on GET /api/v1/executions and /api/v1/workers and is authorized on execution graph/timeline/diff through the signed router"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15547,7 +15541,7 @@ binary = "lib"
 test = "auth::tests::human_gate_routes_classify_as_approve"
 kind = "host-free"
 layer = "L1"
-pins = "approve, reject, cancel, promote, park and human-request-answer templates classify Approve"
+pins = "approve, reject, promote, park, human-request-answer, factory/apply, and factory/finalize templates classify Operator"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15555,7 +15549,7 @@ binary = "route_authz_tests"
 test = "operate_token_is_forbidden_on_human_gate_routes"
 kind = "host-free"
 layer = "L1"
-pins = "through the signed router an Operate token is 403 on POST approve, reject, cancel, promote and human-request-answer"
+pins = "through the signed router a Submitter token is 403 on POST approve, reject, promote, park, human-request-answer, factory/apply, and factory/finalize"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15563,7 +15557,47 @@ binary = "route_authz_tests"
 test = "approve_token_is_accepted_on_human_gate_routes"
 kind = "host-free"
 layer = "L1"
-pins = "through the signed router an Approve token is neither 401 nor 403 on POST approve, reject, cancel, promote and human-request-answer"
+pins = "through the signed router an Operator token is neither 401 nor 403 on POST approve, reject, promote, park, human-request-answer, factory/apply, and factory/finalize"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "route_authz_tests"
+test = "four_tier_rbac_matrix_enforces_exact_monotone_boundaries"
+kind = "host-free"
+layer = "L1"
+pins = "full 4-tier matrix across Viewer, Submitter, Operator, and Admin tokens on Viewer, Submitter, Operator, and Admin REST and /ops routes"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "route_authz_tests"
+test = "allowlist_enforcement_tamper_rejection_principal_persistence_and_durable_audit_log"
+kind = "host-free"
+layer = "L1"
+pins = "enforces allowed_workflows and allowed_repos fail-closed (403) on POST /api/v1/executions and POST /api/v1/ops/run, rejects tampered constraints (401), persists submitted_by and principal_spend_cap_micros, enforces Admin-only GET /api/v1/audit, and verifies durable api_audit_log rows without leaking bearer tokens"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "route_authz_tests"
+test = "direct_agent_run_enforces_rbac_allowlists_and_persists_principal_atomically"
+kind = "host-free"
+layer = "L1"
+pins = "enforces Submitter scope, allowed_workflows (`api.agent_run`), and allowed_repos fail-closed (403) on POST /api/v1/agents/run and atomically persists submitted_by, principal_spend_cap_micros, and api_audit_log target_id"
+
+[[construct.cell]]
+package = "kata-core"
+binary = "operational_child_invocation"
+test = "child_executions_inherit_parent_submission_principal_and_spend_cap_atomically"
+kind = "host-free"
+layer = "L1"
+pins = "invoke_child_execution and transitive dynamic_child atomically inherit parent submitted_by and principal_spend_cap_micros in the child admission transaction"
+
+[[construct.cell]]
+package = "kata-core"
+binary = "operational_gateway_mark"
+test = "principal_spend_cap_scope_enforces_atomic_escrow_across_two_executions"
+kind = "host-free"
+layer = "L1"
+pins = "shared principal:<submitted_by> gateway budget scope enforces atomic spend-cap escrow across multiple executions by the same principal"
 
 [[construct.cell]]
 package = "kata-types"
@@ -15571,7 +15605,7 @@ binary = "lib"
 test = "identity::api_token_signing_tests::scope_ladder_is_monotone"
 kind = "host-free"
 layer = "L1"
-pins = "all nine (held, required) pairs of ApiScope::permits"
+pins = "all sixteen (held, required) pairs of the 4-tier ApiScope::permits ladder"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15579,7 +15613,7 @@ binary = "route_authz_tests"
 test = "forged_or_corrupt_signature_is_rejected"
 kind = "host-free"
 layer = "L1"
-pins = "an Operate token signed by another key is 401 on GET /api/v1/workers; a valid token with a trailing byte appended is 401"
+pins = "a Submitter token signed by another key is 401 on GET /api/v1/workers; a valid token with a trailing byte appended is 401"
 
 [[construct.cell]]
 package = "kata-types"
@@ -15587,7 +15621,7 @@ binary = "lib"
 test = "identity::api_token_signing_tests::tampering_scope_changes_the_payload"
 kind = "host-free"
 layer = "L1"
-pins = "changing a token's scope Operate to Approve or Admin changes ApiToken::signing_payload"
+pins = "changing a token's scope Submitter to Viewer, Operator, or Admin changes ApiToken::signing_payload"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15595,7 +15629,7 @@ binary = "route_authz_tests"
 test = "disabled_auth_allows_every_route_without_a_token"
 kind = "host-free"
 layer = "L1"
-pins = "under Disabled auth with no token, GET /api/v1/workflows is 200, and the five human-gate POSTs and one fail-closed route answer neither 401 nor 403"
+pins = "under Disabled auth with no token, GET /api/v1/workers is 200, and all seven human-gate POSTs and one fail-closed route answer neither 401 nor 403"
 
 [[construct.cell]]
 package = "kata-api"
@@ -15635,13 +15669,7 @@ binary = "route_authz_tests"
 test = "the_attachment_handshake_on_a_remote_bind_requires_admin"
 kind = "host-free"
 layer = "L1"
-pins = "on a non-loopback (`0.0.0.0`) signed-token bind, GET /api/v1/system/status — a template `required_scope` has no arm for — answers 403 to an Operate and to an Approve token, 401 to a forged token and to none, and 200 to an Admin token, through the router"
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "POST /executions/{id}/factory/apply and /factory/finalize require Approve"
-reason = "neither the classifier unit (human_gate_routes_classify_as_approve) nor any HTTP cell (route_authz_tests human_gate_routes) names the two factory templates; park is held by the unit only. Searched crates/api/src/auth.rs tests and crates/api/tests. R4-13 (confirmed by reading): the authz matrix leaves Approve-scope routes and operations unexercised at the HTTP layer generally (`human_gate_routes()` lists 5 routes, without park or factory). Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-205]"
-acknowledged = true
+pins = "on a non-loopback (`0.0.0.0`) signed-token bind, GET /api/v1/system/status — a template `required_scope` has no arm for — answers 403 to Viewer, Submitter, and Operator tokens, 401 to a forged token and to none, and 200 to an Admin token, through the router"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -15658,7 +15686,7 @@ acknowledged = true
 [[construct.unpinned]]
 missing = "clause"
 clause = "disabled auth admits EVERY route without a token"
-reason = "disabled_auth_allows_every_route_without_a_token samples one Operate read, the five human-gate routes and one fail-closed route; no cell walks the derived route inventory under Disabled auth. [L3 LF]"
+reason = "disabled_auth_allows_every_route_without_a_token samples one Viewer read, the seven human-gate routes and one fail-closed route; no cell walks the derived route inventory under Disabled auth. [L3 LF]"
 acknowledged = true
 
 # ──
@@ -15705,7 +15733,7 @@ binary = "skill_install_tests"
 test = "mcp_no_engine_serves_operate_only_tools_over_stdio"
 kind = "host-free"
 layer = "L1"
-pins = "real `kata mcp --no-engine` over stdio JSON-RPC 2.0 advertises OPERATE-only tools (`author`, `check`, `run`, `observe`, `list`) and excludes human-gate mutations (`approve`, `reject`, `cancel`, `promote`, `forge_reconcile`)"
+pins = "real `kata mcp --no-engine` over stdio JSON-RPC 2.0 advertises Submitter-ceiling tools (`author`, `check`, `run`, `observe`, `list`, `wait`, `pause`, `resume`, `cancel`, `stage_output`, `candidate_diff`, `cluster_status`) and excludes Operator human-gate mutations (`approve`, `reject`, `promote`, `discharge_stop`, `forge_reconcile`)"
 
 [[construct.cell]]
 package = "kata"
@@ -15713,7 +15741,7 @@ binary = "lib"
 test = "cli::mcp::tests::thin_mcp_enforces_operate_ceiling_and_serves_dsl_catalog"
 kind = "host-free"
 layer = "L1"
-pins = "MCP tool registry exposes the exact OPERATE-only ceiling and refuses approve-scoped mutations by name"
+pins = "MCP tool registry exposes the exact Submitter-ceiling tools and refuses Operator-scoped mutations by name"
 
 [[construct.cell]]
 package = "kata"
@@ -16265,12 +16293,12 @@ layer = "L1"
 pins = "real `kata-control config check --config <path>` validates well-formed configs and refuses unqualified vendor adapters naming `adapter_unqualified`"
 [[construct]]
 id = "node-verb-api-token"
-statement = "`kata api-token mint` signs a token at the requested scope with the main's private ed25519 key (a permission-checked file or KATA_API_SIGNING_KEY, refusing when neither is given) and prints its bearer wire form; the scope is bound into the signature, so the token verifies under the paired key only and a holder can neither forge nor escalate it; --expires-in takes a positive integer with a d/h/m/s unit"
+statement = "`kata api-token mint` signs a v2 token (`kata.v2.api.token`) at the requested 4-tier scope (`viewer|submitter|operator|admin`) with optional `--allow-repo`, `--allow-workflow`, and `--spend-cap-usd` constraints using the main's private ed25519 key (a permission-checked file or KATA_API_SIGNING_KEY, refusing when neither is given) and prints its bearer wire form; scope, non-blank trimmed principal, full timestamps, allowlists, and spend cap are injectively bound into the signature, decode enforces size and list bounds before allocation, and --expires-in takes a positive integer with a d/h/m/s unit"
 host_dependent = false
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "an ed25519-signed bearer whose scope is bound into the signature"
+quote = "an ed25519-signed v2 bearer binding scope, optional allowlists, and spend cap into the signature"
 
 [[construct.cell]]
 package = "kata"
@@ -16286,7 +16314,7 @@ binary = "lib"
 test = "cli::api_token::tests::issued_for_defaults_and_expiry_is_optional"
 kind = "host-free"
 layer = "L1"
-pins = "`kata api-token mint --scope operate` parses with no signing-key file, issued_for `operator-cli` and no expiry"
+pins = "`kata api-token mint --scope submitter` parses with no signing-key file, issued_for `operator-cli` and no expiry"
 
 [[construct.cell]]
 package = "kata"
@@ -16294,7 +16322,7 @@ binary = "lib"
 test = "cli::api_token::tests::cli_parses_api_token_mint"
 kind = "host-free"
 layer = "L1"
-pins = "`kata api-token mint` parses `--scope approve`, `--signing-key-file`, `--issued-for ci-bot` and `--expires-in 30d` onto their fields"
+pins = "`kata api-token mint` parses `--scope operator`, `--signing-key-file`, `--issued-for ci-bot`, `--expires-in 30d`, `--allow-repo`, `--allow-workflow`, and `--spend-cap-usd` onto their fields"
 
 [[construct.cell]]
 package = "kata"
@@ -16302,7 +16330,7 @@ binary = "lib"
 test = "cli::api_token::tests::minted_token_round_trips_and_verifies_under_paired_key"
 kind = "host-free"
 layer = "L1"
-pins = "`mint_encoded_token` at `approve` with `--expires-in 1h` returns a wire form that decodes to scope `approve`, issued_for `operator-cli` and an expiry, verifies under the paired verifying key and not under an unrelated key"
+pins = "`mint_encoded_token` at `operator` with `--expires-in 1h`, allowlists, and spend cap returns a wire form that decodes intact, verifies under the paired verifying key and not under an unrelated key"
 
 [[construct.cell]]
 package = "kata"
@@ -16310,7 +16338,7 @@ binary = "lib"
 test = "cli::api_token::tests::non_expiring_token_round_trips"
 kind = "host-free"
 layer = "L1"
-pins = "a mint with no `--expires-in` decodes to a non-expiring `operate` token"
+pins = "a mint with no `--expires-in` decodes to a non-expiring `viewer` token"
 
 [[construct.cell]]
 package = "kata"
@@ -16350,7 +16378,39 @@ binary = "lib"
 test = "api_token::tests::scope_escalation_after_signing_is_rejected"
 kind = "host-free"
 layer = "L1"
-pins = "a minted `operate` token rewritten to `approve` after signing fails `verify_api_token` under its own key with an `Authentication` error naming `signature is invalid` — the scope is bound into the signature"
+pins = "a minted `submitter` token rewritten to `operator` after signing fails `verify_api_token` under its own key with an `Authentication` error naming `signature is invalid` — the scope is bound into the signature"
+
+[[construct.cell]]
+package = "kata-crypto"
+binary = "lib"
+test = "api_token::tests::constraint_tampering_after_signing_is_rejected"
+kind = "host-free"
+layer = "L1"
+pins = "removing `allowed_repos`, widening `allowed_workflows`, or raising `spend_cap_micros` after signing breaks `verify_api_token` with `signature is invalid`"
+
+[[construct.cell]]
+package = "kata-crypto"
+binary = "lib"
+test = "api_token::tests::mint_and_verify_reject_blank_or_untrimmed_issued_for"
+kind = "host-free"
+layer = "L1"
+pins = "mint, decode, and verify reject blank or untrimmed `issued_for` fail-closed even when signed directly via `sign_api_token`"
+
+[[construct.cell]]
+package = "kata-crypto"
+binary = "lib"
+test = "api_token::tests::verify_rejects_sub_millisecond_timestamp_tampering"
+kind = "host-free"
+layer = "L1"
+pins = "sub-millisecond tampering of `expires_at` invalidates the v2 signature because full `(secs, subsec_nanos)` are signed"
+
+[[construct.cell]]
+package = "kata-crypto"
+binary = "lib"
+test = "api_token::tests::decode_and_mint_enforce_size_and_allowlist_bounds"
+kind = "host-free"
+layer = "L1"
+pins = "decode refuses oversized encoded bearer tokens before base64 allocation and rejects oversized allowlist counts or labels"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -17125,16 +17185,16 @@ acknowledged = true
 
 [[construct]]
 id = "factory-controller"
-statement = "the factory controller verbs apply and finalize a controller decision as claimed side effects: `factory apply` (with `--resume-claimed-side-effect`) and `factory finalize` (with `--confirm-side-effect`) commit a claimed application exactly once, behind Approve scope"
+statement = "the factory controller verbs apply and finalize a controller decision as claimed side effects: `factory apply` (with `--resume-claimed-side-effect`) and `factory finalize` (with `--confirm-side-effect`) commit a claimed application exactly once, behind Operator scope"
 host_dependent = false
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "a claimed controller application committed once, behind Approve scope"
+quote = "a claimed controller application committed once, behind Operator scope"
 
 [[construct.unpinned]]
 missing = "cells"
-reason = "no row in any slice, no holder read by anyone (S8 review M3); the mapper drafted only the Approve-scope gap (AR). Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-246]"
+reason = "no row in any slice, no holder read by anyone (S8 review M3); the mapper drafted only the Operator-scope gap (AR). Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-246]"
 acknowledged = true
 
 # ──

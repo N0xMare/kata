@@ -493,25 +493,31 @@ async fn hybrid_multi_gateway_boot_revocation_four_tier_rbac_and_durable_audit_e
 
     // 6. Mint signed v2 tokens across all 4 RBAC tiers + a tampered token.
     let issued_at = chrono::Utc::now() - chrono::Duration::minutes(5);
-    let viewer_tok = encode_api_token(&mint_api_token(
-        &api_signing_key,
-        ApiScope::Viewer,
-        "bob-viewer",
-        issued_at,
-        None,
-    ));
-    let alice_tok = encode_api_token(&mint_api_token_with_constraints(
-        &api_signing_key,
-        ApiScope::Submitter,
-        "alice",
-        issued_at,
-        None,
-        ApiTokenConstraints {
-            allowed_repos: Some(vec![SmolStr::new("org/hybrid-repo")]),
-            allowed_workflows: Some(vec![SmolStr::new("hybrid-allowed")]),
-            spend_cap_micros: Some(10_000),
-        },
-    ));
+    let viewer_tok = encode_api_token(
+        &mint_api_token(
+            &api_signing_key,
+            ApiScope::Viewer,
+            "bob-viewer",
+            issued_at,
+            None,
+        )
+        .expect("mint viewer"),
+    );
+    let alice_tok = encode_api_token(
+        &mint_api_token_with_constraints(
+            &api_signing_key,
+            ApiScope::Submitter,
+            "alice",
+            issued_at,
+            None,
+            ApiTokenConstraints {
+                allowed_repos: Some(vec![SmolStr::new("org/hybrid-repo")]),
+                allowed_workflows: Some(vec![SmolStr::new("hybrid-allowed")]),
+                spend_cap_micros: Some(10_000),
+            },
+        )
+        .expect("mint alice"),
+    );
     let mut tampered = mint_api_token_with_constraints(
         &api_signing_key,
         ApiScope::Submitter,
@@ -523,35 +529,45 @@ async fn hybrid_multi_gateway_boot_revocation_four_tier_rbac_and_durable_audit_e
             allowed_workflows: Some(vec![SmolStr::new("hybrid-allowed")]),
             spend_cap_micros: Some(10_000),
         },
-    );
+    )
+    .expect("mint tampered base");
     tampered.spend_cap_micros = None; // mutate after signing
     let tampered_tok = encode_api_token(&tampered);
-    let wrong_repo_tok = encode_api_token(&mint_api_token_with_constraints(
-        &api_signing_key,
-        ApiScope::Submitter,
-        "mallory",
-        issued_at,
-        None,
-        ApiTokenConstraints {
-            allowed_repos: Some(vec![SmolStr::new("org/other-repo")]),
-            allowed_workflows: Some(vec![SmolStr::new("hybrid-allowed")]),
-            spend_cap_micros: None,
-        },
-    ));
-    let operator_tok = encode_api_token(&mint_api_token(
-        &api_signing_key,
-        ApiScope::Operator,
-        "ops-dave",
-        issued_at,
-        None,
-    ));
-    let admin_tok = encode_api_token(&mint_api_token(
-        &api_signing_key,
-        ApiScope::Admin,
-        "root-admin",
-        issued_at,
-        None,
-    ));
+    let wrong_repo_tok = encode_api_token(
+        &mint_api_token_with_constraints(
+            &api_signing_key,
+            ApiScope::Submitter,
+            "mallory",
+            issued_at,
+            None,
+            ApiTokenConstraints {
+                allowed_repos: Some(vec![SmolStr::new("org/other-repo")]),
+                allowed_workflows: Some(vec![SmolStr::new("hybrid-allowed")]),
+                spend_cap_micros: None,
+            },
+        )
+        .expect("mint mallory"),
+    );
+    let operator_tok = encode_api_token(
+        &mint_api_token(
+            &api_signing_key,
+            ApiScope::Operator,
+            "ops-dave",
+            issued_at,
+            None,
+        )
+        .expect("mint operator"),
+    );
+    let admin_tok = encode_api_token(
+        &mint_api_token(
+            &api_signing_key,
+            ApiScope::Admin,
+            "root-admin",
+            issued_at,
+            None,
+        )
+        .expect("mint admin"),
+    );
 
     let admin_client = KataClient::with_bearer_token(&base_url, &admin_tok).unwrap();
     let http = reqwest::Client::new();

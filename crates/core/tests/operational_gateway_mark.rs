@@ -2,8 +2,9 @@
 //! `operational.db` (schema 50, ADR 0002 + ADR 0003 §5).
 
 use kata_core::operational::{
-    AdoptedMarkTerminal, AttemptClaimSpec, AttemptLifecycle, InvocationKind, InvocationRecord,
-    NewAdoptedGatewayMark, OccurrenceBinding, OperationalDb, ProgramRecord, SubmitOutcome,
+    AdoptedMarkTerminal, AttemptClaimSpec, AttemptLifecycle, ExecutionSubmissionPrincipal,
+    InvocationKind, InvocationRecord, NewAdoptedGatewayMark, OccurrenceBinding, OperationalDb,
+    ProgramRecord, SubmitOutcome,
 };
 use kata_types::error::KataError;
 use kata_types::execution_contract::{OccurrenceRef, OperationContractId, OperationPath};
@@ -13,6 +14,13 @@ use rusqlite::{Connection, OpenFlags};
 use ulid::Ulid;
 
 fn setup_attempt(db: &OperationalDb) -> (Ulid, Ulid) {
+    setup_attempt_with_principal(db, None)
+}
+
+fn setup_attempt_with_principal(
+    db: &OperationalDb,
+    principal: Option<&ExecutionSubmissionPrincipal>,
+) -> (Ulid, Ulid) {
     let exec_id = Ulid::new();
     let program = ProgramRecord {
         program_hash: ContentHash::new([0x11; 32]),
@@ -25,7 +33,10 @@ fn setup_attempt(db: &OperationalDb) -> (Ulid, Ulid) {
         admission_digest: AdmissionDigest(ContentHash::new([0x22; 32])),
         invocation_json: br#"{"schema_version":3}"#.to_vec(),
     };
-    match db.submit_execution(exec_id, &program, &invocation).unwrap() {
+    match db
+        .submit_execution_with_principal(exec_id, &program, &invocation, principal)
+        .unwrap()
+    {
         SubmitOutcome::Submitted { .. } | SubmitOutcome::AlreadySubmitted => {}
     }
     db.mark_running(exec_id).unwrap();
@@ -720,16 +731,20 @@ fn principal_spend_cap_scope_enforces_atomic_escrow_across_two_executions() {
     let dir = tempfile::tempdir().unwrap();
     let db = OperationalDb::open(dir.path().join("operational.db")).unwrap();
 
-    let (exec_1, att_1) = setup_attempt(&db);
-    let (exec_2, att_2) = setup_attempt(&db);
-    let (exec_3, att_3) = setup_attempt(&db);
+    let alice = ExecutionSubmissionPrincipal {
+        submitted_by: "alice".to_owned(),
+        spend_cap_micros: Some(1_000),
+    };
+    let (exec_1, att_1) = setup_attempt_with_principal(&db, Some(&alice));
+    let (exec_2, att_2) = setup_attempt_with_principal(&db, Some(&alice));
+    let (exec_3, att_3) = setup_attempt_with_principal(&db, Some(&alice));
 
-    db.set_execution_submission_principal(exec_1, "alice", Some(1_000))
-        .unwrap();
-    db.set_execution_submission_principal(exec_2, "alice", Some(1_000))
-        .unwrap();
     assert_eq!(
         db.execution_submission_principal(exec_1).unwrap(),
+        Some(("alice".to_owned(), Some(1_000)))
+    );
+    assert_eq!(
+        db.execution_submission_principal(exec_2).unwrap(),
         Some(("alice".to_owned(), Some(1_000)))
     );
 
@@ -903,4 +918,97 @@ fn api_audit_log_persists_truncates_and_filters_across_reopen() {
         .query_row("SELECT COUNT(*) FROM api_audit_log", [], |r| r.get(0))
         .unwrap();
     assert_eq!(raw_count, 2);
+}
+
+#[test]
+fn submit_execution_with_principal_is_atomic_converges_and_refuses_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+    let db = OperationalDb::open(&path).unwrap();
+
+    let program = ProgramRecord {
+        program_hash: ContentHash::new([0x31; 32]),
+        schema_version: 11,
+        program_json: br#"{"schema_version":11}"#.to_vec(),
+    };
+    let invocation = InvocationRecord {
+        schema_version: 3,
+        kind: InvocationKind::Workflow,
+        admission_digest: AdmissionDigest(ContentHash::new([0x32; 32])),
+        invocation_json: br#"{"schema_version":3}"#.to_vec(),
+    };
+
+    // Blank / untrimmed principal fails before inserting any row.
+    for bad in ["", "  ", " alice", "alice "] {
+        let exec = Ulid::new();
+        let err = db
+            .submit_execution_with_principal(
+                exec,
+                &program,
+                &invocation,
+                Some(&ExecutionSubmissionPrincipal {
+                    submitted_by: bad.to_owned(),
+                    spend_cap_micros: Some(1_000),
+                }),
+            )
+            .expect_err("blank or untrimmed submitted_by must fail");
+        assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+        assert!(
+            db.execution_lifecycle(exec).unwrap().is_none(),
+            "failed submission must leave no lifecycle row"
+        );
+    }
+
+    // Overflowing spend cap fails before inserting any row.
+    let overflow_exec = Ulid::new();
+    let err = db
+        .submit_execution_with_principal(
+            overflow_exec,
+            &program,
+            &invocation,
+            Some(&ExecutionSubmissionPrincipal {
+                submitted_by: "alice".to_owned(),
+                spend_cap_micros: Some(u64::MAX),
+            }),
+        )
+        .expect_err("spend cap > i64::MAX must fail");
+    assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+    assert!(db.execution_lifecycle(overflow_exec).unwrap().is_none());
+
+    // Valid atomic submit persists principal immediately and converges idempotently.
+    let exec = Ulid::new();
+    let alice = ExecutionSubmissionPrincipal {
+        submitted_by: "alice".to_owned(),
+        spend_cap_micros: Some(500_000),
+    };
+    assert!(matches!(
+        db.submit_execution_with_principal(exec, &program, &invocation, Some(&alice))
+            .unwrap(),
+        SubmitOutcome::Submitted { .. }
+    ));
+    assert!(matches!(
+        db.submit_execution_with_principal(exec, &program, &invocation, Some(&alice))
+            .unwrap(),
+        SubmitOutcome::AlreadySubmitted
+    ));
+
+    // Re-presenting the same execution with a divergent principal/cap refuses.
+    let err = db
+        .submit_execution_with_principal(exec, &program, &invocation, None)
+        .expect_err("re-submitting without original principal must refuse");
+    assert!(matches!(err, KataError::Validation(_)), "got {err:?}");
+
+    // Independent read-only SQLite verification.
+    let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (state, who, cap): (String, Option<String>, Option<i64>) = ro
+        .query_row(
+            "SELECT state, submitted_by, principal_spend_cap_micros
+               FROM execution_lifecycle WHERE execution_id = ?1",
+            [exec.to_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "admitting");
+    assert_eq!(who.as_deref(), Some("alice"));
+    assert_eq!(cap, Some(500_000));
 }

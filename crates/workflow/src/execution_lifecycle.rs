@@ -31,7 +31,8 @@
 use std::sync::Arc;
 
 use kata_core::operational::{
-    ExecutionLifecycleView, LifecycleRow, LifecycleState, OperationalDb, SubmitOutcome,
+    ExecutionLifecycleView, ExecutionSubmissionPrincipal, LifecycleRow, LifecycleState,
+    OperationalDb, SubmitOutcome,
 };
 use kata_effects_contract::TargetPinClaim;
 use kata_types::idempotency::canonicalize_args;
@@ -167,8 +168,21 @@ impl ExecutionLifecycleFace {
         program: &ExecutionProgram,
         invocation: &ExecutionInvocation,
     ) -> KataResult<()> {
+        self.admit_current_execution_with_principal(execution_id, program, invocation, None)
+    }
+
+    /// Admit a checked program + immutable invocation alongside an optional
+    /// authenticated submission principal (`submitted_by`, `spend_cap_micros`)
+    /// into the `admitting` phase in ONE atomic `synchronous=FULL` transaction.
+    pub fn admit_current_execution_with_principal(
+        &self,
+        execution_id: Ulid,
+        program: &ExecutionProgram,
+        invocation: &ExecutionInvocation,
+        principal: Option<&ExecutionSubmissionPrincipal>,
+    ) -> KataResult<()> {
         let checked = crate::admission::checked_admission(program, invocation)?;
-        match checked.persist(self.db(), execution_id)? {
+        match checked.persist_with_principal(self.db(), execution_id, principal)? {
             SubmitOutcome::Submitted { .. } | SubmitOutcome::AlreadySubmitted => Ok(()),
         }
     }

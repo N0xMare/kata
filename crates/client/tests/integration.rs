@@ -128,7 +128,8 @@ async fn boot_token_protected_server() -> (
         "sdk-test",
         issued_at,
         None,
-    );
+    )
+    .expect("mint token");
     (
         format!("http://{addr}"),
         handle,

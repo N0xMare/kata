@@ -249,7 +249,7 @@ checker refuses a row without an entry and an entry without a row.
 | Operation contract | no authored form: `kata_op_contract::Operation` | a closed set of 17 operations, one request and one response schema each, answered in the versioned envelope | `op-contract` |
 | Operation errors and exit codes | no authored form: every failed operation and every `kata` exit | six typed codes with a total, stable exit mapping; network and capacity retryable | `op-error-exit-contract` |
 | REST operations route | `POST /api/v1/ops/{operation}` | every operation through the one shared dispatch, answered 200 with its envelope | `rest-ops-anchor` |
-| API route scope | `[api.auth] type = "signed_token"`; `kata api-token mint --scope ...` | a scope required per matched route template, unclassified routes failing closed to Admin | `api-route-scope` |
+| API route scope | `[api.auth] type = "signed_token"`; `kata api-token mint --scope ...` | a 4-tier scope (`Viewer < Submitter < Operator < Admin`) required per matched route template, allowlists and spend caps enforced fail-closed at admission, mutations and denials logged to `api_audit_log`, unclassified routes failing closed to Admin | `api-route-scope` |
 | MCP face | `kata mcp [--connect <url>] [--no-engine]` | a JSON-RPC 2.0 server attached to the installed main, proxying to `/ops` and serving ADR 0004's workstation-local forms at the caller; it answers a bounded number of requests at once, so a parked `wait` or `run` never holds back another call's reply | `mcp-face` |
 | CLI JSON face | `kata --format json <command>` | an envelope for `kata check` only, every other command's own document bare | `cli-format-json-face` |
 | SDK operation methods | `kata_client::KataClient` | one public method per fronted operation, spelled with the contract's word | `sdk-operation-methods` |
@@ -258,7 +258,7 @@ checker refuses a row without an entry and an entry without a row.
 | Upgrade | `kata-control upgrade [--dry-run or --apply]` | a report of what boot would refuse on a data directory, never a migration | `node-verb-upgrade` |
 | Repair nucleus | `kata-control repair-nucleus [--apply]` | the operational projection rebuilt from its chain, never the reverse | `node-verb-repair-nucleus` |
 | Config check | `kata-control config check --config <path>`; `kata config check --config <path>` | the TOML parse, `KataConfig::validate` and the CHECK's config-only judgement of every harness agent block | `node-verb-config-check` |
-| API token mint | `kata api-token mint --scope ...` | an ed25519-signed bearer whose scope is bound into the signature | `node-verb-api-token` |
+| API token mint | `kata api-token mint --scope ...` | an ed25519-signed v2 bearer binding scope, optional allowlists, and spend cap into the signature | `node-verb-api-token` |
 | Execution provider | `kata-worker execution-provider list`, `inspect`, `certify` | the closed provider world, its containment posture and the one rootless-OCI certification | `node-verb-execution-provider` |
 | External provider install | `kata-worker sandbox install-external-provider` | the provider directory copied, hashed and sealed into the by-hash store | `node-verb-sandbox-install-external-provider` |
 | Capsule materialization | no authored form: every capsule stage's input mappings | verified CAS bytes written into the attempt root, never through a planted symlink, within member and manifest ceilings | `capsule-materialization` |
@@ -270,7 +270,7 @@ checker refuses a row without an entry and an entry without a row.
 | Strict input | no authored form: config files, CLI flags, wire frames, the data directory's file set | unrecognised input refused by name, never defaulted | `strict-input` |
 | CLI attachment | no authored form: every attached CLI command and the default `kata mcp` | a verified attachment to the installed main through its published descriptor | `cli-attachment` |
 | Operator read surface | `kata status`, `run show`, `events` and the other read verbs and routes | answers from the node's durable state, mutating nothing | `operator-read-surface` |
-| Factory controller | `kata factory apply`, `finalize` and the other factory verbs | a claimed controller application committed once, behind Approve scope | `factory-controller` |
+| Factory controller | `kata factory apply`, `finalize` and the other factory verbs | a claimed controller application committed once, behind Operator scope | `factory-controller` |
 | Offline verbs | `kata build`, `workflows`, `evidence`, `version --compare` | answered without a node, each printing its own document | `offline-verbs` |
 | Memory store surface | `kata memory get`, `propose`, `snapshot`, `import-inbox` | reads and proposals over the node's `/memory` routes | `memory-store-surface` |
 | Direct agent run | `POST /api/v1/agents/run`; `GET /api/v1/agents` | its own invocation kind, lowered to a checked single-stage program under the confined default | `agent-run-api` |

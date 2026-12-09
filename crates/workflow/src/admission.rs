@@ -39,7 +39,8 @@
 //! guard asserts no other non-test site names `InvocationRecord {`.
 
 use kata_core::operational::{
-    InvocationKind, InvocationRecord, OperationalDb, ProgramRecord, SubmitOutcome,
+    ExecutionSubmissionPrincipal, InvocationKind, InvocationRecord, OperationalDb, ProgramRecord,
+    SubmitOutcome,
 };
 use kata_types::execution::{
     EXTERNAL_INPUT_EVIDENCE_SCHEMA_VERSION, EXTERNAL_INPUT_TEXT_MAX_CHARS,
@@ -114,7 +115,19 @@ impl CheckedAdmission {
     /// [`SubmitOutcome::AlreadySubmitted`]; different bytes for the same
     /// execution id refuse.
     pub fn persist(&self, db: &OperationalDb, execution_id: Ulid) -> KataResult<SubmitOutcome> {
-        db.submit_execution(execution_id, &self.program, &self.invocation)
+        self.persist_with_principal(db, execution_id, None)
+    }
+
+    /// Persist this validated admission together with an optional authenticated
+    /// submission principal (`submitted_by`, `spend_cap_micros`) in ONE atomic
+    /// `synchronous=FULL` writer transaction.
+    pub fn persist_with_principal(
+        &self,
+        db: &OperationalDb,
+        execution_id: Ulid,
+        principal: Option<&ExecutionSubmissionPrincipal>,
+    ) -> KataResult<SubmitOutcome> {
+        db.submit_execution_with_principal(execution_id, &self.program, &self.invocation, principal)
     }
 }
 

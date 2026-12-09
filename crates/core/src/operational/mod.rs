@@ -207,7 +207,7 @@ pub use records::{
 };
 pub use repo::{
     APPROVAL_GATE_ALREADY_LIVE, ExecutionPauseOutcome, ExecutionPauseRow, ExecutionResumeOutcome,
-    StartOverdue, StoredCasRoot,
+    ExecutionSubmissionPrincipal, StartOverdue, StoredCasRoot,
 };
 pub use stage_records::{
     UNDISPATCHED_STAGE_RECORD_KIND, UndispatchedStageAppend, UndispatchedStageRecord,

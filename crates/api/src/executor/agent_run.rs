@@ -11,6 +11,18 @@ impl WorkflowExecutor {
         &self,
         request: AgentRunRequest,
     ) -> Result<AgentRunResult, ExecutorError> {
+        self.run_agent_as(request, None).await
+    }
+
+    /// Submit one external agent prompt with an optional authenticated API
+    /// submission principal (`submitted_by`, `spend_cap_micros`) persisted
+    /// atomically on `execution_lifecycle` inside the single admission
+    /// transaction.
+    pub async fn run_agent_as(
+        &self,
+        request: AgentRunRequest,
+        principal: Option<SubmissionPrincipal>,
+    ) -> Result<AgentRunResult, ExecutorError> {
         let _admission = self.enter_admission()?;
         let timeout_ms = request.timeout_ms;
         if timeout_ms.is_some() {
@@ -68,7 +80,12 @@ impl WorkflowExecutor {
             self.attach_stores_to_submit_runner(runner, run_id, &execution_program, None, None);
         let store = &self.execution_lifecycle;
         store
-            .admit_current_execution(run_id, &execution_program, &invocation)
+            .admit_current_execution_with_principal(
+                run_id,
+                &execution_program,
+                &invocation,
+                principal.as_ref(),
+            )
             .map_err(|e| {
                 ExecutorError::DurabilityFailed(format!(
                     "admit checked direct-agent execution {run_id}: {e}"

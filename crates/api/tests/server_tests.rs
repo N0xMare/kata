@@ -30,7 +30,8 @@ fn test_signing_key() -> SigningKey {
 /// Mint an encoded bearer token at `scope`, valid now and non-expiring.
 fn bearer(scope: ApiScope) -> String {
     let issued_at = chrono::Utc::now() - chrono::Duration::hours(1);
-    let token = mint_api_token(&test_signing_key(), scope, "server-test", issued_at, None);
+    let token = mint_api_token(&test_signing_key(), scope, "server-test", issued_at, None)
+        .expect("mint test token");
     format!("Bearer {}", encode_api_token(&token))
 }
 

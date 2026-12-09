@@ -34,14 +34,10 @@ pub(super) enum AdmittingWorkspaceReadiness {
     AdmissionRefused(String),
 }
 
-/// Authenticated submitting principal persisted on `execution_lifecycle` at
-/// execution admission so gateway slice minting can attach an enclosing
-/// `principal:<submitted_by>` spend-cap budget scope.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubmissionPrincipal {
-    pub submitted_by: String,
-    pub spend_cap_micros: Option<u64>,
-}
+/// Authenticated submitting principal persisted atomically on
+/// `execution_lifecycle` at execution admission so gateway slice minting can
+/// attach an enclosing `principal:<submitted_by>` spend-cap budget scope.
+pub use kata_core::operational::ExecutionSubmissionPrincipal as SubmissionPrincipal;
 
 impl WorkflowExecutor {
     /// Submit an already-compiled checked execution program.
@@ -357,27 +353,18 @@ impl WorkflowExecutor {
         // CONVERGES on a re-presented identity rather than short-circuiting, so this
         // path never yields `None`.
         let store = self.execution_lifecycle.clone();
-        let accept =
-            move |id: Ulid, program: &ExecutionProgram, invocation: &ExecutionInvocation| {
-                store
-                    .admit_current_execution(id, program, invocation)
-                    .map_err(|e| {
-                        ExecutorError::DurabilityFailed(format!(
-                            "admit checked execution program and invocation for execution {id}: {e}"
-                        ))
-                    })?;
-                if let Some(ref p) = principal {
-                    store
-                        .db()
-                        .set_execution_submission_principal(id, &p.submitted_by, p.spend_cap_micros)
-                        .map_err(|e| {
-                            ExecutorError::DurabilityFailed(format!(
-                                "record submission principal for execution {id}: {e}"
-                            ))
-                        })?;
-                }
-                Ok(Acceptance::Accepted)
-            };
+        let accept = move |id: Ulid,
+                           program: &ExecutionProgram,
+                           invocation: &ExecutionInvocation| {
+            store
+                .admit_current_execution_with_principal(id, program, invocation, principal.as_ref())
+                .map_err(|e| {
+                    ExecutorError::DurabilityFailed(format!(
+                        "admit checked execution program and invocation for execution {id}: {e}"
+                    ))
+                })?;
+            Ok(Acceptance::Accepted)
+        };
         match self.submit_targeted_as(
             execution_id,
             execution_program,

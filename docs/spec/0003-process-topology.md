@@ -207,7 +207,9 @@ child** (CM1, CM2) is the harness binary's: `kata-node`, from S4 `kata-harness`.
 **Gateway.** One default gateway or a per-`LoginMode` route table (`GatewayRouteTable`,
 configured via `--gateway-url`, `--gateway-url-api-key`, `--gateway-url-oauth`, and
 per-provider overrides `--gateway-url-{claude,chatgpt,google}-oauth` with independent
-control-token and Cloudflare Access header settings), so a deployment can route `api_key`
+control-token and Cloudflare Access header settings, canonical `http`/`https` URL
+normalization, and fail-closed startup refusal on conflicting credentials for the same
+canonical URL), so a deployment can route `api_key`
 traffic to Cloudflare `GatewayDO` while routing subscription OAuth traffic to a residential
 Linux `kata-gateway`. Each gateway is the sole holder of the credentials for its routed
 login modes, so every rotating OAuth refresh token still has exactly one refresher. Each
@@ -279,9 +281,12 @@ stdio and to capsules over tool host protocol 3. The CLI and the SDK keep today'
 API with v2 Ed25519-signed tokens (`kata.v2.api.token`) carrying a 4-tier monotone RBAC
 scope ladder (`Viewer < Submitter < Operator < Admin`) plus optional signed policy
 constraints (`allowed_repos`, `allowed_workflows`, `spend_cap_micros`). Repository and
-workflow allowlists fail closed (`403 Forbidden`) at execution admission; per-principal
-spend caps persist on `execution_lifecycle` (`submitted_by`, `principal_spend_cap_micros`)
-and compose as cross-execution `principal:<submitted_by>` escrow scopes in `gateway_budget_scopes`.
+workflow allowlists fail closed (`403 Forbidden`) at execution admission (`POST /api/v1/executions`,
+`POST /api/v1/ops/run`, and `POST /api/v1/agents/run` against `"api.agent_run"`); per-principal
+spend caps persist atomically in the single admission transaction on `execution_lifecycle`
+(`submitted_by`, `principal_spend_cap_micros`), propagate atomically to `subworkflow(...)`
+and dynamic child executions, and compose as cross-execution `principal:<submitted_by>` escrow
+scopes in `gateway_budget_scopes`.
 Every mutating API request (`POST`/`PUT`/`DELETE`) and every `401`/`403` refusal on
 protected routes appends a bounded (`<= 512` B detail, never logging bearer tokens or
 request bodies) row to `api_audit_log`, readable only with `Admin` scope at `GET /api/v1/audit`.

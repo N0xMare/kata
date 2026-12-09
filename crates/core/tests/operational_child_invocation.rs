@@ -1242,3 +1242,70 @@ fn one_corrupt_parent_does_not_stall_the_abandoned_invoke_settlement() {
         "the corrupt parent's wait is left as it was"
     );
 }
+
+/// Regression test: subworkflow child executions (`invoke_child_execution` and
+/// transitive `dynamic_child`) inherit `(submitted_by, principal_spend_cap_micros)`
+/// atomically from `parent_execution_id` in the same admission transaction so a
+/// capped principal cannot escape its spend cap via `subworkflow(...)`.
+#[test]
+fn child_executions_inherit_parent_submission_principal_and_spend_cap_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = OperationalDb::open(dir.path().join("operational.db")).unwrap();
+    let parent = Ulid::new();
+    let principal = kata_core::operational::ExecutionSubmissionPrincipal {
+        submitted_by: "alice".to_owned(),
+        spend_cap_micros: Some(75_000),
+    };
+    assert!(matches!(
+        db.submit_execution_with_principal(
+            parent,
+            &program(PARENT_PROGRAM),
+            &invocation(),
+            Some(&principal),
+        )
+        .unwrap(),
+        SubmitOutcome::Submitted { .. }
+    ));
+    db.mark_running(parent).unwrap();
+
+    // 1. Direct subworkflow child via `invoke_child_execution`.
+    let child = Ulid::new();
+    assert!(matches!(
+        invoke(&db, parent, Ulid::new(), child),
+        InvokeChildOutcome::Invoked { child_execution_id, .. } if child_execution_id == child
+    ));
+    assert_eq!(
+        db.execution_submission_principal(child).unwrap(),
+        Some(("alice".to_owned(), Some(75_000)))
+    );
+
+    // 2. Transitive grandchild via `dynamic_child` on the child.
+    db.mark_running(child).unwrap();
+    let grandchild = Ulid::new();
+    db.dynamic_child(
+        child,
+        grandchild,
+        &program(CHILD_PROGRAM),
+        &invocation(),
+        b"grandchild-bound-1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execution_submission_principal(grandchild).unwrap(),
+        Some(("alice".to_owned(), Some(75_000)))
+    );
+
+    // 3. Independent read-only SQLite verification of all three lifecycle rows.
+    for exec in [parent, child, grandchild] {
+        let (who, cap): (Option<String>, Option<i64>) = raw(dir.path())
+            .query_row(
+                "SELECT submitted_by, principal_spend_cap_micros
+                   FROM execution_lifecycle WHERE execution_id = ?1",
+                params![exec.to_bytes().as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(who.as_deref(), Some("alice"), "exec {exec}");
+        assert_eq!(cap, Some(75_000), "exec {exec}");
+    }
+}

@@ -1522,6 +1522,78 @@ struct GatewayRouteTable {
     by_mode: std::collections::BTreeMap<&'static str, GatewayEndpoint>,
 }
 
+/// Parse and canonicalize a Model Gateway base URL so `gateway_id` and
+/// endpoint deduplication are invariant under case, trailing slashes, and
+/// default ports (`:80` for `http`, `:443` for `https`).
+///
+/// Refused set (fail-closed):
+/// * Non-`http`/`https` schemes (`ws://`, `ftp://`, `file://`, missing scheme).
+/// * Embedded userinfo (`https://user:pass@host`), query strings (`?k=v`), or
+///   fragments (`#frag`) — never persisted into `gateway_id` or forwarded.
+/// * Missing host, internal whitespace, or trailing empty port (`https://host:`).
+fn canonicalize_gateway_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("gateway URL must not be empty");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        bail!("gateway URL {trimmed:?} must not contain whitespace");
+    }
+    if trimmed.contains('#') {
+        bail!("gateway URL {trimmed:?} must not contain a fragment");
+    }
+    if trimmed.contains('?') {
+        bail!("gateway URL {trimmed:?} must not contain a query string");
+    }
+    let uri: axum::http::Uri = trimmed
+        .parse()
+        .with_context(|| format!("invalid gateway URL {trimmed:?}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| anyhow::anyhow!("gateway URL {trimmed:?} must use http:// or https://"))?
+        .to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        bail!("gateway URL {trimmed:?} must use http:// or https:// scheme, got {scheme:?}");
+    }
+    if uri.query().is_some() {
+        bail!("gateway URL {trimmed:?} must not contain a query string");
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("gateway URL {trimmed:?} must include a host"))?;
+    if authority.as_str().contains('@') {
+        bail!("gateway URL {trimmed:?} must not contain userinfo");
+    }
+    if authority.as_str().ends_with(':') {
+        bail!("gateway URL {trimmed:?} has an empty port");
+    }
+    let host = authority.host().to_ascii_lowercase();
+    if host.is_empty() {
+        bail!("gateway URL {trimmed:?} must include a non-empty host");
+    }
+    let port = match (scheme.as_str(), authority.port_u16()) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        (_, port) => port,
+    };
+    let path = uri.path().trim_end_matches('/');
+    let mut canonical = format!("{scheme}://{host}");
+    if let Some(p) = port {
+        use std::fmt::Write as _;
+        let _ = write!(canonical, ":{p}");
+    }
+    if !path.is_empty() {
+        canonical.push_str(path);
+    }
+    Ok(canonical)
+}
+
+struct RegisteredGatewayEndpoint {
+    endpoint: GatewayEndpoint,
+    control_token: String,
+    cf_access: Option<kata_gateway::CfAccessAuth>,
+    first_route: &'static str,
+}
+
 impl GatewayRouteTable {
     fn from_args(args: &GatewayRouteArgs) -> Result<Self> {
         let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
@@ -1550,33 +1622,52 @@ impl GatewayRouteTable {
             (None, None) => args.gateway_control_token.clone(),
         };
 
-        let mut endpoints_by_key: std::collections::BTreeMap<String, GatewayEndpoint> =
+        let mut endpoints_by_key: std::collections::BTreeMap<String, RegisteredGatewayEndpoint> =
             std::collections::BTreeMap::new();
 
-        let mut make_endpoint = |raw_url: &str,
+        let mut make_endpoint = |route_label: &'static str,
+                                 raw_url: &str,
                                  token: &str,
                                  cf_access: Option<kata_gateway::CfAccessAuth>|
          -> Result<GatewayEndpoint> {
-            let normalized = raw_url.trim().trim_end_matches('/').to_owned();
-            if let Some(existing) = endpoints_by_key.get(&normalized) {
-                return Ok(existing.clone());
+            let canonical = canonicalize_gateway_url(raw_url)
+                .with_context(|| format!("invalid URL for gateway route {route_label}"))?;
+            if let Some(existing) = endpoints_by_key.get(&canonical) {
+                if existing.control_token != token || existing.cf_access != cf_access {
+                    bail!(
+                        "conflicting gateway credentials for canonical URL {canonical}: \
+                         route {route_label} specifies a different control token or Cloudflare \
+                         Access configuration than route {}",
+                        existing.first_route
+                    );
+                }
+                return Ok(existing.endpoint.clone());
             }
             let client = Arc::new(
-                GatewayControlClient::new(&normalized, token.to_owned())
-                    .map_err(|err| anyhow::anyhow!("init gateway client for {normalized}: {err}"))?
-                    .with_optional_cf_access(cf_access),
+                GatewayControlClient::new(&canonical, token.to_owned())
+                    .map_err(|err| anyhow::anyhow!("init gateway client for {canonical}: {err}"))?
+                    .with_optional_cf_access(cf_access.clone()),
             );
             let ep = GatewayEndpoint {
-                gateway_id: normalized.clone(),
-                url: normalized.clone(),
+                gateway_id: canonical.clone(),
+                url: canonical.clone(),
                 client,
             };
-            endpoints_by_key.insert(normalized, ep.clone());
+            endpoints_by_key.insert(
+                canonical,
+                RegisteredGatewayEndpoint {
+                    endpoint: ep.clone(),
+                    control_token: token.to_owned(),
+                    cf_access,
+                    first_route: route_label,
+                },
+            );
             Ok(ep)
         };
 
         let default = match args.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
             Some(url) => Some(make_endpoint(
+                "default (--gateway-url)",
                 url,
                 &args.gateway_control_token,
                 gateway_cf_access.clone(),
@@ -1595,7 +1686,12 @@ impl GatewayRouteTable {
             .as_deref()
             .filter(|u| !u.trim().is_empty())
         {
-            let ep = make_endpoint(url, &args.gateway_control_token, api_key_cf)?;
+            let ep = make_endpoint(
+                "api_key (--gateway-url-api-key)",
+                url,
+                &args.gateway_control_token,
+                api_key_cf,
+            )?;
             by_mode.insert(LoginMode::ApiKey.as_str(), ep);
         }
 
@@ -1608,17 +1704,20 @@ impl GatewayRouteTable {
             .gateway_url_oauth
             .as_deref()
             .filter(|u| !u.trim().is_empty());
-        for (mode, specific) in [
+        for (mode, route_label, specific) in [
             (
                 LoginMode::ClaudeOAuth,
+                "claude_oauth",
                 args.gateway_url_claude_oauth.as_deref(),
             ),
             (
                 LoginMode::ChatGptOAuth,
+                "chat_gpt_oauth",
                 args.gateway_url_chatgpt_oauth.as_deref(),
             ),
             (
                 LoginMode::GoogleOAuth,
+                "google_oauth",
                 args.gateway_url_google_oauth.as_deref(),
             ),
         ] {
@@ -1626,7 +1725,7 @@ impl GatewayRouteTable {
                 .filter(|u| !u.trim().is_empty())
                 .or(oauth_default_url);
             if let Some(url) = chosen {
-                let ep = make_endpoint(url, &oauth_control_token, oauth_cf.clone())?;
+                let ep = make_endpoint(route_label, url, &oauth_control_token, oauth_cf.clone())?;
                 by_mode.insert(mode.as_str(), ep);
             }
         }
@@ -4976,6 +5075,156 @@ mod tests {
     }
 
     #[test]
+    fn gateway_route_table_canonicalizes_urls_rejects_malformed_and_refuses_credential_conflicts() {
+        let serve_args = |extra: &[&str]| -> Result<ServeArgs> {
+            let mut argv = vec!["kata-control", "serve", "--config", "/tmp/test.toml"];
+            argv.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(argv)?;
+            match cli.command {
+                Command::Serve(serve) => Ok(*serve),
+                _ => bail!("expected Serve"),
+            }
+        };
+
+        // 1. URL canonicalization (scheme/host case, default ports, trailing slashes, IPv6).
+        assert_eq!(
+            canonicalize_gateway_url("HTTPS://GW.Example.COM:443///").unwrap(),
+            "https://gw.example.com"
+        );
+        assert_eq!(
+            canonicalize_gateway_url("HTTP://GW.Example.COM:80/").unwrap(),
+            "http://gw.example.com"
+        );
+        assert_eq!(
+            canonicalize_gateway_url("https://GW.Example.COM:8443/prefix/").unwrap(),
+            "https://gw.example.com:8443/prefix"
+        );
+        assert_eq!(
+            canonicalize_gateway_url("http://[::1]:8080/").unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            canonicalize_gateway_url("https://[::1]:443/").unwrap(),
+            "https://[::1]"
+        );
+
+        // 2. Malformed or unsafe URLs are refused fail-closed.
+        for bad in [
+            "ftp://gw.example",
+            "ws://gw.example:8500",
+            "file:///etc/passwd",
+            "gw.example:8500",
+            "https://user:pass@gw.example",
+            "https://user@gw.example",
+            "https://gw.example?foo=bar",
+            "https://gw.example#frag",
+            "https://gw.example:",
+            "https://",
+        ] {
+            assert!(
+                canonicalize_gateway_url(bad).is_err(),
+                "expected invalid gateway URL {bad:?} to be refused"
+            );
+        }
+
+        // 3. Equivalent URLs with identical credentials collapse to one canonical gateway_id.
+        let same_creds = serve_args(&[
+            "--gateway-url",
+            "HTTPS://GW.EXAMPLE:443/",
+            "--gateway-url-api-key",
+            "https://gw.example",
+            "--gateway-control-token",
+            "tok-shared",
+        ])
+        .unwrap();
+        let table = GatewayRouteTable::from_args(&same_creds.gateway)
+            .expect("equivalent URLs with identical credentials deduplicate");
+        assert_eq!(table.unique_endpoints().len(), 1);
+        assert_eq!(
+            table.resolve(LoginMode::ApiKey).unwrap().gateway_id,
+            "https://gw.example"
+        );
+
+        // 4. Conflicting control token on the same canonical URL refuses fail-closed.
+        let conflict_tok = serve_args(&[
+            "--gateway-url",
+            "https://gw.example:443/",
+            "--gateway-url-oauth",
+            "HTTPS://GW.EXAMPLE",
+            "--gateway-control-token",
+            "tok-default-secret",
+            "--gateway-control-token-oauth",
+            "tok-oauth-secret",
+        ])
+        .unwrap();
+        let err = GatewayRouteTable::from_args(&conflict_tok.gateway)
+            .err()
+            .expect("conflicting control tokens on same canonical URL must fail");
+        let err_str = err.to_string();
+        assert!(
+            err_str.contains("conflicting gateway credentials"),
+            "{err_str}"
+        );
+        assert!(
+            !err_str.contains("tok-default-secret"),
+            "must never leak token"
+        );
+        assert!(
+            !err_str.contains("tok-oauth-secret"),
+            "must never leak token"
+        );
+
+        // 5. Conflicting Cloudflare Access settings on the same canonical URL refuses fail-closed.
+        let conflict_cf_oauth = serve_args(&[
+            "--gateway-url",
+            "https://gw.example",
+            "--gateway-url-oauth",
+            "https://gw.example:443/",
+            "--gateway-control-token",
+            "tok-shared",
+            "--gateway-cf-access-client-id",
+            "cf-id.access",
+            "--gateway-cf-access-client-secret",
+            "cf-super-secret",
+            "--gateway-oauth-no-cf-access",
+        ])
+        .unwrap();
+        let err = GatewayRouteTable::from_args(&conflict_cf_oauth.gateway)
+            .err()
+            .expect("conflicting CF Access settings on oauth route must fail");
+        assert!(
+            err.to_string().contains("conflicting gateway credentials"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("cf-super-secret"),
+            "must never leak CF secret"
+        );
+
+        let conflict_cf_api_key = serve_args(&[
+            "--gateway-url",
+            "https://gw.example",
+            "--gateway-url-api-key",
+            "https://gw.example/",
+            "--gateway-control-token",
+            "tok-shared",
+            "--gateway-cf-access-client-id",
+            "cf-id.access",
+            "--gateway-cf-access-client-secret",
+            "cf-super-secret",
+            "--gateway-cf-access-only-default",
+        ])
+        .unwrap();
+        let err = GatewayRouteTable::from_args(&conflict_cf_api_key.gateway)
+            .err()
+            .expect("conflicting CF Access settings on api_key route must fail");
+        assert!(
+            err.to_string().contains("conflicting gateway credentials"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn derive_gateway_budget_scopes_appends_principal_spend_cap_scope() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(OperationalDb::open(dir.path().join("operational.db")).unwrap());
@@ -5000,10 +5249,13 @@ mod tests {
             ),
             invocation_json: br#"{"schema_version":3}"#.to_vec(),
         };
-        db.submit_execution(exec_id, &program_record, &invocation)
+        let alice = kata_core::operational::ExecutionSubmissionPrincipal {
+            submitted_by: "alice".to_owned(),
+            spend_cap_micros: Some(250_000),
+        };
+        db.submit_execution_with_principal(exec_id, &program_record, &invocation, Some(&alice))
             .unwrap();
-        db.set_execution_submission_principal(exec_id, "alice", Some(250_000))
-            .unwrap();
+        db.mark_running(exec_id).unwrap();
 
         let scopes =
             derive_gateway_budget_scopes(&db, exec_id, Ulid::new()).expect("derive scopes");
@@ -5014,6 +5266,27 @@ mod tests {
                     && s.cost_limit_micros == Some(250_000)
             }),
             "expected principal:alice spend-cap scope in {scopes:?}"
+        );
+
+        // Subworkflow child execution must inherit parent's `principal:alice` spend cap.
+        let child_id = Ulid::new();
+        db.dynamic_child(
+            exec_id,
+            child_id,
+            &program_record,
+            &invocation,
+            b"subworkflow-cap-bound",
+        )
+        .unwrap();
+        let child_scopes =
+            derive_gateway_budget_scopes(&db, child_id, Ulid::new()).expect("derive child scopes");
+        assert!(
+            child_scopes.iter().any(|s| {
+                s.scope_id == "principal:alice"
+                    && s.token_limit.is_none()
+                    && s.cost_limit_micros == Some(250_000)
+            }),
+            "child execution must inherit principal:alice spend-cap scope: {child_scopes:?}"
         );
     }
 
@@ -5263,12 +5536,16 @@ mod tests {
                 ),
                 invocation_json: br#"{"schema_version":3}"#.to_vec(),
             };
-            db.submit_execution(exec_id, &prog_rec, &inv).unwrap();
+            let principal_rec =
+                principal.map(
+                    |(who, cap)| kata_core::operational::ExecutionSubmissionPrincipal {
+                        submitted_by: who.to_owned(),
+                        spend_cap_micros: cap,
+                    },
+                );
+            db.submit_execution_with_principal(exec_id, &prog_rec, &inv, principal_rec.as_ref())
+                .unwrap();
             db.mark_running(exec_id).unwrap();
-            if let Some((who, cap)) = principal {
-                db.set_execution_submission_principal(exec_id, who, cap)
-                    .unwrap();
-            }
             let attempt_id = Ulid::new();
             let spec = kata_core::operational::AttemptClaimSpec {
                 stage_id: "s".to_owned(),

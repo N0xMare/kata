@@ -2295,7 +2295,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     },
     // -- the repository transactions ------------------------------------------
     WriterTxn {
-        scope: "operational/repo/executions.rs::OperationalDb::submit_execution",
+        scope: "operational/repo/executions.rs::OperationalDb::submit_execution_with_principal",
         standing: Standing::Cell(Group::SubmitExecution),
     },
     WriterTxn {
@@ -2833,12 +2833,6 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         scope: "operational/audit.rs::OperationalDb::append_api_audit_entry",
         standing: Standing::NoCell(
             "single-statement append-only `INSERT INTO api_audit_log`; no companion write a crash can split",
-        ),
-    },
-    WriterTxn {
-        scope: "operational/repo/executions.rs::OperationalDb::set_execution_submission_principal",
-        standing: Standing::NoCell(
-            "single-statement `UPDATE execution_lifecycle SET submitted_by, principal_spend_cap_micros` recorded before runner dispatch; no companion write a crash can split",
         ),
     },
 ];

@@ -247,20 +247,26 @@ impl OperationalDb {
                 Some(target) => pinned_envelope_with_target(schedule_id, pinned, target)?,
             };
             let payload = schedule_fire_payload(schedule_id, fire_instant);
-            let seq =
-                match submit_execution_in_tx(tx, execution_id, &program, &invocation, &payload)? {
-                    SubmitOutcome::Submitted { seq } => seq,
-                    // The caller mints a fresh execution id per fire, so this is an
-                    // invariant violation, not an idempotent path: refuse rather than
-                    // attach a fresh firing to a pre-existing execution.
-                    SubmitOutcome::AlreadySubmitted => {
-                        return Err(KataError::Validation(format!(
-                            "operational.db fire_schedule presented an already-submitted \
+            let seq = match submit_execution_in_tx(
+                tx,
+                execution_id,
+                &program,
+                &invocation,
+                &payload,
+                None,
+            )? {
+                SubmitOutcome::Submitted { seq } => seq,
+                // The caller mints a fresh execution id per fire, so this is an
+                // invariant violation, not an idempotent path: refuse rather than
+                // attach a fresh firing to a pre-existing execution.
+                SubmitOutcome::AlreadySubmitted => {
+                    return Err(KataError::Validation(format!(
+                        "operational.db fire_schedule presented an already-submitted \
                              execution id {execution_id} for schedule {schedule_id}; a fire must \
                              mint a fresh execution"
-                        )));
-                    }
-                };
+                    )));
+                }
+            };
             Ok(FireOutcome::Fired { seq })
         })
     }

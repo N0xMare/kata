@@ -102,7 +102,8 @@ fn bearer_for(scope: ApiScope, issued_for: &str, constraints: ApiTokenConstraint
         issued_at,
         None,
         constraints,
-    );
+    )
+    .expect("mint token");
     format!("Bearer {}", encode_api_token(&token))
 }
 
@@ -116,7 +117,8 @@ fn forged_bearer() -> String {
         "forger",
         issued_at,
         None,
-    );
+    )
+    .expect("mint forged token");
     format!("Bearer {}", encode_api_token(&token))
 }
 
@@ -659,7 +661,8 @@ async fn allowlist_enforcement_tamper_rejection_principal_persistence_and_durabl
             allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
             spend_cap_micros: Some(2_500_000),
         },
-    );
+    )
+    .expect("mint tampered base token");
     tampered.allowed_workflows = None; // tamper after signing
     let tampered_bearer = format!("Bearer {}", encode_api_token(&tampered));
     let tampered_resp = router
@@ -859,4 +862,195 @@ async fn allowlist_enforcement_tamper_rejection_principal_persistence_and_durabl
     assert_eq!(bob_entries.len(), 1);
     assert_eq!(bob_entries[0].principal, "bob");
     assert_eq!(bob_entries[0].status_code, 403);
+}
+
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn direct_agent_run_enforces_rbac_allowlists_and_persists_principal_atomically() {
+    let stack =
+        common::boot_executor_for_agent_run("default", kata_test_utils::MockAgentBackend::new());
+    let cfg = signed_config();
+    let health = Arc::new(SystemHealth::new());
+    health.report(SubsystemId::Api, SubsystemHealth::Healthy);
+    let state = AppState::with_executor(health, Arc::clone(&stack.executor))
+        .with_runtime_status("agent-rbac-node")
+        .with_repo_name("org/allowed-repo");
+    let router = ApiServer::build(&cfg, state)
+        .expect("server builds")
+        .into_router();
+
+    let body_json = serde_json::json!({
+        "agent": "default",
+        "prompt": "say hello"
+    })
+    .to_string();
+
+    // 1. Viewer cannot call POST /api/v1/agents/run -> 403.
+    let viewer = bearer_for(ApiScope::Viewer, "viewer-1", ApiTokenConstraints::default());
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents/run")
+                .header(http::header::AUTHORIZATION, &viewer)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Submitter restricted to `allowed_workflows = ["ci-gate"]` cannot escape
+    //    into direct agent runs -> 403 Forbidden (fail-closed).
+    let wf_restricted = bearer_for(
+        ApiScope::Submitter,
+        "alice-wf-only",
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/allowed-repo")]),
+            allowed_workflows: Some(vec![SmolStr::new("ci-gate")]),
+            spend_cap_micros: Some(1_000_000),
+        },
+    );
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents/run")
+                .header(http::header::AUTHORIZATION, &wf_restricted)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Submitter with empty `allowed_workflows = []` -> 403 Forbidden.
+    let empty_wf = bearer_for(
+        ApiScope::Submitter,
+        "alice-empty-wf",
+        ApiTokenConstraints {
+            allowed_repos: None,
+            allowed_workflows: Some(Vec::new()),
+            spend_cap_micros: None,
+        },
+    );
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents/run")
+                .header(http::header::AUTHORIZATION, &empty_wf)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Submitter restricted to a different repo -> 403 Forbidden.
+    let bad_repo = bearer_for(
+        ApiScope::Submitter,
+        "bob-bad-repo",
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/other-repo")]),
+            allowed_workflows: None,
+            spend_cap_micros: Some(1_000_000),
+        },
+    );
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents/run")
+                .header(http::header::AUTHORIZATION, &bad_repo)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Submitter explicitly permitting `api.agent_run` + `org/allowed-repo`
+    //    with a spend cap -> 200 OK AND persists `(submitted_by, principal_spend_cap_micros)`
+    //    atomically on `execution_lifecycle` + records `target_id` in `api_audit_log`.
+    let permitted = bearer_for(
+        ApiScope::Submitter,
+        "agent-caller",
+        ApiTokenConstraints {
+            allowed_repos: Some(vec![SmolStr::new("org/allowed-repo")]),
+            allowed_workflows: Some(vec![SmolStr::new("api.agent_run")]),
+            spend_cap_micros: Some(3_500_000),
+        },
+    );
+    let ok_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents/run")
+                .header(http::header::AUTHORIZATION, &permitted)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    let run_id = ulid::Ulid::from_string(ok_json["run_id"].as_str().unwrap()).unwrap();
+
+    // Independent read-only SQLite verification of `execution_lifecycle` + `api_audit_log`.
+    let db_path = stack
+        .db
+        .path()
+        .expect("on-disk operational.db")
+        .to_path_buf();
+    let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (submitted_by, spend_cap): (Option<String>, Option<i64>) = ro
+        .query_row(
+            "SELECT submitted_by, principal_spend_cap_micros
+               FROM execution_lifecycle WHERE execution_id = ?1",
+            [run_id.to_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(submitted_by.as_deref(), Some("agent-caller"));
+    assert_eq!(spend_cap, Some(3_500_000));
+
+    let audit_allow_count: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM api_audit_log
+              WHERE principal = 'agent-caller'
+                AND route_template = '/api/v1/agents/run'
+                AND target_id = ?1
+                AND status_code = 200
+                AND decision = 'allow'",
+            [run_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit_allow_count, 1);
+
+    let audit_deny_count: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM api_audit_log
+              WHERE route_template = '/api/v1/agents/run'
+                AND status_code = 403
+                AND decision = 'deny'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit_deny_count, 4);
 }

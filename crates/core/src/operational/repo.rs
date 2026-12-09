@@ -51,7 +51,9 @@ pub(super) use events::{
     advance_inbox_watermark, dedupe_accepted_event, inbox_watermark, promote_event_slot,
     stored_event_digest,
 };
-pub use executions::{ExecutionPauseOutcome, ExecutionPauseRow, ExecutionResumeOutcome};
+pub use executions::{
+    ExecutionPauseOutcome, ExecutionPauseRow, ExecutionResumeOutcome, ExecutionSubmissionPrincipal,
+};
 pub(super) use executions::{dynamic_child_in_tx, latch_terminal_intent_in_tx, read_lifecycle};
 pub(super) use placement::{normalize_placement, require_placement_for_state};
 pub use transitions::StartOverdue;
