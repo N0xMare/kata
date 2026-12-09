@@ -2930,7 +2930,7 @@ fn prepare_webhook_boot(
     }))
 }
 
-fn lexical_normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
 
     let mut normalized = PathBuf::new();
@@ -2958,7 +2958,7 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn absolutize_and_normalize(path: &Path) -> Result<PathBuf> {
+pub(crate) fn absolutize_and_normalize(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2985,7 +2985,7 @@ fn split_longest_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsStr
     (cur, tail)
 }
 
-fn reject_symlink_ancestors(path: &Path, original: &Path) -> Result<()> {
+pub(crate) fn reject_symlink_ancestors(path: &Path, label: &str, original: &Path) -> Result<()> {
     use std::path::Component;
 
     let abs = if path.is_absolute() {
@@ -2997,7 +2997,7 @@ fn reject_symlink_ancestors(path: &Path, original: &Path) -> Result<()> {
     };
 
     // Walk every existing prefix of the raw path BEFORE collapsing `..` so
-    // `/dir/symlink/..` and `/dir/symlink/webhooks` both fail closed.
+    // `/dir/symlink/..` and `/dir/symlink/sub` both fail closed.
     let check_prefixes = |target: &Path| -> Result<()> {
         let mut cur = PathBuf::new();
         for component in target.components() {
@@ -3013,14 +3013,14 @@ fn reject_symlink_ancestors(path: &Path, original: &Path) -> Result<()> {
                     match std::fs::symlink_metadata(&cur) {
                         Ok(meta) if meta.file_type().is_symlink() => {
                             bail!(
-                                "--webhook-state-dir ({}) must not target or traverse symlink {}",
+                                "{label} ({}) must not target or traverse symlink {}",
                                 original.display(),
                                 cur.display()
                             );
                         }
                         Ok(meta) if !meta.is_dir() => {
                             bail!(
-                                "--webhook-state-dir ({}) has non-directory path component {}",
+                                "{label} ({}) has non-directory path component {}",
                                 original.display(),
                                 cur.display()
                             );
@@ -3030,7 +3030,7 @@ fn reject_symlink_ancestors(path: &Path, original: &Path) -> Result<()> {
                         Err(err) => {
                             return Err(err).with_context(|| {
                                 format!(
-                                    "--webhook-state-dir ({}): inspect {}",
+                                    "{label} ({}): inspect {}",
                                     original.display(),
                                     cur.display()
                                 )
@@ -3097,7 +3097,7 @@ fn resolve_webhook_state_dir(
         }
         None => data_dir.join("webhooks"),
     };
-    reject_symlink_ancestors(&raw_candidate, &raw_candidate)?;
+    reject_symlink_ancestors(&raw_candidate, "--webhook-state-dir", &raw_candidate)?;
     let candidate = absolutize_and_normalize(&raw_candidate)?;
     if same_directory(&candidate, data_dir) {
         bail!(

@@ -333,4 +333,100 @@ fn system_manager_modules_wrap_nixos_modules_and_expose_all_flake_outputs() {
             );
         }
     }
+
+    // Verify `adaptNixosModule` declares `pkgs` in its lambda signature so real
+    // `numtide/system-manager` (`config._module.args.pkgs`) can pass `pkgs` via
+    // `builtins.functionArgs` without requiring `specialArgs`.
+    assert!(
+        sm_lib.contains("pkgs,"),
+        "nix/system-manager/lib.nix must include `pkgs,` in its module lambda signature for config._module.args.pkgs"
+    );
+
+    // Evaluate all 5 systemManagerModules via `lib.evalModules` using ONLY
+    // `config._module.args.pkgs` (no `specialArgs`) when `nix` is available offline.
+    if std::process::Command::new("nix")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let eval_expr = format!(
+            r#"
+let
+  root = {root:?};
+  lock = builtins.fromJSON (builtins.readFile (root + "/flake.lock"));
+  np = lock.nodes.nixpkgs.locked;
+  nixpkgs = builtins.getFlake "github:${{np.owner}}/${{np.repo}}/${{np.rev}}";
+  pkgs = import nixpkgs {{ system = "x86_64-linux"; }};
+  lib = pkgs.lib;
+  dummyPkg = pkgs.runCommand "kata-dummy" {{}} "mkdir -p $out/bin";
+  kataControlModule = import (root + "/nix/system-manager/kata-control.nix") {{ kataDefaultPackage = dummyPkg; }};
+  kataGatewayModule = import (root + "/nix/system-manager/kata-gateway.nix") {{ kataDefaultPackage = dummyPkg; }};
+  kataEffectsModule = import (root + "/nix/system-manager/kata-effects.nix") {{ kataDefaultPackage = dummyPkg; }};
+  kataNodeModule = import (root + "/nix/system-manager/kata-node.nix") {{
+    kataDefaultPackage = dummyPkg;
+    youkiDefaultPackage = dummyPkg;
+    firecrackerDefaultPackage = dummyPkg;
+    firecrackerKernelDefaultPackage = dummyPkg;
+    nodeEnvDefaultPackage = dummyPkg;
+  }};
+  kataServerModule = import (root + "/nix/system-manager/kata-server.nix") {{
+    inherit kataControlModule kataGatewayModule kataEffectsModule kataNodeModule;
+  }};
+  smStub = {{ lib, ... }}: {{
+    options = {{
+      systemd.services = lib.mkOption {{ type = lib.types.attrsOf lib.types.anything; default = {{}}; }};
+      environment.etc = lib.mkOption {{ type = lib.types.attrsOf lib.types.anything; default = {{}}; }};
+      environment.systemPackages = lib.mkOption {{ type = lib.types.listOf lib.types.anything; default = []; }};
+    }};
+    config._module.args.pkgs = pkgs;
+  }};
+  res = (lib.evalModules {{
+    modules = [
+      smStub
+      kataServerModule
+      {{
+        services.kata.server.enable = true;
+        services.kata.gateway.enable = true;
+        services.kata.effects.enable = true;
+        services.kata.control.webhooks = {{
+          enable = true;
+          secretFile = "/etc/kata/webhook.secret";
+        }};
+      }}
+    ];
+  }}).config;
+in {{
+  services = builtins.attrNames res.systemd.services;
+  etc = builtins.attrNames res.environment.etc;
+  effectsExec = res.systemd.services.kata-effects.serviceConfig.ExecStart;
+  nodeExec = res.systemd.services.kata-node.serviceConfig.ExecStart;
+  hasGithubApiBase = builtins.any (e: e == "KATA_GITHUB_API_BASE=https://api.github.com") res.systemd.services.kata-control.serviceConfig.Environment;
+}}
+"#,
+            root = root.to_str().unwrap()
+        );
+        let out = std::process::Command::new("nix")
+            .args([
+                "eval",
+                "--offline",
+                "--impure",
+                "--json",
+                "--expr",
+                &eval_expr,
+            ])
+            .output()
+            .expect("run nix eval for systemManagerModules");
+        assert!(
+            out.status.success(),
+            "nix eval of systemManagerModules via config._module.args.pkgs failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse nix eval JSON");
+        assert_eq!(
+            parsed["services"],
+            serde_json::json!(["kata-control", "kata-effects", "kata-gateway", "kata-node"])
+        );
+        assert_eq!(parsed["hasGithubApiBase"], serde_json::json!(true));
+    }
 }

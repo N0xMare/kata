@@ -21,6 +21,7 @@
     {
       config,
       lib,
+      pkgs,
       ...
     }@args:
     let

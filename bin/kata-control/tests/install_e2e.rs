@@ -1,17 +1,9 @@
 //! Spawned-CLI end-to-end tests for `kata-control install` (ADR 0003 §10 Stage R).
 //!
 //! Verifies every invariant from outside kata (filesystem metadata, octal modes,
-//! raw file bytes, `parse_kata_config`, fake `systemctl` invocation trace, and
-//! `systemd-analyze verify` when present on the host):
-//! - Fresh `--mode user --no-systemctl` install (binaries, `provider-src/toolhost/*`,
-//!   `0700` dirs, `0600` env files, Ed25519 identity, hardened units).
-//! - Idempotent re-install preserving identity/env/config/slots bytes 100% while
-//!   atomically refreshing binaries and units.
-//! - `--dry-run` (text and `--json`) creating zero files or directories.
-//! - Fail-closed refusals (missing binary, symlinked target dirs/files, loose
-//!   `0755` pre-existing identity dir, loose `0644` env file, invalid
-//!   `--gateway-url`, invalid `--worker-slots`).
-//! - `--mode system` hardened unit rendering and `systemctl` ordering trace.
+//! raw file bytes, `parse_kata_config`, fake `systemctl` invocation trace,
+//! `provider.env` + by-hash provider provisioning, static-ELF guest enforcement,
+//! and `systemd-analyze verify` when present on the host).
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +17,13 @@ fn control_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kata-control"))
 }
 
+fn bash_path() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("bash"))
+        .find(|p| p.is_file())
+        .expect("bash on PATH")
+}
+
 fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
         .unwrap_or_else(|e| panic!("lstat {}: {e}", path.display()))
@@ -33,39 +32,96 @@ fn mode_of(path: &Path) -> u32 {
         & 0o7777
 }
 
-fn write_mock_executable(path: &Path, content: &str) {
+fn write_mock_executable_bytes(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
-    std::fs::write(path, content).unwrap();
+    std::fs::write(path, bytes).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Populate a complete mock `--source-dir` containing host binaries and
-/// `provider-src/toolhost/{kata-toolhost,kata-harness,kata-vm-init}`.
+fn write_mock_executable(path: &Path, content: &str) {
+    write_mock_executable_bytes(path, content.as_bytes());
+}
+
+/// Build a valid static ELF64 binary (1 `PT_LOAD` program header, zero `PT_INTERP`)
+/// carrying `marker` bytes in its payload so byte-preservation and refresh tests
+/// can distinguish versions.
+fn static_elf64_with_marker(marker: &str) -> Vec<u8> {
+    let mut buf = vec![0u8; 64 + 56];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+    buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf.extend_from_slice(marker.as_bytes());
+    buf
+}
+
+/// Find a tiny dynamically-linked system ELF (e.g. `/bin/true` or `/usr/bin/env`)
+/// for fast dynamic-ELF refusal tests, falling back to `kata-control`.
+fn real_dynamic_elf() -> PathBuf {
+    for candidate in ["/bin/true", "/usr/bin/true", "/usr/bin/env"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    control_bin()
+}
+
+/// Populate a complete mock `--source-dir` containing host binaries (with a mock
+/// `kata-worker` enforcing the `sandbox install-external-provider --name youki`
+/// exact 2-file `toolhost/` contract), required OCI provider binaries, and valid
+/// static-ELF64 guest binaries under `provider-src/toolhost/`.
 fn create_mock_source_dir(root: &Path, tag: &str) -> PathBuf {
     let src = root.join("src");
     std::fs::create_dir_all(src.join("provider-src/toolhost")).unwrap();
+    let bash = bash_path();
+
     for bin in [
         "kata",
         "kata-control",
         "kata-effects",
-        "kata-worker",
         "kata-gateway",
         "kata-provider-firecracker",
     ] {
-        write_mock_executable(&src.join(bin), &format!("#!/bin/sh\n# {tag}:{bin}\n"));
+        write_mock_executable(
+            &src.join(bin),
+            &format!("#!{}\n# {tag}:{bin}\n", bash.display()),
+        );
     }
+
+    let worker_script = format!(
+        "#!{}\n\
+         # {tag}:kata-worker\n\
+         if [[ \"${{1:-}}\" == \"sandbox\" && \"${{2:-}}\" == \"install-external-provider\" ]]; then\n\
+           stage=\"${{!#}}\"\n\
+           [[ -x \"$stage/kata-provider-youki\" && -x \"$stage/kata-oci-hook\" ]] || exit 3\n\
+           [[ -x \"$stage/toolhost/kata-toolhost\" && -x \"$stage/toolhost/kata-harness\" ]] || exit 4\n\
+           [[ ! -e \"$stage/toolhost/kata-vm-init\" ]] || exit 5\n\
+           mkdir -p \"$KATA_EXTERNAL_PROVIDER_STORE/mock-entry\"\n\
+           cp -R \"$stage/.\" \"$KATA_EXTERNAL_PROVIDER_STORE/mock-entry/\"\n\
+           printf 'export KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=store:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+        bash.display()
+    );
+    write_mock_executable(&src.join("kata-worker"), &worker_script);
+
     for bin in ["kata-provider-youki", "kata-oci-hook"] {
         write_mock_executable(
             &src.join("provider-src").join(bin),
-            &format!("#!/bin/sh\n# {tag}:provider:{bin}\n"),
+            &format!("#!{}\n# {tag}:provider:{bin}\n", bash.display()),
         );
     }
     for guest in ["kata-toolhost", "kata-harness", "kata-vm-init"] {
-        write_mock_executable(
+        write_mock_executable_bytes(
             &src.join("provider-src/toolhost").join(guest),
-            &format!("#!/bin/sh\n# {tag}:guest:{guest}\n"),
+            &static_elf64_with_marker(&format!("{tag}:guest:{guest}")),
         );
     }
     src
@@ -139,6 +195,8 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
     let cfg_dir = tmp.path().join("config");
     let data_dir = tmp.path().join("data");
     let units_dir = tmp.path().join("systemd");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
 
     let out = run_install(&[
         "--mode",
@@ -149,6 +207,8 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
         "https://gw.example.com",
         "--worker-slots",
         "4",
+        "--repo",
+        repo_dir.to_str().unwrap(),
         "--source-dir",
         src.to_str().unwrap(),
         "--bin-dir",
@@ -162,7 +222,7 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
     ]);
     assert_ok(&out);
 
-    // 1. Every staged binary exists as a regular non-symlink 0755 file with exact bytes.
+    // 1. Every staged binary exists as a regular non-symlink 0755 file.
     for bin in [
         "kata",
         "kata-control",
@@ -197,10 +257,12 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
         );
     }
 
-    // 2. Owner-only 0700 on config, data, state, identity, and runtime directories.
+    // 2. Owner-only 0700 on config, data, state, identity, provider-src, and runtime directories.
     for dir in [
         cfg_dir.clone(),
         data_dir.clone(),
+        data_dir.join("provider-src"),
+        data_dir.join("provider-src/toolhost"),
         data_dir.join("run"),
         data_dir.join("control"),
         data_dir.join("control/data"),
@@ -233,9 +295,8 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
     let key_path = ident.join("control.ed25519.key");
     let pub_path = ident.join("control.ed25519.pub");
     assert_eq!(mode_of(&key_path), 0o600);
-    let key_hex = std::fs::read_to_string(&key_path).unwrap();
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap().trim().len(), 64);
     let pub_hex = std::fs::read_to_string(&pub_path).unwrap();
-    assert_eq!(key_hex.trim().len(), 64);
     assert_eq!(pub_hex.trim().len(), 64);
     assert_eq!(
         std::fs::read_to_string(data_dir.join("worker/control.ed25519.pub")).unwrap(),
@@ -250,7 +311,26 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
         .unwrap_or_else(|e| panic!("generated kata.toml failed parse: {e}"));
     assert_eq!(parsed.api.bind, "127.0.0.1:8400");
 
-    // 5. Env files are 0600, tokens match across co-located services, worker.env is secret-free.
+    // 5. Provider provisioned into worker/providers + 0600 worker/provider.env written.
+    let provider_env = data_dir.join("worker/provider.env");
+    assert_eq!(mode_of(&provider_env), 0o600);
+    assert_eq!(
+        env_value(&provider_env, "KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS").as_deref(),
+        Some("store:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert!(
+        data_dir
+            .join("worker/providers/mock-entry/toolhost/kata-harness")
+            .is_file()
+    );
+    assert!(
+        !data_dir
+            .join("worker/providers/mock-entry/toolhost/kata-vm-init")
+            .exists(),
+        "youki provider entry toolhost/ must contain exact 2-file set without kata-vm-init"
+    );
+
+    // 6. Env files are 0600, tokens match across services, --repo wired, worker.env secret-free.
     for env_name in ["control.env", "worker.env", "effects.env", "gateway.env"] {
         assert_eq!(mode_of(&cfg_dir.join(env_name)), 0o600, "{env_name} mode");
     }
@@ -265,21 +345,16 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
     assert_eq!(gw_ctrl, gw_gw);
 
     assert_eq!(
+        env_value(&cfg_dir.join("effects.env"), "KATA_EFFECTS_REPO").as_deref(),
+        Some(repo_dir.to_str().unwrap())
+    );
+    assert_eq!(
         env_value(&cfg_dir.join("worker.env"), "KATA_NODE_SLOTS").as_deref(),
         Some("4")
     );
     assert_eq!(
         env_value(&cfg_dir.join("worker.env"), "KATA_GATEWAY_URL").as_deref(),
         Some("https://gw.example.com")
-    );
-    assert_eq!(
-        env_value(&cfg_dir.join("worker.env"), "KATA_FIRECRACKER_HARNESS_BIN").as_deref(),
-        Some(
-            data_dir
-                .join("provider-src/toolhost/kata-harness")
-                .to_str()
-                .unwrap()
-        )
     );
     let worker_env_raw = std::fs::read_to_string(cfg_dir.join("worker.env")).unwrap();
     for forbidden in [
@@ -293,7 +368,7 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
         );
     }
 
-    // 6. Hardened systemd unit contents and ordering.
+    // 7. Hardened systemd unit contents, quoted directives, and ordering.
     let unit_names = [
         "kata-capsules.slice",
         "kata-effects.service",
@@ -328,42 +403,25 @@ fn install_user_mode_fresh_stages_binaries_permissions_identity_and_hardened_uni
         }
     }
 
-    let control_unit = std::fs::read_to_string(units_dir.join("kata-control.service")).unwrap();
+    let effects_unit = std::fs::read_to_string(units_dir.join("kata-effects.service")).unwrap();
     assert!(
-        control_unit.contains("After=basic.target kata-effects.service kata-gateway.service"),
-        "{control_unit}"
-    );
-    assert!(
-        control_unit.contains("Wants=kata-effects.service kata-gateway.service"),
-        "{control_unit}"
-    );
-    assert!(
-        control_unit.contains("Environment=KATA_GATEWAY_URL=https://gw.example.com"),
-        "{control_unit}"
+        effects_unit.contains(&format!("\"{}\"", repo_dir.display())),
+        "kata-effects.service ReadWritePaths must include --repo:\n{effects_unit}"
     );
 
+    let control_unit = std::fs::read_to_string(units_dir.join("kata-control.service")).unwrap();
+    assert!(control_unit.contains("After=basic.target kata-effects.service kata-gateway.service"));
+    assert!(control_unit.contains("Wants=kata-effects.service kata-gateway.service"));
+    assert!(control_unit.contains("Environment=\"KATA_GATEWAY_URL=https://gw.example.com\""));
+
     let worker_unit = std::fs::read_to_string(units_dir.join("kata-worker.service")).unwrap();
-    assert!(
-        worker_unit.contains("After=basic.target kata-control.service"),
-        "{worker_unit}"
-    );
-    assert!(
-        worker_unit.contains("Wants=kata-control.service"),
-        "{worker_unit}"
-    );
-    assert!(
-        worker_unit.contains(&format!(
-            "Environment=KATA_FIRECRACKER_HARNESS_BIN={}",
-            data_dir
-                .join("provider-src/toolhost/kata-harness")
-                .display()
-        )),
-        "{worker_unit}"
-    );
-    assert!(
-        worker_unit.contains("Environment=KATA_GATEWAY_URL=https://gw.example.com"),
-        "{worker_unit}"
-    );
+    assert!(worker_unit.contains("After=basic.target kata-control.service"));
+    assert!(worker_unit.contains("Wants=kata-control.service"));
+    assert!(worker_unit.contains(&format!(
+        "Environment=\"KATA_FIRECRACKER_HARNESS_BIN={}\"",
+        data_dir.join("provider-src/toolhost/kata-harness").display()
+    )));
+    assert!(worker_unit.contains("Environment=\"KATA_GATEWAY_URL=https://gw.example.com\""));
     assert!(worker_unit.contains("Slice=kata-capsules.slice"));
     assert!(worker_unit.contains("Delegate=cpu io memory pids"));
     assert!(worker_unit.contains("KillSignal=SIGKILL"));
@@ -419,7 +477,6 @@ fn install_idempotent_rerun_preserves_identity_env_config_and_slots_while_refres
     );
     append(cfg_dir.join("worker.env"), "# keep-worker-comment");
 
-    // Snapshot raw bytes of every preserved file BEFORE re-install.
     let preserved_paths = [
         data_dir.join("control/identity/IDENTITY_FORMAT"),
         data_dir.join("control/identity/control.ed25519.key"),
@@ -462,10 +519,10 @@ fn install_idempotent_rerun_preserves_identity_env_config_and_slots_while_refres
             .unwrap()
             .contains("# v2:kata-control")
     );
+    let harness_bytes = std::fs::read(data_dir.join("provider-src/toolhost/kata-harness")).unwrap();
     assert!(
-        std::fs::read_to_string(data_dir.join("provider-src/toolhost/kata-harness"))
-            .unwrap()
-            .contains("# v2:guest:kata-harness")
+        harness_bytes.ends_with(b"v2:guest:kata-harness"),
+        "kata-harness was not refreshed to v2"
     );
     let refreshed_unit = std::fs::read_to_string(units_dir.join("kata-control.service")).unwrap();
     assert!(!refreshed_unit.contains("# stale-unit"));
@@ -513,21 +570,16 @@ fn install_dry_run_prints_plan_and_touches_zero_files_or_dirs() {
         units_dir.to_str().unwrap(),
     ];
 
-    // 1. Human-readable dry-run plan.
     let text_out = run_install(&common);
     assert_ok(&text_out);
     let stdout = String::from_utf8_lossy(&text_out.stdout);
     assert!(stdout.contains("dry-run"), "{stdout}");
     assert!(stdout.contains("kata-control.service"), "{stdout}");
     assert!(stdout.contains("kata-gateway.service"), "{stdout}");
+    assert!(stdout.contains("provider.env"), "{stdout}");
     assert!(stdout.contains("systemctl --user restart"), "{stdout}");
-    assert!(
-        !target_root.exists(),
-        "--dry-run (text) must create ZERO files or dirs, found {}",
-        target_root.display()
-    );
+    assert!(!target_root.exists());
 
-    // 2. JSON dry-run plan.
     let mut json_args = common.to_vec();
     json_args.push("--json");
     let json_out = run_install(&json_args);
@@ -550,6 +602,8 @@ fn install_dry_run_prints_plan_and_touches_zero_files_or_dirs() {
         "kata-worker",
         "kata-effects",
         "kata-gateway",
+        "provider-src/kata-provider-youki",
+        "provider-src/kata-oci-hook",
         "provider-src/toolhost/kata-toolhost",
         "provider-src/toolhost/kata-harness",
         "provider-src/toolhost/kata-vm-init",
@@ -559,71 +613,59 @@ fn install_dry_run_prints_plan_and_touches_zero_files_or_dirs() {
             "JSON dry-run plan missing `{expected}`: {bin_names:?}"
         );
     }
-    assert!(
-        !target_root.exists(),
-        "--dry-run (--json) must create ZERO files or dirs"
-    );
+    assert!(!target_root.exists());
 }
 
 #[test]
-fn install_refuses_missing_binaries_symlinks_loose_identity_dir_and_invalid_gateway_url() {
+fn install_refuses_missing_binaries_symlinks_loose_dirs_and_invalid_gateway_url() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
-    // 1. Missing required host binary names exact missing binary and writes nothing.
-    {
-        let sub = tmp.path().join("missing-host");
+    // 1. Missing required host/guest/provider binaries fail closed naming the exact binary.
+    for (label, rel_path, extra_flag) in [
+        ("kata-worker", "kata-worker", None),
+        ("kata-harness", "provider-src/toolhost/kata-harness", None),
+        (
+            "kata-provider-youki",
+            "provider-src/kata-provider-youki",
+            None,
+        ),
+        ("kata-oci-hook", "provider-src/kata-oci-hook", None),
+        ("kata-gateway", "kata-gateway", Some("--with-gateway")),
+    ] {
+        let sub = tmp.path().join(format!("missing-{label}"));
         let src = create_mock_source_dir(&sub, "v1");
-        std::fs::remove_file(src.join("kata-worker")).unwrap();
+        std::fs::remove_file(src.join(rel_path)).unwrap();
         let out_root = sub.join("out");
-        let out = run_install(&[
+        let b = out_root.join("bin");
+        let c = out_root.join("cfg");
+        let d = out_root.join("data");
+        let u = out_root.join("units");
+        let mut args = vec![
             "--mode",
             "user",
             "--no-systemctl",
             "--source-dir",
             src.to_str().unwrap(),
             "--bin-dir",
-            out_root.join("bin").to_str().unwrap(),
+            b.to_str().unwrap(),
             "--config-dir",
-            out_root.join("cfg").to_str().unwrap(),
+            c.to_str().unwrap(),
             "--data-dir",
-            out_root.join("data").to_str().unwrap(),
+            d.to_str().unwrap(),
             "--systemd-dir",
-            out_root.join("units").to_str().unwrap(),
-        ]);
-        assert!(!out.status.success());
+            u.to_str().unwrap(),
+        ];
+        if let Some(flag) = extra_flag {
+            args.push(flag);
+        }
+        let out = run_install(&args);
+        assert!(!out.status.success(), "missing `{label}` was accepted");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("kata-worker"), "{stderr}");
+        assert!(stderr.contains(label), "{stderr}");
         assert!(!out_root.exists());
     }
 
-    // 2. Missing required guest binary (`kata-harness`) fails closed naming exact binary.
-    {
-        let sub = tmp.path().join("missing-harness");
-        let src = create_mock_source_dir(&sub, "v1");
-        std::fs::remove_file(src.join("provider-src/toolhost/kata-harness")).unwrap();
-        let out_root = sub.join("out");
-        let out = run_install(&[
-            "--mode",
-            "user",
-            "--no-systemctl",
-            "--source-dir",
-            src.to_str().unwrap(),
-            "--bin-dir",
-            out_root.join("bin").to_str().unwrap(),
-            "--config-dir",
-            out_root.join("cfg").to_str().unwrap(),
-            "--data-dir",
-            out_root.join("data").to_str().unwrap(),
-            "--systemd-dir",
-            out_root.join("units").to_str().unwrap(),
-        ]);
-        assert!(!out.status.success());
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("kata-harness"), "{stderr}");
-        assert!(!out_root.exists());
-    }
-
-    // 3. Symlinked --config-dir and symlinked --systemd-dir refused fail-closed.
+    // 2. Symlinked --config-dir, --systemd-dir, and target binary refused fail-closed.
     {
         let sub = tmp.path().join("symlinks");
         let src = create_mock_source_dir(&sub, "v1");
@@ -654,11 +696,7 @@ fn install_refuses_missing_binaries_symlinks_loose_identity_dir_and_invalid_gate
             sub.join("u1").to_str().unwrap(),
         ]);
         assert!(!out_cfg.status.success());
-        assert!(
-            String::from_utf8_lossy(&out_cfg.stderr).contains("symlink"),
-            "{}",
-            String::from_utf8_lossy(&out_cfg.stderr)
-        );
+        assert!(String::from_utf8_lossy(&out_cfg.stderr).contains("symlink"));
         assert!(std::fs::read_dir(&real_cfg).unwrap().next().is_none());
 
         let out_units = run_install(&[
@@ -677,17 +715,34 @@ fn install_refuses_missing_binaries_symlinks_loose_identity_dir_and_invalid_gate
             sym_units.to_str().unwrap(),
         ]);
         assert!(!out_units.status.success());
-        assert!(
-            String::from_utf8_lossy(&out_units.stderr).contains("symlink"),
-            "{}",
-            String::from_utf8_lossy(&out_units.stderr)
-        );
+        assert!(String::from_utf8_lossy(&out_units.stderr).contains("symlink"));
         assert!(std::fs::read_dir(&real_units).unwrap().next().is_none());
+
+        let bin_dir = sub.join("b3");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink(src.join("kata-control"), bin_dir.join("kata-control")).unwrap();
+        let out_sym_bin = run_install(&[
+            "--mode",
+            "user",
+            "--no-systemctl",
+            "--source-dir",
+            src.to_str().unwrap(),
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            sub.join("c3").to_str().unwrap(),
+            "--data-dir",
+            sub.join("d3").to_str().unwrap(),
+            "--systemd-dir",
+            sub.join("u3").to_str().unwrap(),
+        ]);
+        assert!(!out_sym_bin.status.success());
+        assert!(String::from_utf8_lossy(&out_sym_bin.stderr).contains("symlink"));
     }
 
-    // 4. Loose 0755 pre-existing identity directory refused without silently chmodding it.
+    // 3. Loose 0755 pre-existing identity dir, loose 0644 control.env, and loose 0644 provider.env refused.
     {
-        let sub = tmp.path().join("loose-identity");
+        let sub = tmp.path().join("loose-perms");
         let src = create_mock_source_dir(&sub, "v1");
         let data_dir = sub.join("data");
         let ctrl_dir = data_dir.join("control");
@@ -716,108 +771,55 @@ fn install_refuses_missing_binaries_symlinks_loose_identity_dir_and_invalid_gate
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("0755") && stderr.contains("0700"),
-            "expected mode refusal naming 0755 and 0700, got:\n{stderr}"
+            "{stderr}"
         );
-        assert_eq!(
-            mode_of(&ident_dir),
-            0o755,
-            "refused install must not silently weaken or mutate identity dir mode"
-        );
-    }
+        assert_eq!(mode_of(&ident_dir), 0o755);
 
-    // 4b. Loose 0644 pre-existing env file, symlinked target binary, and missing kata-gateway
-    //     when --with-gateway is set are all refused fail-closed.
-    {
-        let sub = tmp.path().join("loose-env-and-symbin");
-        let src = create_mock_source_dir(&sub, "v1");
-        let cfg = sub.join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let loose_env = cfg.join("control.env");
-        std::fs::write(&loose_env, "KATA_CONTENT_PLANE_TOKEN=abc\n").unwrap();
-        std::fs::set_permissions(&loose_env, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Fix identity dir, plant loose 0644 provider.env -> refused.
+        std::fs::set_permissions(&ident_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worker_dir = data_dir.join("worker");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::set_permissions(&worker_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let loose_prov = worker_dir.join("provider.env");
+        std::fs::write(&loose_prov, "KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=x\n").unwrap();
+        std::fs::set_permissions(&loose_prov, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let out_env = run_install(&[
+        let out_prov = run_install(&[
             "--mode",
             "user",
             "--no-systemctl",
             "--source-dir",
             src.to_str().unwrap(),
             "--bin-dir",
-            sub.join("b1").to_str().unwrap(),
+            sub.join("bin").to_str().unwrap(),
             "--config-dir",
-            cfg.to_str().unwrap(),
+            sub.join("cfg").to_str().unwrap(),
             "--data-dir",
-            sub.join("d1").to_str().unwrap(),
+            data_dir.to_str().unwrap(),
             "--systemd-dir",
-            sub.join("u1").to_str().unwrap(),
+            sub.join("units").to_str().unwrap(),
         ]);
-        assert!(!out_env.status.success());
-        let stderr = String::from_utf8_lossy(&out_env.stderr);
+        assert!(!out_prov.status.success());
+        let stderr = String::from_utf8_lossy(&out_prov.stderr);
         assert!(
             stderr.contains("0644") && stderr.contains("0600"),
             "{stderr}"
         );
-
-        let bin_dir = sub.join("b2");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        std::os::unix::fs::symlink(src.join("kata-control"), bin_dir.join("kata-control")).unwrap();
-        let out_sym = run_install(&[
-            "--mode",
-            "user",
-            "--no-systemctl",
-            "--source-dir",
-            src.to_str().unwrap(),
-            "--bin-dir",
-            bin_dir.to_str().unwrap(),
-            "--config-dir",
-            sub.join("c2").to_str().unwrap(),
-            "--data-dir",
-            sub.join("d2").to_str().unwrap(),
-            "--systemd-dir",
-            sub.join("u2").to_str().unwrap(),
-        ]);
-        assert!(!out_sym.status.success());
-        assert!(
-            String::from_utf8_lossy(&out_sym.stderr).contains("symlink"),
-            "{}",
-            String::from_utf8_lossy(&out_sym.stderr)
-        );
-
-        std::fs::remove_file(src.join("kata-gateway")).unwrap();
-        let out_gw = run_install(&[
-            "--mode",
-            "user",
-            "--no-systemctl",
-            "--with-gateway",
-            "--source-dir",
-            src.to_str().unwrap(),
-            "--bin-dir",
-            sub.join("b3").to_str().unwrap(),
-            "--config-dir",
-            sub.join("c3").to_str().unwrap(),
-            "--data-dir",
-            sub.join("d3").to_str().unwrap(),
-            "--systemd-dir",
-            sub.join("u3").to_str().unwrap(),
-        ]);
-        assert!(!out_gw.status.success());
-        assert!(
-            String::from_utf8_lossy(&out_gw.stderr).contains("kata-gateway"),
-            "{}",
-            String::from_utf8_lossy(&out_gw.stderr)
-        );
     }
 
-    // 5. Invalid --gateway-url and --worker-slots 0 refused before creating any target dir.
+    // 4. Invalid --gateway-url and --worker-slots 0 refused before creating any target dir.
     {
         let sub = tmp.path().join("bad-args");
         let src = create_mock_source_dir(&sub, "v1");
         for bad_url in [
             "not-a-url",
             "ftp://gw.example.com",
+            "http://a:b:80",
             "https://user:pass@gw.example.com",
             "https://gw.example.com:0",
+            "https://gw.example.com/a\"b",
+            "https://gw.example.com/a\\b",
+            "https://gw.example.com/%h",
             "https://gw.example.com\nEVIL=1",
         ] {
             let out_root = sub.join("out-url");
@@ -870,11 +872,156 @@ fn install_refuses_missing_binaries_symlinks_loose_identity_dir_and_invalid_gate
 }
 
 #[test]
+fn install_refuses_dynamic_guest_elf_path_injection_and_unnormalized_loose_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Dynamically-linked ELF at provider-src/toolhost/kata-harness is refused.
+    {
+        let sub = tmp.path().join("dyn-elf");
+        let src = create_mock_source_dir(&sub, "v1");
+        std::fs::copy(
+            real_dynamic_elf(),
+            src.join("provider-src/toolhost/kata-harness"),
+        )
+        .unwrap();
+        let out_root = sub.join("out");
+        let out = run_install(&[
+            "--mode",
+            "user",
+            "--no-systemctl",
+            "--source-dir",
+            src.to_str().unwrap(),
+            "--bin-dir",
+            out_root.join("bin").to_str().unwrap(),
+            "--config-dir",
+            out_root.join("cfg").to_str().unwrap(),
+            "--data-dir",
+            out_root.join("data").to_str().unwrap(),
+            "--systemd-dir",
+            out_root.join("units").to_str().unwrap(),
+        ]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("PT_INTERP") && stderr.contains("dynamically linked"),
+            "expected dynamic ELF PT_INTERP refusal, got:\n{stderr}"
+        );
+        assert!(!out_root.exists());
+    }
+
+    // 2. Missing provider-src/toolhost/kata-harness must NOT fall back to flat source_dir/kata-harness.
+    {
+        let sub = tmp.path().join("no-flat-fallback");
+        let src = create_mock_source_dir(&sub, "v1");
+        std::fs::remove_file(src.join("provider-src/toolhost/kata-harness")).unwrap();
+        write_mock_executable_bytes(
+            &src.join("kata-harness"),
+            &static_elf64_with_marker("flat-trap"),
+        );
+        let out_root = sub.join("out");
+        let out = run_install(&[
+            "--mode",
+            "user",
+            "--no-systemctl",
+            "--source-dir",
+            src.to_str().unwrap(),
+            "--bin-dir",
+            out_root.join("bin").to_str().unwrap(),
+            "--config-dir",
+            out_root.join("cfg").to_str().unwrap(),
+            "--data-dir",
+            out_root.join("data").to_str().unwrap(),
+            "--systemd-dir",
+            out_root.join("units").to_str().unwrap(),
+        ]);
+        assert!(!out.status.success());
+        assert!(!out_root.exists());
+    }
+
+    // 3. Systemd directive / argument injection characters in path args refused.
+    {
+        let sub = tmp.path().join("injection");
+        let src = create_mock_source_dir(&sub, "v1");
+        for bad_dir in [
+            sub.join("with space"),
+            sub.join("with\"quote"),
+            sub.join("with\\slash"),
+            sub.join("with;semi"),
+            sub.join("with$var"),
+            sub.join("with%spec"),
+        ] {
+            let out = run_install(&[
+                "--mode",
+                "user",
+                "--no-systemctl",
+                "--source-dir",
+                src.to_str().unwrap(),
+                "--bin-dir",
+                sub.join("bin").to_str().unwrap(),
+                "--config-dir",
+                sub.join("cfg").to_str().unwrap(),
+                "--data-dir",
+                bad_dir.to_str().unwrap(),
+                "--systemd-dir",
+                sub.join("units").to_str().unwrap(),
+            ]);
+            assert!(
+                !out.status.success(),
+                "unsafe path `{}` was accepted",
+                bad_dir.display()
+            );
+        }
+    }
+
+    // 4. Unnormalized path collapsing onto a pre-existing loose 0755 dir refused (live & --dry-run).
+    {
+        let sub = tmp.path().join("unnorm-loose");
+        let src = create_mock_source_dir(&sub, "v1");
+        let loose = sub.join("loose-data");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sneaky = loose.join("ghost").join("..");
+        let bin_p = sub.join("bin");
+        let cfg_p = sub.join("cfg");
+        let units_p = sub.join("units");
+
+        for extra in [&["--dry-run"][..], &[][..]] {
+            let mut args = vec![
+                "--mode",
+                "user",
+                "--no-systemctl",
+                "--source-dir",
+                src.to_str().unwrap(),
+                "--bin-dir",
+                bin_p.to_str().unwrap(),
+                "--config-dir",
+                cfg_p.to_str().unwrap(),
+                "--data-dir",
+                sneaky.to_str().unwrap(),
+                "--systemd-dir",
+                units_p.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            let out = run_install(&args);
+            assert!(
+                !out.status.success(),
+                "unnormalized loose 0755 dir accepted (extra={extra:?})"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("0755") && stderr.contains("0700"),
+                "{stderr}"
+            );
+            assert!(!loose.join("ghost").exists());
+        }
+    }
+}
+
+#[test]
 fn install_system_mode_units_and_systemctl_activation_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let src = create_mock_source_dir(tmp.path(), "sys");
 
-    // 1. System mode (--no-systemctl) renders dedicated system users + ProtectHome=yes.
     let sys_root = tmp.path().join("sys");
     let sys_out = run_install(&[
         "--mode",
@@ -913,19 +1060,15 @@ fn install_system_mode_units_and_systemctl_activation_order() {
         sys_root.join("units/kata-worker.service"),
     ]);
 
-    // 2. Fake systemctl verifies exact daemon-reload -> enable -> restart dependency order.
+    // Fake systemctl verifies exact daemon-reload -> enable -> restart dependency order.
     let stub_dir = tmp.path().join("stub-bin");
     std::fs::create_dir_all(&stub_dir).unwrap();
     let log_path = tmp.path().join("systemctl.log");
-    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("bash"))
-        .find(|p| p.is_file())
-        .expect("bash on PATH");
     write_mock_executable(
         &stub_dir.join("systemctl"),
         &format!(
             "#!{}\nprintf '%s\\n' \"$*\" >> '{}'\n",
-            bash.display(),
+            bash_path().display(),
             log_path.display()
         ),
     );

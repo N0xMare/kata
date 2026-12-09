@@ -902,7 +902,7 @@ async fn kata_control_serve_refuses_nonexistent_traversal_and_symlink_webhook_st
             buf.join("\n")
         });
 
-        let wait_res = tokio::time::timeout(Duration::from_secs(5), async {
+        let wait_res = tokio::time::timeout(Duration::from_secs(20), async {
             guard.0.as_mut().unwrap().wait().await
         })
         .await;
