@@ -128,7 +128,7 @@
 # dir otherwise only grows (666 GB measured, 64% of its `deps` entries older than a
 # week). Once the tiers finish — the pid file still held, so no other snapshot reads it
 # — scripts/prune-target.sh deletes every artifact no build has read in
-# $GATE_SNAPSHOT_SWEEP_DAYS days (default 3, the owner's ruling; its header states the
+# $GATE_SNAPSHOT_SWEEP_DAYS days (default 1; its header states the
 # mechanism and where it declines). The summary records what it freed and the
 # `target/debug/deps` entry count before and after, so the growth stays visible.
 

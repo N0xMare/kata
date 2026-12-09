@@ -46,9 +46,25 @@ fn completed_event(stage: &str, parsed: serde_json::Value) -> StepEvent {
 #[test]
 fn real_starlark_parallel_conditional_and_approval_gate_stepper_parity_and_replay() {
     let source = r#"
-a = stage(id = "a", agent = "shell", prompt = "echo a", sandbox = sandbox_profile())
+a = stage(
+    id = "a",
+    agent = "shell",
+    prompt = "echo a",
+    produces = contract("route_out", {
+        "route": field(enum("ship", "extra")),
+        "tag": field("string"),
+    }),
+    sandbox = sandbox_profile(),
+)
 b = stage(id = "b", agent = "shell", prompt = "echo b", sandbox = sandbox_profile())
 fan = parallel(a, b)
+skip_me = stage(
+    id = "skip_me",
+    agent = "shell",
+    prompt = "echo skip",
+    depends_on = [fan],
+    sandbox = sandbox_profile(),
+)
 gate = stage(
     id = "gate",
     agent = "shell",
@@ -58,7 +74,12 @@ gate = stage(
     approval_reason = "operator signoff",
     sandbox = sandbox_profile(),
 )
-workflow("parity_dag", root = gate)
+br = branch(
+    on = a,
+    verdict_field = "route",
+    arms = {"ship": gate, "extra": skip_me},
+)
+workflow("parity_dag", root = br)
 "#;
     let program = compile_star(source);
 
@@ -137,8 +158,8 @@ workflow("parity_dag", root = gate)
     assert!(dispatch_frame_json.contains("\"frame\":\"dispatch\""));
     assert!(!capsule_bytes_b64.is_empty());
 
-    // 4. Step through `a` + `b` -> `skip_me` skips because `run_extra == false`, `gate` parks on approval.
-    let ev1 = completed_event("a", serde_json::json!({"run_extra": false, "tag": "v1"}));
+    // 4. Step through `a` (route="ship") + `b` -> `skip_me` skips via `branch()`, `gate` parks on approval.
+    let ev1 = completed_event("a", serde_json::json!({"route": "ship", "tag": "v1"}));
     let ev2 = completed_event("b", serde_json::json!({"ok": true}));
     let s1 = step_dag(&StepDagCommand {
         program: program.clone(),
@@ -155,6 +176,10 @@ workflow("parity_dag", root = gate)
     })
     .expect("step b");
 
+    assert_eq!(
+        s2.snapshot.stages["skip_me"].status,
+        StageRunStatus::Skipped
+    );
     assert_eq!(
         s2.snapshot.stages["gate"].status,
         StageRunStatus::AwaitingApproval
