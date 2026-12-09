@@ -259,9 +259,9 @@ fn guest_mapping(
 pub fn assemble_capsule_dispatch(
     cmd: &AssembleCapsuleDispatchCommand,
 ) -> AssembleCapsuleDispatchDecision {
-    let program: ExecutionProgram = match serde_json::from_str(&cmd.program_json) {
+    let program = match crate::stepper::decode_validated_execution_program(&cmd.program_json) {
         Ok(p) => p,
-        Err(err) => return refuse("invalid_program_json", format!("parse program_json: {err}")),
+        Err(err) => return refuse("invalid_program_json", err),
     };
     let attempt_id = match Ulid::from_string(cmd.attempt_id.trim()) {
         Ok(id) => id,

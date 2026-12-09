@@ -130,6 +130,15 @@ pub fn validate_execution_program(program: &ExecutionProgram) -> Result<String, 
     Ok(derived.to_string())
 }
 
+/// Decode and validate a checked [`ExecutionProgram`] JSON payload through the
+/// single declared `kata-control-core` decode door.
+pub(crate) fn decode_validated_execution_program(raw: &str) -> Result<ExecutionProgram, String> {
+    let program: ExecutionProgram =
+        serde_json::from_str(raw).map_err(|err| format!("parse program_json: {err}"))?;
+    validate_execution_program(&program)?;
+    Ok(program)
+}
+
 /// Initialize a new deterministic DAG execution from a checked [`ExecutionProgram`].
 ///
 /// Verifies [`EXECUTION_PROGRAM_SCHEMA_VERSION`],
