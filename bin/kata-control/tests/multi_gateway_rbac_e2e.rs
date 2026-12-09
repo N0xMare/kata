@@ -298,7 +298,7 @@ fn write_secret_file(path: &Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 }
 
-#[kata_test_utils::kata_timeout(secs = 60)]
+#[kata_test_utils::kata_timeout(secs = 45)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_multi_gateway_boot_revocation_four_tier_rbac_and_durable_audit_e2e() {
     let dir = tempfile::tempdir().expect("tempdir");
