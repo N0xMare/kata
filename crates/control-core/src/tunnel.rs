@@ -126,6 +126,8 @@ pub struct TunnelHello {
 pub struct TunnelWelcomePayload {
     pub control_nonce_hex: String,
     pub control_public_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_transfer_mode: Option<String>,
     pub peer_nonce_hex: String,
     pub protocol_version: u32,
     pub role: TunnelRole,
@@ -198,6 +200,11 @@ pub struct TunnelHelloRequest {
     pub control_signing_key_hex: String,
     /// Explicit 32-byte random nonce (64 hex chars) for `control_nonce_hex`.
     pub rng_hex: String,
+    /// Optional signed `member_transfer_mode` capability advertised on
+    /// `TunnelWelcome` for [`TunnelRole::Effects`] (e.g. `"presigned_r2"` on
+    /// Cloudflare `ControlDO`, `None` on native local-CAS `kata-control`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_transfer_mode: Option<String>,
     /// Explicit control-plane wall clock in Unix milliseconds.
     pub now_ms: u64,
 }
@@ -450,6 +457,11 @@ pub fn verify_tunnel_hello(req: &TunnelHelloRequest) -> TunnelHandshakeOutcome {
     let welcome_payload = TunnelWelcomePayload {
         control_nonce_hex: req.rng_hex.to_ascii_lowercase(),
         control_public_key_hex: control_vk_hex,
+        member_transfer_mode: if req.expected_role == TunnelRole::Effects {
+            req.member_transfer_mode.clone()
+        } else {
+            None
+        },
         peer_nonce_hex: p.nonce_hex.clone(),
         protocol_version: TUNNEL_PROTOCOL_VERSION,
         role: req.expected_role,
@@ -537,6 +549,7 @@ mod tests {
             pinned_gateway_public_keys_hex: gw_pins.clone(),
             control_signing_key_hex: hex::encode(control_sk.to_bytes()),
             rng_hex: "bb".repeat(32),
+            member_transfer_mode: None,
             now_ms,
         });
         match outcome {
@@ -590,6 +603,7 @@ mod tests {
             pinned_gateway_public_keys_hex: gw_pins.clone(),
             control_signing_key_hex: hex::encode(control_sk.to_bytes()),
             rng_hex: "bb".repeat(32),
+            member_transfer_mode: None,
             now_ms: now_ms + MAX_TUNNEL_TIMESTAMP_SKEW_MS + 1,
         });
         assert!(matches!(
@@ -605,6 +619,7 @@ mod tests {
             pinned_gateway_public_keys_hex: BTreeMap::new(),
             control_signing_key_hex: hex::encode(control_sk.to_bytes()),
             rng_hex: "bb".repeat(32),
+            member_transfer_mode: None,
             now_ms,
         });
         assert!(matches!(
@@ -639,6 +654,7 @@ mod tests {
             pinned_gateway_public_keys_hex: multi_gw_pins,
             control_signing_key_hex: hex::encode(control_sk.to_bytes()),
             rng_hex: "bb".repeat(32),
+            member_transfer_mode: None,
             now_ms,
         });
         assert!(matches!(
@@ -657,6 +673,7 @@ mod tests {
             )]),
             control_signing_key_hex: hex::encode(control_sk.to_bytes()),
             rng_hex: "bb".repeat(32),
+            member_transfer_mode: None,
             now_ms,
         });
         assert!(matches!(
@@ -693,6 +710,7 @@ mod tests {
                 pinned_gateway_public_keys_hex: gw_pins.clone(),
                 control_signing_key_hex: hex::encode(control_sk.to_bytes()),
                 rng_hex: "bb".repeat(32),
+                member_transfer_mode: None,
                 now_ms,
             });
             assert!(
@@ -722,6 +740,7 @@ mod tests {
                 pinned_gateway_public_keys_hex: BTreeMap::new(),
                 control_signing_key_hex: hex::encode(control_sk.to_bytes()),
                 rng_hex: "bb".repeat(32),
+                member_transfer_mode: None,
                 now_ms,
             });
             assert!(

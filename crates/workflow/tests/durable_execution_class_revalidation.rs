@@ -764,8 +764,13 @@ fn every_shipped_pack_still_loads_through_the_decode_gate() {
 ///   COMPATIBLE, and the operator would meet the refusal as a lost 3am fire
 ///   instead of a preview line. Requiring it to run the same gate is what makes
 ///   preview and enforcement one predicate rather than two that agree today.
+/// * `crates/control-core/src/stepper/mod.rs` — `verify_compiled_program`,
+///   the sans-IO edge/shared control-plane decode door verifying compiled
+///   programs returned from `kata-eval-child` before persistence or stepping.
+///   REFUSES (`VerifyCompiledProgramDecision::Refused`).
 const DURABLE_PROGRAM_DECODE_DOORS: &[&str] = &[
     "crates/api/src/executor/mod.rs",
+    "crates/control-core/src/stepper/mod.rs",
     "crates/workflow/src/dispatcher/capsule_settlement.rs",
     "crates/workflow/src/execution_program_store.rs",
     "crates/workflow/src/schedule/face.rs",

@@ -191,6 +191,14 @@ test-group = "heavy-io"
 filter = 'binary(backup_spool_e2e) | test(backup_ship::tests::)'
 test-group = "heavy-io"
 
+[[profile.default.overrides]]
+# `kata-control-wasm::wasm_contract` runs `cargo build --target wasm32-wasip1 --release`
+# (linking `minijinja` + `regex` + `kata-program-ir`), which takes ~75s cold under
+# full-suite CPU load and would contend on Cargo's target lock if run concurrently.
+filter = 'package(kata-control-wasm) & binary(wasm_contract)'
+test-group = "heavy-io"
+slow-timeout = { period = "90s", terminate-after = 3 }
+
 # ─── Tests that hold the per-uid TEST inspection lock ────────────────────────
 #
 # WHY THESE NEED A LONGER KILL, measured rather than assumed. Every test matched

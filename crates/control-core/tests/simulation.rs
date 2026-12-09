@@ -1148,6 +1148,7 @@ impl SimCluster {
             )]),
             control_signing_key_hex: self.control_sk_hex.clone(),
             rng_hex: ctrl_rng,
+            member_transfer_mode: None,
             now_ms: self.now_ms,
         }));
         self.record_trace("tunnel_hello", &resp);

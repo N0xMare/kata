@@ -384,11 +384,17 @@ pub struct TunnelHelloPayload {
     pub timestamp_unix_ms: u64,
 }
 
+/// Signed `TunnelWelcome.payload.member_transfer_mode` value selecting
+/// zero-RAM presigned R2 member transfer callbacks on `/internal/effects-ws`.
+pub const MEMBER_TRANSFER_MODE_PRESIGNED_R2: &str = "presigned_r2";
+
 /// Payload signed inside `TunnelWelcome` (Control -> Client).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelWelcomePayload {
     pub control_nonce_hex: String,
     pub control_public_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_transfer_mode: Option<String>,
     pub peer_nonce_hex: String,
     pub protocol_version: u32,
     pub role: String,
@@ -579,15 +585,27 @@ pub fn verify_effects_tunnel_hello(
     ))
 }
 
-/// Sign a `TunnelWelcome` frame on `kata-control`.
+/// Sign a `TunnelWelcome` frame on `kata-control` (default local-CAS inline member transfer mode).
 pub fn sign_effects_tunnel_welcome(
     control_signing_key: &SigningKey,
     peer_nonce_hex: &str,
     now_ms: u64,
 ) -> Result<EffectsTunnelFrame, KataError> {
+    sign_effects_tunnel_welcome_with_mode(control_signing_key, peer_nonce_hex, now_ms, None)
+}
+
+/// Sign a `TunnelWelcome` frame advertising an explicit signed `member_transfer_mode`
+/// (e.g. `Some("presigned_r2")` for zero-RAM Cloudflare `ControlDO` transfers).
+pub fn sign_effects_tunnel_welcome_with_mode(
+    control_signing_key: &SigningKey,
+    peer_nonce_hex: &str,
+    now_ms: u64,
+    member_transfer_mode: Option<String>,
+) -> Result<EffectsTunnelFrame, KataError> {
     let payload = TunnelWelcomePayload {
         control_nonce_hex: random_nonce_hex(),
         control_public_key_hex: hex::encode(control_signing_key.verifying_key().to_bytes()),
+        member_transfer_mode,
         peer_nonce_hex: peer_nonce_hex.to_owned(),
         protocol_version: EFFECTS_TUNNEL_PROTOCOL_VERSION,
         role: EFFECTS_TUNNEL_ROLE.to_owned(),
@@ -1066,7 +1084,7 @@ impl EffectsTunnelClient {
         })?
         .map_err(SessionOutcome::ConnectOrHandshakeFailed)?;
 
-        match welcome_frame {
+        let use_presigned_r2 = match welcome_frame {
             EffectsTunnelFrame::TunnelWelcome {
                 payload,
                 signature_hex,
@@ -1080,6 +1098,17 @@ impl EffectsTunnelClient {
                     self.config.max_auth_skew_ms,
                 )
                 .map_err(SessionOutcome::ConnectOrHandshakeFailed)?;
+                match payload.member_transfer_mode.as_deref() {
+                    Some(MEMBER_TRANSFER_MODE_PRESIGNED_R2) => true,
+                    None | Some("inline") => false,
+                    Some(other) => {
+                        return Err(SessionOutcome::ConnectOrHandshakeFailed(
+                            KataError::Protocol(format!(
+                                "unsupported TunnelWelcome member_transfer_mode {other:?}"
+                            )),
+                        ));
+                    }
+                }
             }
             EffectsTunnelFrame::TunnelRefuse { code, reason } => {
                 return Err(SessionOutcome::ConnectOrHandshakeFailed(
@@ -1093,7 +1122,7 @@ impl EffectsTunnelClient {
                     )),
                 ));
             }
-        }
+        };
 
         if let Some(cb) = &self.config.on_connected {
             cb(&self.config.peer_id);
@@ -1213,14 +1242,19 @@ impl EffectsTunnelClient {
                                     pending_callbacks: Arc::clone(&task_cbs),
                                     max_frame_bytes,
                                 };
-                                let final_frame = match server
-                                    .execute_signed_envelope_with_member_store(
-                                        envelope,
-                                        &mut bridge,
-                                        member_store.as_ref(),
-                                    )
-                                    .await
-                                {
+                                let final_frame = match if use_presigned_r2 {
+                                    server
+                                        .execute_signed_envelope_with_member_store(
+                                            envelope,
+                                            &mut bridge,
+                                            member_store.as_ref(),
+                                        )
+                                        .await
+                                } else {
+                                    server
+                                        .execute_signed_envelope(envelope, &mut bridge)
+                                        .await
+                                } {
                                     Ok((frame, _, _)) => frame,
                                     Err(err) => ServerFrame::FinalErr(WireRpcError::Kata(
                                         WireKataError::from(&err),
@@ -1575,13 +1609,25 @@ fn recv_event_with_timeout(
 pub struct EffectsTunnelAcceptor {
     config: EffectsTunnelAcceptorConfig,
     handle: Arc<EffectsTunnelHandle>,
+    presigned_r2_members: bool,
 }
 
 impl EffectsTunnelAcceptor {
     /// Create a new fail-closed acceptor normalizing all allowed peer public keys
-    /// to lowercase hex.
+    /// to lowercase hex (default local-CAS inline member transfer mode).
     #[must_use]
-    pub fn new(mut config: EffectsTunnelAcceptorConfig) -> Arc<Self> {
+    pub fn new(config: EffectsTunnelAcceptorConfig) -> Arc<Self> {
+        Self::new_with_presigned_r2(config, false)
+    }
+
+    /// Create a fail-closed acceptor advertising signed
+    /// `member_transfer_mode = "presigned_r2"` on `TunnelWelcome` so `kata-effects`
+    /// streams members directly against R2 with zero `bytes_b64` tunnel traffic.
+    #[must_use]
+    pub fn new_with_presigned_r2(
+        mut config: EffectsTunnelAcceptorConfig,
+        presigned_r2_members: bool,
+    ) -> Arc<Self> {
         config.allowed_peer_pubkeys_hex = config
             .allowed_peer_pubkeys_hex
             .into_iter()
@@ -1591,6 +1637,7 @@ impl EffectsTunnelAcceptor {
         Arc::new(Self {
             config,
             handle: Arc::new(EffectsTunnelHandle::new()),
+            presigned_r2_members,
         })
     }
 
@@ -1668,10 +1715,14 @@ impl EffectsTunnelAcceptor {
             }
         };
 
-        let welcome = match sign_effects_tunnel_welcome(
+        let transfer_mode = self
+            .presigned_r2_members
+            .then(|| MEMBER_TRANSFER_MODE_PRESIGNED_R2.to_owned());
+        let welcome = match sign_effects_tunnel_welcome_with_mode(
             &self.config.control_signing_key,
             &peer_nonce_hex,
             unix_now_ms(),
+            transfer_mode,
         ) {
             Ok(frame) => frame,
             Err(err) => {
@@ -2603,14 +2654,17 @@ mod tests {
 
         let mut allowed_peers = BTreeSet::new();
         allowed_peers.insert(effects_pub);
-        let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
-            control_signing_key: control_sk.clone(),
-            allowed_peer_pubkeys_hex: allowed_peers,
-            max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
-            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
-            max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
-            on_connected: None,
-        });
+        let acceptor = EffectsTunnelAcceptor::new_with_presigned_r2(
+            EffectsTunnelAcceptorConfig {
+                control_signing_key: control_sk.clone(),
+                allowed_peer_pubkeys_hex: allowed_peers,
+                max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+                on_connected: None,
+            },
+            true,
+        );
         let handle = acceptor.handle();
         let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_addr = ws_listener.local_addr().unwrap();
