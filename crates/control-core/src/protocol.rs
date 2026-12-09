@@ -28,6 +28,15 @@ use crate::node::{
 };
 use crate::placement::{PlacementDecision, PlacementNode, PlacementRequest, place_stage};
 use crate::schema::{ControlSchemaSpec, control_schema_spec};
+use crate::stepper::state::{
+    InitDagCommand, InitDagDecision, ReplayDagCommand, ReplayDagDecision, StepDagCommand,
+    StepDagDecision,
+};
+use crate::stepper::{
+    NextCronFireCommand, NextCronFireDecision, VerifyCompiledProgramCommand,
+    VerifyCompiledProgramDecision, init_dag, next_cron_fire, replay_dag, step_dag,
+    verify_compiled_program,
+};
 use crate::tunnel::{TunnelHandshakeOutcome, TunnelHelloRequest, verify_tunnel_hello};
 
 /// Placement command combining stage demand with candidate node inventory.
@@ -66,6 +75,11 @@ pub enum ControlCoreCommand {
     RecordLiveSteering(RecordLiveSteeringCommand),
     MutateExecutionLatch(MutateExecutionLatchCommand),
     CompareExecutions(CompareExecutionsCommand),
+    InitDag(Box<InitDagCommand>),
+    StepDag(Box<StepDagCommand>),
+    ReplayDag(Box<ReplayDagCommand>),
+    VerifyCompiledProgram(Box<VerifyCompiledProgramCommand>),
+    NextCronFire(NextCronFireCommand),
 }
 
 /// Complete tagged response surface emitted by [`dispatch`].
@@ -90,6 +104,11 @@ pub enum ControlCoreResponse {
     RecordLiveSteering(RecordLiveSteeringDecision),
     MutateExecutionLatch(MutateExecutionLatchDecision),
     CompareExecutions(CompareExecutionsDecision),
+    InitDag(InitDagDecision),
+    StepDag(StepDagDecision),
+    ReplayDag(ReplayDagDecision),
+    VerifyCompiledProgram(VerifyCompiledProgramDecision),
+    NextCronFire(NextCronFireDecision),
     Error { code: String, message: String },
 }
 
@@ -149,6 +168,33 @@ pub fn dispatch(cmd: ControlCoreCommand) -> ControlCoreResponse {
         }
         ControlCoreCommand::CompareExecutions(cmd) => {
             ControlCoreResponse::CompareExecutions(compare_executions(&cmd))
+        }
+        ControlCoreCommand::InitDag(cmd) => match init_dag(&cmd) {
+            Ok(dec) => ControlCoreResponse::InitDag(dec),
+            Err(message) => ControlCoreResponse::Error {
+                code: "init_dag_failed".to_owned(),
+                message,
+            },
+        },
+        ControlCoreCommand::StepDag(cmd) => match step_dag(&cmd) {
+            Ok(dec) => ControlCoreResponse::StepDag(dec),
+            Err(message) => ControlCoreResponse::Error {
+                code: "step_dag_failed".to_owned(),
+                message,
+            },
+        },
+        ControlCoreCommand::ReplayDag(cmd) => match replay_dag(&cmd) {
+            Ok(dec) => ControlCoreResponse::ReplayDag(dec),
+            Err(message) => ControlCoreResponse::Error {
+                code: "replay_dag_failed".to_owned(),
+                message,
+            },
+        },
+        ControlCoreCommand::VerifyCompiledProgram(cmd) => {
+            ControlCoreResponse::VerifyCompiledProgram(verify_compiled_program(&cmd))
+        }
+        ControlCoreCommand::NextCronFire(cmd) => {
+            ControlCoreResponse::NextCronFire(next_cron_fire(&cmd))
         }
     }
 }

@@ -119,6 +119,7 @@ pub fn normalize_api_route(raw_path: &str) -> String {
         ["api", "v1", "nodes", "admit"] => "/api/v1/nodes/admit".to_owned(),
         ["api", "v1", "nodes", _, "revoke"] => "/api/v1/nodes/:id/revoke".to_owned(),
         ["api", "v1", "workers"] => "/api/v1/workers".to_owned(),
+        ["api", "v1", "escrow"] => "/api/v1/escrow".to_owned(),
         ["api", "v1", "executions"] => "/api/v1/executions".to_owned(),
         ["api", "v1", "executions", "compare"] => "/api/v1/executions/compare".to_owned(),
         ["api", "v1", "executions", _] => "/api/v1/executions/:id".to_owned(),
@@ -128,6 +129,7 @@ pub fn normalize_api_route(raw_path: &str) -> String {
         ["api", "v1", "executions", _, "workspace"] => {
             "/api/v1/executions/:id/workspace".to_owned()
         }
+        ["api", "v1", "executions", _, "escrow"] => "/api/v1/executions/:id/escrow".to_owned(),
         ["api", "v1", "executions", _, "stages", _, "output"] => {
             "/api/v1/executions/:id/stages/:stage/output".to_owned()
         }
@@ -142,9 +144,13 @@ pub fn normalize_api_route(raw_path: &str) -> String {
         ["api", "v1", "executions", _, "steer"] => "/api/v1/executions/:id/steer".to_owned(),
         ["api", "v1", "executions", _, "promote"] => "/api/v1/executions/:id/promote".to_owned(),
         ["api", "v1", "executions", _, "park"] => "/api/v1/executions/:id/park".to_owned(),
+        ["api", "v1", "executions", _, "human-request-answer"] => {
+            "/api/v1/executions/:id/human-request-answer".to_owned()
+        }
         ["api", "v1", "approvals"] => "/api/v1/approvals".to_owned(),
         ["api", "v1", "approvals", _, "approve"] => "/api/v1/approvals/:gate_id/approve".to_owned(),
         ["api", "v1", "events"] => "/api/v1/events".to_owned(),
+        ["api", "v1", "events", "ws"] => "/api/v1/events/ws".to_owned(),
         ["api", "v1", "audit"] => "/api/v1/audit".to_owned(),
         ["api", "v1", "triggers"] => "/api/v1/triggers".to_owned(),
         ["api", "v1", "triggers", _] => "/api/v1/triggers/:id".to_owned(),
@@ -153,6 +159,7 @@ pub fn normalize_api_route(raw_path: &str) -> String {
         ["api", "v1", "memory"] => "/api/v1/memory".to_owned(),
         ["api", "v1", "memory", _] => "/api/v1/memory/:id".to_owned(),
         ["api", "v1", "deployment", "facts"] => "/api/v1/deployment/facts".to_owned(),
+        ["api", "v1", "admin", "backup"] => "/api/v1/admin/backup".to_owned(),
         _ => trimmed.to_owned(),
     }
 }
@@ -178,6 +185,7 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/cluster/status"
             | "/api/v1/nodes"
             | "/api/v1/workers"
+            | "/api/v1/escrow"
             | "/api/v1/executions"
             | "/api/v1/executions/compare"
             | "/api/v1/executions/:id"
@@ -185,9 +193,11 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/executions/:id/timeline"
             | "/api/v1/executions/:id/diff"
             | "/api/v1/executions/:id/workspace"
+            | "/api/v1/executions/:id/escrow"
             | "/api/v1/executions/:id/stages/:stage/output"
             | "/api/v1/approvals"
             | "/api/v1/events"
+            | "/api/v1/events/ws"
             | "/api/v1/agents"
             | "/api/v1/agents/run"
             | "/api/v1/memory"
@@ -214,10 +224,13 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/executions/:id/steer"
             | "/api/v1/executions/:id/promote"
             | "/api/v1/executions/:id/park"
-            | "/api/v1/approvals/:gate_id/approve",
-        ) => ApiScope::Operator,
+            | "/api/v1/executions/:id/human-request-answer"
+            | "/api/v1/approvals/:gate_id/approve"
+            | "/api/v1/triggers",
+        )
+        | ("DELETE", "/api/v1/triggers/:id") => ApiScope::Operator,
 
-        // Audit log reads, node admission/revocation, trigger mutations, and
+        // Audit log reads, node admission/revocation, admin backup, and
         // every unclassified route fail closed to Admin.
         _ => ApiScope::Admin,
     }
@@ -609,5 +622,137 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn wave3_route_normalization_and_rbac_scopes() {
+        let cases: &[(&str, &str, &str, ApiScope)] = &[
+            (
+                "GET",
+                "/api/v1/workers",
+                "/api/v1/workers",
+                ApiScope::Viewer,
+            ),
+            ("GET", "/api/v1/escrow", "/api/v1/escrow", ApiScope::Viewer),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/graph",
+                "/api/v1/executions/:id/graph",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/timeline",
+                "/api/v1/executions/:id/timeline",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/diff",
+                "/api/v1/executions/:id/diff",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/workspace",
+                "/api/v1/executions/:id/workspace",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/escrow",
+                "/api/v1/executions/:id/escrow",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/executions/ex-1/stages/build/output",
+                "/api/v1/executions/:id/stages/:stage/output",
+                ApiScope::Viewer,
+            ),
+            (
+                "POST",
+                "/api/v1/executions/ex-1/reject",
+                "/api/v1/executions/:id/reject",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/executions/ex-1/park",
+                "/api/v1/executions/:id/park",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/executions/ex-1/promote",
+                "/api/v1/executions/:id/promote",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/executions/ex-1/human-request-answer",
+                "/api/v1/executions/:id/human-request-answer",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/executions/ex-1/external-inputs",
+                "/api/v1/executions/:id/external-inputs",
+                ApiScope::Submitter,
+            ),
+            ("GET", "/api/v1/agents", "/api/v1/agents", ApiScope::Viewer),
+            (
+                "GET",
+                "/api/v1/agents/run",
+                "/api/v1/agents/run",
+                ApiScope::Viewer,
+            ),
+            (
+                "POST",
+                "/api/v1/agents/run",
+                "/api/v1/agents/run",
+                ApiScope::Submitter,
+            ),
+            (
+                "GET",
+                "/api/v1/events/ws",
+                "/api/v1/events/ws",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/triggers",
+                "/api/v1/triggers",
+                ApiScope::Viewer,
+            ),
+            (
+                "POST",
+                "/api/v1/triggers",
+                "/api/v1/triggers",
+                ApiScope::Operator,
+            ),
+            (
+                "DELETE",
+                "/api/v1/triggers/trg-1",
+                "/api/v1/triggers/:id",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/admin/backup",
+                "/api/v1/admin/backup",
+                ApiScope::Admin,
+            ),
+        ];
+
+        for &(method, raw_path, expected_route, expected_scope) in cases {
+            let norm = normalize_api_route(raw_path);
+            assert_eq!(norm, expected_route, "normalize {method} {raw_path}");
+            assert_eq!(
+                required_scope_for_route(method, &norm),
+                expected_scope,
+                "scope for {method} {raw_path}"
+            );
+        }
     }
 }

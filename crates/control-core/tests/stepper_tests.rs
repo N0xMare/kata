@@ -1,0 +1,2167 @@
+//! Exhaustive sans-IO DAG stepper + deterministic replay-fold tests covering
+//! all 12 constructs, `VerifyCompiledProgram`, and `NextCronFire`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use kata_control_core::dag::ExecutionLifecycleStatus;
+use kata_control_core::stepper::state::{
+    InitDagCommand, ReplayDagCommand, StageRunStatus, StepDagCommand, StepEffect, StepEvent,
+    TemplateContextData, TimerKind, TimestampedStepEvent, WorkHeadState,
+};
+use kata_control_core::stepper::{
+    CompileResultSignature, NextCronFireCommand, NextCronFireDecision,
+    VerifyCompiledProgramCommand, VerifyCompiledProgramDecision,
+    compile_bundle_result_signing_bytes, init_dag, next_cron_fire, replay_dag, step_dag,
+    verify_compiled_program,
+};
+use kata_crypto::SigningKey;
+use kata_program_ir::execution_program::hashing::{
+    hash_program_material, prompt_template_hash, stage_contract_hash, workflow_class_identity,
+};
+use kata_program_ir::execution_program::{
+    BoundChildProgram, EXECUTION_PROGRAM_SCHEMA_VERSION, ExecutionExternalInputChannels,
+    ExecutionHumanRequest, ExecutionHumanRequestQueue, ExecutionInvocationEnvelope,
+    ExecutionMemorySelector, ExecutionMemorySelectors, ExecutionMemoryWriteback,
+    ExecutionMemoryWritebacks, ExecutionOutputContract, ExecutionProgram, ExecutionProgramEdge,
+    ExecutionProgramSource, ExecutionProgramStage, ExecutionProgramSummary,
+    ExecutionPromptRendering, ExecutionStageOp, ExecutionStageOpKind, ExecutionStagePolicies,
+    ExecutionValidationCriteria, ExecutionValidationCriterion, PayloadMarkers, StagePayload,
+    SubworkflowSpec, VerifierReport, VerifierStatus, derive_execution_class_from_parts,
+    materialize_sandbox, rederive_program_hash,
+};
+use kata_program_ir::invocation_plan::{
+    InvocationRoleKind, InvocationRolePreview, ReviewQuorumPreview,
+};
+use kata_types::bound::Bound;
+use kata_types::budget::BudgetPolicy;
+use kata_types::cache::{CachePolicy, TokenUsage};
+use kata_types::effect::ProviderFailureClass;
+use kata_types::execution::{
+    CandidateTreePin, ExecutionValidationCandidateEvidence, ExecutionValidationCriterionEvidence,
+    ExecutionValidationCriterionStatus, ExecutionValidationEvidence,
+    VALIDATION_CRITERION_CANDIDATE_EVIDENCE_SCHEMA_VERSION,
+    VALIDATION_CRITERION_EVIDENCE_SCHEMA_VERSION,
+};
+use kata_types::memory::{MemoryObjectKind, MemoryObjectStatus, MemoryScope};
+use kata_types::metering::{MeteredCost, StageUsage};
+use kata_types::primitives::ContentHash;
+use kata_types::review_loop::{OnMaxAction, ReviewLoop};
+use kata_types::sandbox::{ExecBackend, FsPolicy, NetPolicy, SandboxProfile, SandboxRef};
+use kata_types::wait::DurableSleep;
+use kata_types::workflow::{
+    BranchArm, BranchRoute, MemorySnapshotSpec, MutationPolicy, ProgressVisibility,
+    ShellExitPolicy, StageId, SynthesizedStage, WORKSPACE_EFFECT_AGENT_LABEL,
+    WorkflowCompilerIdentity, WorkflowSourceFormat, WorkspaceEffect, WorkspaceEffectOp,
+};
+use smol_str::SmolStr;
+
+fn sid(name: &str) -> StageId {
+    StageId(SmolStr::new(name))
+}
+
+fn default_envelope(role: &str, agent: Option<&str>) -> ExecutionInvocationEnvelope {
+    ExecutionInvocationEnvelope {
+        topology_kind: SmolStr::new("single"),
+        root: InvocationRolePreview {
+            kind: InvocationRoleKind::Root,
+            role: SmolStr::new(role),
+            agent: agent.map(SmolStr::new),
+            required: true,
+        },
+        children: Vec::new(),
+        max_concurrency: None,
+        fanout_limit: None,
+        dynamic_fanout: false,
+        mutation_policy: None,
+        review_quorum: None,
+    }
+}
+
+fn make_stage(
+    name: &str,
+    agent: &str,
+    prompt: &str,
+    depends_on: &[&str],
+    customize: impl FnOnce(&mut ExecutionProgramStage),
+) -> ExecutionProgramStage {
+    let op = ExecutionStageOp {
+        kind: ExecutionStageOpKind::Stage,
+        agent: SmolStr::new(agent),
+        agent_label: Some(SmolStr::new(agent)),
+        agent_panel: Vec::new(),
+        prompt_rendering: ExecutionPromptRendering::Template,
+        prompt_present: !prompt.trim().is_empty(),
+        prompt_template: prompt.to_owned(),
+        prompt_hash: prompt_template_hash(prompt, ExecutionPromptRendering::Template),
+    };
+    let sandbox = materialize_sandbox(&op, None);
+    let policies = ExecutionStagePolicies {
+        cache_policy: CachePolicy::default(),
+        approval_required: false,
+        approval_reason: None,
+        model_hint: None,
+        timeout_ms: 60_000,
+        output_bytes: None,
+        work_delta_bytes: None,
+        work_delta_entries: None,
+        output_schema: None,
+        allowed_tools: Vec::new(),
+        required_capabilities: Vec::new(),
+        sandbox,
+        working_tree: None,
+        validate_retries: 0,
+        validate_feedback_template: None,
+        cost_budget: BudgetPolicy::Unlimited,
+        progress_visibility: ProgressVisibility::Summary,
+        exit_policy: ShellExitPolicy::ZeroSuccess,
+        shell_capture: None,
+        build_cache: None,
+    };
+    let mut stage = ExecutionProgramStage {
+        stage_id: sid(name),
+        op,
+        contract_hash: ContentHash::new([0u8; 32]),
+        depends_on: depends_on.iter().map(|d| sid(d)).collect(),
+        outputs: Vec::new(),
+        policies,
+        invocation_envelope: default_envelope(name, Some(agent)),
+        execution_class: kata_types::execution_class::CheckedExecutionClass::MAIN_RESOLVED_WAIT,
+        input_schema: None,
+        reads: Vec::new(),
+        produces_files: Vec::new(),
+        subworkflow: None,
+        durable_sleep: None,
+        memory_snapshot: None,
+        synthesized: None,
+        authored_span: None,
+        workspace_effect_op: None,
+    };
+    customize(&mut stage);
+    stage.op.prompt_present = !stage.op.prompt_template.trim().is_empty();
+    stage.op.prompt_hash =
+        prompt_template_hash(&stage.op.prompt_template, stage.op.prompt_rendering);
+    let payload = StagePayload::of(PayloadMarkers {
+        durable_sleep: stage.durable_sleep.is_some(),
+        synthesized: stage.synthesized,
+        subworkflow: stage.subworkflow.is_some(),
+        memory_snapshot: stage.memory_snapshot.is_some(),
+    });
+    let derived = derive_execution_class_from_parts(
+        payload,
+        &stage.op,
+        stage.policies.sandbox.as_ref(),
+        &BTreeMap::new(),
+        &stage.produces_files,
+    )
+    .expect("valid stage execution class");
+    stage.execution_class = derived.class;
+    stage.contract_hash = stage_contract_hash(
+        &stage.stage_id,
+        &stage.op,
+        &stage.depends_on,
+        &stage.outputs,
+        &stage.policies,
+        &stage.invocation_envelope,
+        stage.execution_class,
+    );
+    stage
+}
+
+fn build_program(
+    workflow_name: &str,
+    stages_vec: Vec<ExecutionProgramStage>,
+    customize: impl FnOnce(&mut ExecutionProgram),
+) -> ExecutionProgram {
+    let mut stages = BTreeMap::new();
+    let mut edges = Vec::new();
+    for s in stages_vec {
+        for dep in &s.depends_on {
+            edges.push(ExecutionProgramEdge {
+                from: dep.clone(),
+                to: s.stage_id.clone(),
+            });
+        }
+        stages.insert(s.stage_id.clone(), s);
+    }
+    let source = ExecutionProgramSource {
+        format: WorkflowSourceFormat::Starlark,
+        frontend: SmolStr::new("starlark"),
+        normalized_definition_hash: ContentHash::new([0x11; 32]),
+        source_hash: Some(ContentHash::new([0x22; 32])),
+        import_hashes: BTreeMap::new(),
+        compiler: WorkflowCompilerIdentity {
+            compiler: SmolStr::new("kata-test"),
+            evaluator: SmolStr::new("starlark"),
+        },
+    };
+    let summary = ExecutionProgramSummary {
+        stage_count: stages.len(),
+        edge_count: edges.len(),
+        review_loop_count: 0,
+        sandbox_profile_count: 0,
+        planned_invocation_count: stages.len(),
+        worktree_isolated: true,
+        human_request_count: 0,
+        external_input_channel_count: 0,
+        memory_selector_count: 0,
+        memory_writeback_count: 0,
+        validation_criterion_count: 0,
+    };
+    let mut prog = ExecutionProgram {
+        schema_version: EXECUTION_PROGRAM_SCHEMA_VERSION,
+        workflow_name: SmolStr::new(workflow_name),
+        source: source.clone(),
+        program_hash: ContentHash::new([0u8; 32]),
+        workflow_class: workflow_class_identity(&source, ContentHash::new([0u8; 32]), &stages),
+        summary,
+        workflow_budget: BudgetPolicy::Unlimited,
+        bounds: Vec::new(),
+        branch_routes: Vec::new(),
+        max_concurrency: None,
+        stages,
+        edges,
+        review_loops: Vec::new(),
+        sandbox_profiles: BTreeMap::new(),
+        human_request_queue: ExecutionHumanRequestQueue::default(),
+        external_input_channels: ExecutionExternalInputChannels::default(),
+        params: Vec::new(),
+        memory_selectors: ExecutionMemorySelectors::default(),
+        memory_writebacks: ExecutionMemoryWritebacks::default(),
+        memory_scope: MemoryScope::Global,
+        validation_criteria: ExecutionValidationCriteria::default(),
+        workflow_pattern: None,
+        verifier: VerifierReport {
+            status: VerifierStatus::Pass,
+            diagnostics: Vec::new(),
+        },
+    };
+    customize(&mut prog);
+    prog.summary.stage_count = prog.stages.len();
+    prog.summary.edge_count = prog.edges.len();
+    prog.summary.review_loop_count = prog.review_loops.len();
+    prog.program_hash = rederive_program_hash(&prog);
+    prog.workflow_class = workflow_class_identity(&prog.source, prog.program_hash, &prog.stages);
+    let _ = hash_program_material(&prog.workflow_name);
+    prog
+}
+
+fn metered_envelope(
+    content: &str,
+    cost_micro_usd: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+) -> serde_json::Value {
+    let usage = StageUsage::metered(
+        &TokenUsage {
+            input: tokens_in,
+            output: tokens_out,
+            cache_read: 0,
+            cache_write: 0,
+        },
+        MeteredCost::Authoritative {
+            micro_usd: cost_micro_usd,
+        },
+        0,
+    );
+    serde_json::json!({
+        "content": content,
+        "token_usage": usage,
+    })
+}
+
+fn unmetered_envelope(content: &str) -> serde_json::Value {
+    let usage = StageUsage::unmetered("codex", "gpt-5");
+    serde_json::json!({
+        "content": content,
+        "token_usage": usage,
+    })
+}
+
+#[test]
+fn init_dag_refuses_bad_schema_invalid_class_and_hash_mismatch() {
+    let valid = build_program(
+        "basic",
+        vec![make_stage("s1", "shell", "echo ok", &[], |_| {})],
+        |_| {},
+    );
+
+    // 1. Bad schema version refused.
+    let mut bad_schema = valid.clone();
+    bad_schema.schema_version = 999;
+    let err = init_dag(&InitDagCommand {
+        execution_id: "exec-1".to_owned(),
+        program: bad_schema,
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap_err();
+    assert!(err.contains("execution_program_schema_mismatch"), "{err}");
+
+    // 2. Tampered body (program_hash mismatch) refused.
+    let mut bad_hash = valid.clone();
+    bad_hash.workflow_name = SmolStr::new("tampered");
+    let err = init_dag(&InitDagCommand {
+        execution_id: "exec-1".to_owned(),
+        program: bad_hash,
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap_err();
+    assert!(err.contains("program_hash_mismatch"), "{err}");
+
+    // 3. Unmaterialized sandbox on process stage refused by validate_carried_stage_execution_classes.
+    let mut no_sandbox = valid;
+    no_sandbox
+        .stages
+        .get_mut(&sid("s1"))
+        .unwrap()
+        .policies
+        .sandbox = None;
+    no_sandbox.program_hash = rederive_program_hash(&no_sandbox);
+    let err = init_dag(&InitDagCommand {
+        execution_id: "exec-1".to_owned(),
+        program: no_sandbox,
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap_err();
+    assert!(err.contains("invalid_stage_execution_class"), "{err}");
+}
+
+#[test]
+fn step_command_agent_dependency_closure_cacheability_work_delta_and_output_closure() {
+    let prog = build_program(
+        "pipeline",
+        vec![
+            make_stage("a", "shell", "echo a", &[], |s| {
+                s.produces_files = vec![SmolStr::new("out/*.txt")];
+                s.policies.sandbox = Some(SandboxRef::Inline(Box::new(SandboxProfile {
+                    exec: ExecBackend::Oci,
+                    fs: FsPolicy::WorkspaceRw,
+                    net: NetPolicy::Offline,
+                    ..SandboxProfile::confined_default()
+                })));
+            }),
+            make_stage("b", "codex", "Read: {{ stages.a.content }}", &["a"], |_| {}),
+            make_stage("sibling", "shell", "echo sib", &[], |_| {}),
+        ],
+        |_| {},
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-step".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: Some(WorkHeadState {
+            coordinate: "root".to_owned(),
+            candidate_commit_id: Some("c0".to_owned()),
+            committed_commit_id: None,
+            tree_id: Some("t0".to_owned()),
+            last_delta_artifact_id: None,
+            apply_count: 0,
+        }),
+        submitted_by: Some("tester".to_owned()),
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // Both `a` and `sibling` are ready and cacheable (hermetic offline shell).
+    let dispatches: Vec<_> = init
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            StepEffect::DispatchCommand {
+                base_stage,
+                cacheable,
+                ..
+            } => Some((base_stage.as_str(), *cacheable)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatches, vec![("a", true), ("sibling", true)]);
+
+    // Complete `a` with an undeclared file (non-enforcing) and a `/work` delta artifact!
+    let s1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("a"),
+            envelope: serde_json::json!({"content": "hello-a"}),
+            work_delta_artifact_id: Some("delta-1".to_owned()),
+            observed_changed_files: vec![SmolStr::new("out/ok.txt"), SmolStr::new("stray.bin")],
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+
+    assert!(s1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::RecordOutputClosureViolation { undeclared_paths, .. }
+            if undeclared_paths == &[SmolStr::new("stray.bin")]
+    )));
+    assert!(s1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::ApplyWorkDelta { delta_artifact_id, .. } if delta_artifact_id == "delta-1"
+    )));
+    assert_eq!(
+        s1.snapshot.stages["a"].status,
+        StageRunStatus::AwaitingWorkApply
+    );
+
+    // Apply `/work` delta -> unlocks `b` (agent, cacheable=false, rendered with `stages.a.content`).
+    let s2 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s1.snapshot,
+        event: StepEvent::WorkDeltaApplied {
+            runtime_stage: SmolStr::new("a"),
+            work_coordinate: "root".to_owned(),
+            new_candidate_commit_id: Some("c1".to_owned()),
+            new_tree_id: Some("t1".to_owned()),
+        },
+        now_ms: 2_500,
+    })
+    .unwrap();
+
+    assert!(s2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { base_stage, prompt, cacheable, .. }
+            if base_stage == "b" && prompt == "Read: hello-a" && !cacheable
+    )));
+
+    // Complete `b` and `sibling` -> execution completes!
+    let s3 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s2.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("b"),
+            envelope: serde_json::json!({"content": "done-b"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    let s4 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *s3.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("sibling"),
+            envelope: serde_json::json!({"content": "done-sib"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_500,
+    })
+    .unwrap();
+    assert_eq!(s4.snapshot.status, ExecutionLifecycleStatus::Completed);
+}
+
+#[test]
+fn structured_output_validation_and_validate_retries() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "score": { "type": "integer" } },
+        "required": ["score"],
+        "additionalProperties": false
+    });
+    let prog = build_program(
+        "val-retry",
+        vec![make_stage("scorer", "codex", "Score it", &[], |s| {
+            s.policies.output_schema = Some(schema);
+            s.policies.validate_retries = 2;
+            s.outputs = vec![ExecutionOutputContract {
+                name: SmolStr::new("score"),
+                ty: SmolStr::new("integer"),
+            }];
+        })],
+        |_| {},
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-val".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // Bad JSON -> `#validate-1` retry!
+    let r1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("scorer"),
+            envelope: serde_json::json!({"content": "not json"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(r1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, prompt, .. }
+            if runtime_stage == "scorer#validate-1" && prompt.contains("not valid JSON")
+    )));
+
+    // Valid JSON on retry -> Completed with `parsed.score == 42`!
+    let r2 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *r1.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("scorer#validate-1"),
+            envelope: serde_json::json!({"content": r#"{"score": 42}"#}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert_eq!(r2.snapshot.status, ExecutionLifecycleStatus::Completed);
+    assert_eq!(r2.snapshot.outputs["scorer"]["parsed"]["score"], 42);
+}
+
+#[test]
+fn failure_retry_panel_walk_offline_node_loss_transient_backoff_and_refused_panel() {
+    // Part A: Offline node loss on shell retries twice immediately, fails on 3rd loss.
+    let shell_prog = build_program(
+        "offline-loss",
+        vec![make_stage("build", "shell", "echo hi", &[], |_| {})],
+        |_| {},
+    );
+    let mut snap = *init_dag(&InitDagCommand {
+        execution_id: "exec-loss".to_owned(),
+        program: shell_prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap()
+    .snapshot;
+
+    for i in 1..=2 {
+        let dec = step_dag(&StepDagCommand {
+            program: shell_prog.clone(),
+            snapshot: snap,
+            event: StepEvent::StageFailed {
+                runtime_stage: SmolStr::new("build"),
+                error: format!("node vanished #{i}"),
+                provider_failure: None,
+                offline_node_loss: true,
+                terminal_charge: None,
+            },
+            now_ms: 1_000 + i * 100,
+        })
+        .unwrap();
+        assert!(dec.effects.iter().any(
+            |e| matches!(e, StepEffect::DispatchCommand { base_stage, .. } if base_stage == "build")
+        ));
+        snap = *dec.snapshot;
+    }
+    let fail3 = step_dag(&StepDagCommand {
+        program: shell_prog,
+        snapshot: snap,
+        event: StepEvent::StageFailed {
+            runtime_stage: SmolStr::new("build"),
+            error: "node vanished #3".to_owned(),
+            provider_failure: None,
+            offline_node_loss: true,
+            terminal_charge: None,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert_eq!(fail3.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        fail3
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("2 automatic re-dispatch")
+    );
+
+    // Part B: Transient backoff [30_000, 120_000] + Refused skips panel duplicate + advances to fallback!
+    let panel_prog = build_program(
+        "panel-walk",
+        vec![make_stage("think", "codex", "Solve it", &[], |s| {
+            s.op.agent_panel = vec![
+                SmolStr::new("codex"),
+                SmolStr::new("codex"),
+                SmolStr::new("claude"),
+            ];
+        })],
+        |_| {},
+    );
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-panel".to_owned(),
+        program: panel_prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 10_000,
+    })
+    .unwrap();
+
+    // Transient #1 -> ParkTimer at +30_000 ms (40_000).
+    let t1 = step_dag(&StepDagCommand {
+        program: panel_prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageFailed {
+            runtime_stage: SmolStr::new("think"),
+            error: "429 rate limit".to_owned(),
+            provider_failure: Some(ProviderFailureClass::Transient),
+            offline_node_loss: false,
+            terminal_charge: None,
+        },
+        now_ms: 10_000,
+    })
+    .unwrap();
+    let timer1 = t1
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::ParkTimer {
+                timer_id,
+                wake_at_ms,
+                kind: TimerKind::TransientRetryBackoff,
+                ..
+            } => Some((timer_id.clone(), *wake_at_ms)),
+            _ => None,
+        })
+        .expect("expected 30s backoff timer");
+    assert_eq!(timer1.1, 40_000);
+
+    // Fire timer #1 -> re-dispatches `codex`.
+    let d1 = step_dag(&StepDagCommand {
+        program: panel_prog.clone(),
+        snapshot: *t1.snapshot,
+        event: StepEvent::TimerFired { timer_id: timer1.0 },
+        now_ms: 40_000,
+    })
+    .unwrap();
+    assert!(d1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { agent_label, .. } if agent_label == "codex"
+    )));
+
+    // Transient #2 -> ParkTimer at +120_000 ms (160_000).
+    let t2 = step_dag(&StepDagCommand {
+        program: panel_prog.clone(),
+        snapshot: *d1.snapshot,
+        event: StepEvent::StageFailed {
+            runtime_stage: SmolStr::new("think"),
+            error: "503 overload".to_owned(),
+            provider_failure: Some(ProviderFailureClass::Transient),
+            offline_node_loss: false,
+            terminal_charge: None,
+        },
+        now_ms: 40_000,
+    })
+    .unwrap();
+    let timer2 = t2
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::ParkTimer {
+                timer_id,
+                wake_at_ms,
+                ..
+            } => Some((timer_id.clone(), *wake_at_ms)),
+            _ => None,
+        })
+        .expect("expected 120s backoff timer");
+    assert_eq!(timer2.1, 160_000);
+
+    let d2 = step_dag(&StepDagCommand {
+        program: panel_prog.clone(),
+        snapshot: *t2.snapshot,
+        event: StepEvent::TimerFired { timer_id: timer2.0 },
+        now_ms: 160_000,
+    })
+    .unwrap();
+
+    // Refused on `codex` -> skips duplicate `codex` at index 1 and falls back to `claude` at index 2!
+    let fb = step_dag(&StepDagCommand {
+        program: panel_prog,
+        snapshot: *d2.snapshot,
+        event: StepEvent::StageFailed {
+            runtime_stage: SmolStr::new("think"),
+            error: "403 billing refused".to_owned(),
+            provider_failure: Some(ProviderFailureClass::Refused),
+            offline_node_loss: false,
+            terminal_charge: None,
+        },
+        now_ms: 161_000,
+    })
+    .unwrap();
+    assert!(fb.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { agent_label, panel_member_index, .. }
+            if agent_label == "claude" && *panel_member_index == 2
+    )));
+}
+
+#[test]
+fn parallel_max_concurrency_join_and_work_fanin_conflict() {
+    let prog = build_program(
+        "parallel-join",
+        vec![
+            make_stage("arm_a", "shell", "echo a", &[], |_| {}),
+            make_stage("arm_b", "shell", "echo b", &[], |_| {}),
+            make_stage("join", "shell", ":", &["arm_a", "arm_b"], |s| {
+                s.synthesized = Some(SynthesizedStage::ParallelJoin);
+            }),
+        ],
+        |p| {
+            p.max_concurrency = Some(1);
+        },
+    );
+
+    // max_concurrency=1 dispatches only `arm_a` initially!
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-par".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let initial_dispatches: Vec<_> = init
+        .effects
+        .iter()
+        .filter(|e| matches!(e, StepEffect::DispatchCommand { .. }))
+        .collect();
+    assert_eq!(initial_dispatches.len(), 1);
+    let coord_a = match &initial_dispatches[0] {
+        StepEffect::DispatchCommand {
+            base_stage,
+            work_coordinate,
+            ..
+        } => {
+            assert_eq!(base_stage, "arm_a");
+            assert_ne!(work_coordinate, "root");
+            work_coordinate.clone()
+        }
+        _ => unreachable!(),
+    };
+
+    // Complete `arm_a` with a `/work` delta -> applies delta -> unlocks `arm_b`!
+    let s1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("arm_a"),
+            envelope: serde_json::json!({"content": "a"}),
+            work_delta_artifact_id: Some("d-a".to_owned()),
+            observed_changed_files: vec![SmolStr::new("shared.txt")],
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    let s2 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s1.snapshot,
+        event: StepEvent::WorkDeltaApplied {
+            runtime_stage: SmolStr::new("arm_a"),
+            work_coordinate: coord_a,
+            new_candidate_commit_id: Some("ca".to_owned()),
+            new_tree_id: Some("ta".to_owned()),
+        },
+        now_ms: 2_500,
+    })
+    .unwrap();
+    let coord_b = s2
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::DispatchCommand {
+                base_stage,
+                work_coordinate,
+                ..
+            } if base_stage == "arm_b" => Some(work_coordinate.clone()),
+            _ => None,
+        })
+        .expect("arm_b should dispatch once arm_a finishes");
+
+    // Complete `arm_b` with `/work` delta -> Join emits `MergeWorkFanIn`!
+    let s3 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s2.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("arm_b"),
+            envelope: serde_json::json!({"content": "b"}),
+            work_delta_artifact_id: Some("d-b".to_owned()),
+            observed_changed_files: vec![SmolStr::new("shared.txt")],
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    let s4 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s3.snapshot,
+        event: StepEvent::WorkDeltaApplied {
+            runtime_stage: SmolStr::new("arm_b"),
+            work_coordinate: coord_b,
+            new_candidate_commit_id: Some("cb".to_owned()),
+            new_tree_id: Some("tb".to_owned()),
+        },
+        now_ms: 3_500,
+    })
+    .unwrap();
+    assert!(s4.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::MergeWorkFanIn { join_stage, branch_coordinates, .. }
+            if join_stage == "join" && branch_coordinates.len() == 2
+    )));
+
+    // Report `contested_paths` -> fails with `work_fanin_conflict`!
+    let conflict = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *s4.snapshot,
+        event: StepEvent::WorkFanInMerged {
+            join_stage: SmolStr::new("join"),
+            target_coordinate: "root".to_owned(),
+            new_candidate_commit_id: None,
+            new_tree_id: None,
+            contested_paths: vec![SmolStr::new("shared.txt")],
+        },
+        now_ms: 4_000,
+    })
+    .unwrap();
+    assert_eq!(conflict.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        conflict
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("work_fanin_conflict")
+    );
+}
+
+#[test]
+fn branch_routes_select_record_skips_not_taken_excluding_rejoins() {
+    let prog = build_program(
+        "branching",
+        vec![
+            make_stage("decide", "codex", "Choose path", &[], |_| {}),
+            make_stage("fast", "shell", "echo fast", &["decide"], |_| {}),
+            make_stage("slow", "shell", "echo slow", &["decide"], |_| {}),
+            make_stage("rejoin", "shell", "echo done", &["fast", "slow"], |_| {}),
+        ],
+        |p| {
+            p.branch_routes = vec![BranchRoute {
+                condition_stage: sid("decide"),
+                verdict_field: SmolStr::new("route"),
+                arms: vec![
+                    BranchArm {
+                        tag: SmolStr::new("fast"),
+                        targets: vec![sid("fast"), sid("rejoin")],
+                    },
+                    BranchArm {
+                        tag: SmolStr::new("slow"),
+                        targets: vec![sid("slow"), sid("rejoin")],
+                    },
+                ],
+            }];
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-br".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    let s1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("decide"),
+            envelope: serde_json::json!({"parsed": {"route": {"fast": {}}}}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+
+    assert!(s1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::RecordSelectDecision { record, .. }
+            if record.taken == "fast" && record.not_taken_targets == ["slow"]
+    )));
+    assert_eq!(s1.snapshot.stages["slow"].status, StageRunStatus::Skipped);
+    assert_eq!(s1.snapshot.stages["fast"].status, StageRunStatus::Running);
+
+    // Complete `fast` -> `rejoin` runs despite `slow` being Skipped!
+    let s2 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s1.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("fast"),
+            envelope: serde_json::json!({"content": "fast-ok"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert!(s2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchCommand { base_stage, .. } if base_stage == "rejoin"
+    )));
+
+    let s3 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *s2.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("rejoin"),
+            envelope: serde_json::json!({"content": "rejoin-ok"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 4_000,
+    })
+    .unwrap();
+    assert_eq!(s3.snapshot.status, ExecutionLifecycleStatus::Completed);
+}
+
+#[test]
+fn approval_gate_sticky_awaiting_since_guidance_bound_and_injection() {
+    let prog = build_program(
+        "approval-flow",
+        vec![make_stage("deploy", "codex", "Deploy build", &[], |s| {
+            s.policies.approval_required = true;
+            s.policies.approval_reason = Some("prod deploy needs sign-off".to_owned());
+        })],
+        |_| {},
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-app".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 5_000,
+    })
+    .unwrap();
+    assert_eq!(
+        init.snapshot.status,
+        ExecutionLifecycleStatus::AwaitingApproval
+    );
+    let gate_id = init
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::ParkApprovalGate {
+                gate_id,
+                awaiting_since_ms,
+                ..
+            } => {
+                assert_eq!(*awaiting_since_ms, 5_000);
+                Some(gate_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected ParkApprovalGate");
+
+    // > 16 KiB guidance refused fail-closed!
+    let too_big = "x".repeat(16 * 1024 + 1);
+    let err = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: (*init.snapshot).clone(),
+        event: StepEvent::ApprovalDecided {
+            gate_id: gate_id.clone(),
+            approved: true,
+            principal: "op-1".to_owned(),
+            guidance: Some(too_big),
+        },
+        now_ms: 6_000,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("16384") || err.contains("guidance") || err.contains("byte"),
+        "{err}"
+    );
+
+    // Valid guidance approved -> injected into dispatched prompt & SteeringRecord recorded!
+    let approved = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *init.snapshot,
+        event: StepEvent::ApprovalDecided {
+            gate_id,
+            approved: true,
+            principal: "op-1".to_owned(),
+            guidance: Some("roll out canary first".to_owned()),
+        },
+        now_ms: 6_500,
+    })
+    .unwrap();
+    assert_eq!(approved.snapshot.steering_records.len(), 1);
+    assert!(approved.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { prompt, .. } if prompt.contains("roll out canary first")
+    )));
+}
+
+#[test]
+fn workspace_stage_lazy_context_fencing_and_promotion_gate() {
+    let promote_directive = WorkspaceEffect {
+        op: WorkspaceEffectOp::Promote,
+        label: Some("release".to_owned()),
+        candidate_tree: CandidateTreePin::Unpinned,
+        forge: None,
+    }
+    .directive_prompt();
+
+    let prog = build_program(
+        "ws-promote",
+        vec![
+            make_stage("verify", "shell", "echo test", &[], |_| {}),
+            make_stage(
+                "land",
+                WORKSPACE_EFFECT_AGENT_LABEL,
+                &promote_directive,
+                &["verify"],
+                |s| {
+                    s.workspace_effect_op = Some(WorkspaceEffectOp::Promote);
+                },
+            ),
+        ],
+        |p| {
+            p.validation_criteria = ExecutionValidationCriteria {
+                criteria: vec![ExecutionValidationCriterion {
+                    index: 0,
+                    id: SmolStr::new("unit-tests"),
+                    stage: Some(sid("verify")),
+                    description: "tests pass".to_owned(),
+                    commands: vec!["cargo test".to_owned()],
+                    evidence: Vec::new(),
+                    required: true,
+                }],
+            };
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-ws".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // Complete `verify` with passing validation evidence binding candidate tree `tree-abc`.
+    let val_ev = ExecutionValidationEvidence {
+        stage_name: "verify".to_owned(),
+        status: Some("passed".to_owned()),
+        criteria: vec![ExecutionValidationCriterionEvidence {
+            schema_version: VALIDATION_CRITERION_EVIDENCE_SCHEMA_VERSION,
+            criterion_id: "unit-tests".to_owned(),
+            status: ExecutionValidationCriterionStatus::Passed,
+            required: true,
+            stage_name: Some("verify".to_owned()),
+            evidence: vec!["ok".to_owned()],
+            missing: Vec::new(),
+            source: None,
+            waiver: None,
+            candidate: Some(ExecutionValidationCandidateEvidence {
+                schema_version: VALIDATION_CRITERION_CANDIDATE_EVIDENCE_SCHEMA_VERSION,
+                execution_id: "exec-ws".to_owned(),
+                fingerprint: ContentHash::new([0x33; 32]),
+                content_hash: ContentHash::new([0x44; 32]),
+                workspace_backend: Some("jj".to_owned()),
+                head_commit: Some("cand-1".to_owned()),
+                dirty: Some(false),
+                changed_paths: Vec::new(),
+                tree_id: Some("tree-abc".to_owned()),
+            }),
+        }],
+        commands: Vec::new(),
+        evidence: Vec::new(),
+        test_count: Some(12),
+        git_sha: None,
+        pgrep_clean: Some(true),
+        check_artifacts: Vec::new(),
+    };
+
+    // Completing `verify` triggers lazy `RequestTemplateContext` for `land` (since no root head yet).
+    let s1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("verify"),
+            envelope: serde_json::json!({
+                "content": "pass",
+                "validation_evidence": val_ev,
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(s1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::RequestTemplateContext {
+            base_stage,
+            needs_workspace_effect_candidate: true,
+            ..
+        } if base_stage == "land"
+    )));
+
+    // Provide live candidate context -> emits `ExecuteWorkspaceEffect` pinned to `Pinned("tree-abc")`!
+    let s2 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s1.snapshot,
+        event: StepEvent::TemplateContextProvided {
+            stage_id: SmolStr::new("land"),
+            context: TemplateContextData {
+                expected_candidate: Some("cand-1".to_owned()),
+                delivered_commit: Some("commit-1".to_owned()),
+                candidate_tree_id: Some("tree-abc".to_owned()),
+                landing_branch: Some("main".to_owned()),
+                ..TemplateContextData::default()
+            },
+        },
+        now_ms: 2_500,
+    })
+    .unwrap();
+    assert!(s2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::ExecuteWorkspaceEffect {
+            op: WorkspaceEffectOp::Promote,
+            expected_candidate,
+            delivered_commit,
+            candidate_tree_id,
+            pin: CandidateTreePin::Pinned(pinned),
+            ..
+        } if expected_candidate == "cand-1"
+            && delivered_commit == "commit-1"
+            && candidate_tree_id == "tree-abc"
+            && pinned == "tree-abc"
+    )));
+
+    let s3 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *s2.snapshot,
+        event: StepEvent::WorkspaceEffectCompleted {
+            runtime_stage: SmolStr::new("land"),
+            op: WorkspaceEffectOp::Promote,
+            output: serde_json::json!({"promoted": true}),
+            new_candidate_commit_id: None,
+            new_committed_commit_id: Some("commit-1".to_owned()),
+            new_tree_id: Some("tree-abc".to_owned()),
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert_eq!(s3.snapshot.status, ExecutionLifecycleStatus::Completed);
+}
+
+#[test]
+fn review_loop_rollover_bounds_on_max_escalate_and_unjudged_accept_park() {
+    // Part A: Loop with rollover_after_iterations=1, max_iterations=2, on_max=Escalate.
+    let prog = build_program(
+        "loop-escalate",
+        vec![
+            make_stage(
+                "worker",
+                "codex",
+                "Work {% if review is defined %}iter={{ review.iteration }} gen={{ review.rollover.generation }} fb={{ review.feedback }}{% endif %}",
+                &[],
+                |_| {},
+            ),
+            make_stage(
+                "reviewer",
+                "codex",
+                "Review {{ stages.worker.content }}",
+                &["worker"],
+                |_| {},
+            ),
+        ],
+        |p| {
+            p.review_loops = vec![ReviewLoop {
+                worker_stage: SmolStr::new("worker"),
+                reviewer_stage: SmolStr::new("reviewer"),
+                max_iterations: 2,
+                on_max: OnMaxAction::Escalate,
+                bounds: Vec::new(),
+                gate_verdict: None,
+                body_stages: Vec::new(),
+                rollover_after_iterations: Some(1),
+            }];
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-loop".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // Iteration 0: worker -> reviewer returns `refine`.
+    let w0 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("worker"),
+            envelope: metered_envelope("draft-0", 100, 10, 10),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    let r0 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *w0.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("reviewer"),
+            envelope: serde_json::json!({
+                "parsed": {"verdict": "refine", "feedback": "tighten edge cases"}
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+
+    // Rollover boundary at iteration 1 emits `PersistMemoryWriteback` + `worker#iter-1`!
+    assert!(r0.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::PersistMemoryWriteback { rollover_memory_key: Some(k), .. }
+            if k == "rollover:worker:gen-1"
+    )));
+    assert!(r0.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, prompt, .. }
+            if runtime_stage == "worker#iter-1"
+                && prompt.contains("iter=1 gen=1 fb=tighten edge cases")
+    )));
+
+    // Iteration 1: worker#iter-1 -> reviewer#iter-1 returns `refine` -> max_iterations=2 exhausted -> Escalate!
+    let w1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *r0.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("worker#iter-1"),
+            envelope: metered_envelope("draft-1", 100, 10, 10),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 4_000,
+    })
+    .unwrap();
+    let r1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *w1.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("reviewer#iter-1"),
+            envelope: serde_json::json!({
+                "parsed": {"verdict": "refine", "feedback": "still needs work"}
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 5_000,
+    })
+    .unwrap();
+    let esc_gate = r1
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::ParkApprovalGate {
+                gate_id,
+                runtime_stage,
+                kind,
+                ..
+            } if kind == "loop_escalate" && runtime_stage == "worker#escalate-gate" => {
+                Some(gate_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected loop escalation gate");
+
+    let resolved = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *r1.snapshot,
+        event: StepEvent::ApprovalDecided {
+            gate_id: esc_gate,
+            approved: true,
+            principal: "op".to_owned(),
+            guidance: None,
+        },
+        now_ms: 6_000,
+    })
+    .unwrap();
+    assert_eq!(
+        resolved.snapshot.status,
+        ExecutionLifecycleStatus::Completed
+    );
+
+    // Part B: Loop with cost bound + unknown cost (fail-closed!) + on_max=Accept -> unjudged closeout park!
+    let unjudged_prog = build_program(
+        "loop-unjudged",
+        vec![
+            make_stage("worker", "codex", "Work", &[], |_| {}),
+            make_stage("reviewer", "codex", "Review", &["worker"], |_| {}),
+        ],
+        |p| {
+            p.review_loops = vec![ReviewLoop {
+                worker_stage: SmolStr::new("worker"),
+                reviewer_stage: SmolStr::new("reviewer"),
+                max_iterations: 3,
+                on_max: OnMaxAction::Accept,
+                bounds: vec![Bound::Cost { micro_usd: 500 }],
+                gate_verdict: None,
+                body_stages: Vec::new(),
+                rollover_after_iterations: None,
+            }];
+        },
+    );
+    let init_u = init_dag(&InitDagCommand {
+        execution_id: "exec-unjudged".to_owned(),
+        program: unjudged_prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    // Worker completes with `Unavailable` cost -> `loop_bounds_trip` fails closed BEFORE reviewer runs!
+    let done_u = step_dag(&StepDagCommand {
+        program: unjudged_prog,
+        snapshot: *init_u.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("worker"),
+            envelope: unmetered_envelope("unjudged-draft"),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(done_u.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::ParkUnjudgedCandidate { loop_worker_stage, .. } if loop_worker_stage == "worker"
+    )));
+    assert!(
+        done_u
+            .snapshot
+            .closeout
+            .as_ref()
+            .unwrap()
+            .parked_unjudged_candidate
+    );
+}
+
+#[test]
+fn static_topology_required_first_failure_and_quorum_inside_loop_converts_to_refine() {
+    let make_topo_gate = |s: &mut ExecutionProgramStage| {
+        s.invocation_envelope = ExecutionInvocationEnvelope {
+            topology_kind: SmolStr::new("review_panel"),
+            root: InvocationRolePreview {
+                kind: InvocationRoleKind::Root,
+                role: SmolStr::new("coordinator"),
+                agent: Some(SmolStr::new("codex")),
+                required: true,
+            },
+            children: vec![
+                InvocationRolePreview {
+                    kind: InvocationRoleKind::Reviewer,
+                    role: SmolStr::new("sec"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                },
+                InvocationRolePreview {
+                    kind: InvocationRoleKind::Reviewer,
+                    role: SmolStr::new("perf"),
+                    agent: Some(SmolStr::new("claude")),
+                    required: true,
+                },
+            ],
+            max_concurrency: None,
+            fanout_limit: None,
+            dynamic_fanout: false,
+            mutation_policy: None,
+            review_quorum: Some(ReviewQuorumPreview {
+                required: 2,
+                block_on_any_finding: true,
+                count_optional_reviewers: false,
+                block_on_optional_findings: false,
+                available_reviewers: 2,
+                required_reviewers: 2,
+                advisory_reviewers: 0,
+            }),
+        };
+    };
+
+    let prog = build_program(
+        "topo-loop",
+        vec![
+            make_stage("worker", "codex", "Impl", &[], |_| {}),
+            make_stage("reviewer", "codex", "Panel", &["worker"], make_topo_gate),
+        ],
+        |p| {
+            p.review_loops = vec![ReviewLoop {
+                worker_stage: SmolStr::new("worker"),
+                reviewer_stage: SmolStr::new("reviewer"),
+                max_iterations: 2,
+                on_max: OnMaxAction::Fail,
+                bounds: Vec::new(),
+                gate_verdict: None,
+                body_stages: Vec::new(),
+                rollover_after_iterations: None,
+            }];
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-topo".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let w0 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("worker"),
+            envelope: serde_json::json!({"content": "v0"}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    // Root of `reviewer` completes -> spawns `reviewer#child-sec` and `reviewer#child-perf`.
+    let r_root = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *w0.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("reviewer"),
+            envelope: serde_json::json!({"parsed": {"verdict": "approve"}}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert!(r_root.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage == "reviewer#child-sec"
+    )));
+    assert!(r_root.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage == "reviewer#child-perf"
+    )));
+
+    // `sec` approves, `perf` blocks -> unmet quorum inside loop gate converts to `refine` -> `worker#iter-1`!
+    let c1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *r_root.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("reviewer#child-sec"),
+            envelope: serde_json::json!({"parsed": {"verdict": "approve"}}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 4_000,
+    })
+    .unwrap();
+    let c2 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *c1.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("reviewer#child-perf"),
+            envelope: serde_json::json!({"parsed": {"verdict": "block"}}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 5_000,
+    })
+    .unwrap();
+    assert!(c2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage == "worker#iter-1"
+    )));
+}
+
+#[test]
+fn dynamic_fanout_limit_and_owned_path_disjointness_refusal() {
+    let prog = build_program(
+        "dyn-fanout",
+        vec![make_stage("plan", "codex", "Plan subtasks", &[], |s| {
+            s.invocation_envelope = ExecutionInvocationEnvelope {
+                topology_kind: SmolStr::new("dynamic_fanout"),
+                root: InvocationRolePreview {
+                    kind: InvocationRoleKind::Root,
+                    role: SmolStr::new("planner"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                },
+                children: vec![InvocationRolePreview {
+                    kind: InvocationRoleKind::Worker,
+                    role: SmolStr::new("shard"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                }],
+                max_concurrency: Some(4),
+                fanout_limit: Some(2),
+                dynamic_fanout: true,
+                mutation_policy: Some(MutationPolicy::OwnedPaths),
+                review_quorum: None,
+            };
+        })],
+        |_| {},
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-dyn".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // 1. Overlapping `owned_paths` (`src` vs `src/lib.rs`) refused fail-closed!
+    let overlap = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: (*init.snapshot).clone(),
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: serde_json::json!({
+                "child_invocation_requests": [
+                    {"role": "shard", "name": "a", "prompt": "edit a", "owned_paths": ["src"]},
+                    {"role": "shard", "name": "b", "prompt": "edit b", "owned_paths": ["src/lib.rs"]}
+                ]
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert_eq!(overlap.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        overlap
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("owned_paths overlap")
+    );
+
+    // 2. Exceeding `fanout_limit=2` refused fail-closed!
+    let over_limit = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: (*init.snapshot).clone(),
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: serde_json::json!({
+                "child_invocation_requests": [
+                    {"role": "shard", "name": "a", "prompt": "1", "owned_paths": ["a.rs"]},
+                    {"role": "shard", "name": "b", "prompt": "2", "owned_paths": ["b.rs"]},
+                    {"role": "shard", "name": "c", "prompt": "3", "owned_paths": ["c.rs"]}
+                ]
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert_eq!(over_limit.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        over_limit
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("fanout_limit=2")
+    );
+
+    // 3. Disjoint `owned_paths` within limit succeeds!
+    let ok = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: serde_json::json!({
+                "child_invocation_requests": [
+                    {"role": "shard", "name": "a", "prompt": "edit a", "owned_paths": ["crates/a"]},
+                    {"role": "shard", "name": "b", "prompt": "edit b", "owned_paths": ["crates/b"]}
+                ]
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(ok.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage == "plan#child-shard-a"
+    )));
+    assert!(ok.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage == "plan#child-shard-b"
+    )));
+}
+
+#[test]
+fn subworkflow_invoke_and_cancel_cascade() {
+    let child_prog = build_program(
+        "child-wf",
+        vec![make_stage("c1", "shell", "echo c1", &[], |_| {})],
+        |_| {},
+    );
+    let bound = BoundChildProgram::bind(child_prog).unwrap();
+    let parent_prog = build_program(
+        "parent-wf",
+        vec![make_stage("call_child", "codex", "", &[], |s| {
+            s.subworkflow = Some(SubworkflowSpec {
+                pack: SmolStr::new("child-wf"),
+                params: serde_json::Map::new(),
+                bound,
+            });
+        })],
+        |_| {},
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-parent".to_owned(),
+        program: parent_prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    assert!(init.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::SpawnChildExecution { parent_stage, child_pack, .. }
+            if parent_stage == "call_child" && child_pack == "child-wf"
+    )));
+
+    // Register spawned child id, then test CancelRequested cascade!
+    let spawned = step_dag(&StepDagCommand {
+        program: parent_prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::ChildExecutionSpawned {
+            parent_stage: SmolStr::new("call_child"),
+            child_execution_id: "exec-child-1".to_owned(),
+        },
+        now_ms: 1_500,
+    })
+    .unwrap();
+
+    let cancelled = step_dag(&StepDagCommand {
+        program: parent_prog.clone(),
+        snapshot: (*spawned.snapshot).clone(),
+        event: StepEvent::CancelRequested {
+            actor: "op".to_owned(),
+            reason: Some("abort".to_owned()),
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(cancelled.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::CancelChildExecutions { child_execution_ids, .. }
+            if child_execution_ids == &["exec-child-1"]
+    )));
+
+    // Happy path: child reaches Completed -> parent completes!
+    let done = step_dag(&StepDagCommand {
+        program: parent_prog,
+        snapshot: *spawned.snapshot,
+        event: StepEvent::ChildExecutionTerminal {
+            parent_stage: SmolStr::new("call_child"),
+            child_execution_id: "exec-child-1".to_owned(),
+            status: ExecutionLifecycleStatus::Completed,
+            output: Some(serde_json::json!({"child_result": "ok"})),
+            error: None,
+        },
+        now_ms: 2_500,
+    })
+    .unwrap();
+    assert_eq!(done.snapshot.status, ExecutionLifecycleStatus::Completed);
+    assert_eq!(done.snapshot.outputs["call_child"]["child_result"], "ok");
+}
+
+#[test]
+fn human_input_timer_memory_snapshot_and_memory_writeback() {
+    let prog = build_program(
+        "waits-and-mem",
+        vec![
+            make_stage("load_mem", "shell", ":", &[], |s| {
+                s.memory_snapshot = Some(MemorySnapshotSpec {
+                    kind: Some(MemoryObjectKind::Finding),
+                    status: Some(MemoryObjectStatus::Active),
+                });
+            }),
+            make_stage("wait_for", "shell", ":", &["load_mem"], |s| {
+                s.durable_sleep = Some(DurableSleep::For { ms: 5_000 });
+            }),
+            make_stage(
+                "act",
+                "codex",
+                "Answer={{ human_requests.confirm.answer }} Mem={{ memory.notes }}",
+                &["wait_for"],
+                |_| {},
+            ),
+        ],
+        |p| {
+            p.human_request_queue = ExecutionHumanRequestQueue {
+                max_items: 1,
+                requests: vec![ExecutionHumanRequest {
+                    index: 0,
+                    id: SmolStr::new("confirm"),
+                    stage: Some(sid("act")),
+                    priority: SmolStr::new("high"),
+                    question: "Proceed?".to_owned(),
+                    default_assumption: "yes".to_owned(),
+                    context: None,
+                    blocking: true,
+                    timeout_ms: Some(10_000),
+                }],
+            };
+            p.memory_selectors = ExecutionMemorySelectors {
+                max_selectors: 1,
+                selectors: vec![ExecutionMemorySelector {
+                    index: 0,
+                    id: SmolStr::new("sel-notes"),
+                    stage: Some(sid("act")),
+                    expose_as: SmolStr::new("notes"),
+                    kinds: vec![SmolStr::new("fact")],
+                    statuses: vec![SmolStr::new("active")],
+                    max_objects: 5,
+                    required: false,
+                    query: None,
+                    purpose: None,
+                }],
+            };
+            p.memory_writebacks = ExecutionMemoryWritebacks {
+                max_writebacks: 1,
+                writebacks: vec![ExecutionMemoryWriteback {
+                    index: 0,
+                    id: SmolStr::new("wb-summary"),
+                    stage: Some(sid("act")),
+                    field: SmolStr::new("summary"),
+                    kinds: vec![SmolStr::new("fact")],
+                    statuses: vec![SmolStr::new("active")],
+                    max_objects: 1,
+                    required: false,
+                    purpose: None,
+                    scope_tier: None,
+                }],
+            };
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-wm".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let mem_qid = init
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::QueryMemorySnapshot { query_id, .. } => Some(query_id.clone()),
+            _ => None,
+        })
+        .expect("expected QueryMemorySnapshot for load_mem");
+
+    // Resolve memory_snapshot -> parks `wait_for` timer at 1_500 + 5_000 = 6_500.
+    let s1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::MemorySnapshotResolved {
+            query_id: mem_qid,
+            stage_name: SmolStr::new("load_mem"),
+            expose_as: None,
+            snapshot: serde_json::json!(["fact-1"]),
+        },
+        now_ms: 1_500,
+    })
+    .unwrap();
+    let timer_id = s1
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::ParkTimer {
+                timer_id,
+                wake_at_ms,
+                kind: TimerKind::DurableSleep,
+                ..
+            } => {
+                assert_eq!(*wake_at_ms, 6_500);
+                Some(timer_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected ParkTimer");
+
+    // Fire timer -> parks blocking human input `confirm`.
+    let s2 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s1.snapshot,
+        event: StepEvent::TimerFired { timer_id },
+        now_ms: 6_500,
+    })
+    .unwrap();
+    assert!(s2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::ParkInputWait { request_id, timeout_at_ms: Some(16_500), .. }
+            if request_id == "confirm"
+    )));
+
+    // Answer human input -> queries memory selector `sel-notes`.
+    let s3 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s2.snapshot,
+        event: StepEvent::HumanInputAnswered {
+            request_id: SmolStr::new("confirm"),
+            answer: "ship-it".to_owned(),
+            principal: "op-2".to_owned(),
+            steering_id: None,
+        },
+        now_ms: 7_000,
+    })
+    .unwrap();
+    let sel_qid = s3
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::QueryMemorySnapshot {
+                query_id,
+                expose_as: Some(exp),
+                ..
+            } if exp == "notes" => Some(query_id.clone()),
+            _ => None,
+        })
+        .expect("expected selector QueryMemorySnapshot");
+
+    // Resolve selector -> dispatches `act` with both human answer and memory!
+    let s4 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *s3.snapshot,
+        event: StepEvent::MemorySnapshotResolved {
+            query_id: sel_qid,
+            stage_name: SmolStr::new("act"),
+            expose_as: Some(SmolStr::new("notes")),
+            snapshot: serde_json::json!("remember-42"),
+        },
+        now_ms: 7_500,
+    })
+    .unwrap();
+    assert!(s4.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { prompt, .. }
+            if prompt == "Answer=ship-it Mem=remember-42"
+    )));
+
+    // Complete `act` -> emits `PersistMemoryWriteback`!
+    let s5 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *s4.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("act"),
+            envelope: serde_json::json!({"parsed": {"summary": "all green"}}),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 8_000,
+    })
+    .unwrap();
+    assert!(s5.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::PersistMemoryWriteback { writeback_id, payload, .. }
+            if writeback_id == "wb-summary" && payload == &serde_json::json!("all green")
+    )));
+    assert_eq!(s5.snapshot.status, ExecutionLifecycleStatus::Completed);
+}
+
+#[test]
+fn budget_warn_debounce_and_walk_away_halt_skips_downstream() {
+    let prog = build_program(
+        "budget-bounds",
+        vec![
+            make_stage("s1", "codex", "Step 1", &[], |_| {}),
+            make_stage("s2", "codex", "Step 2", &["s1"], |_| {}),
+            make_stage("s3", "codex", "Step 3", &["s2"], |_| {}),
+        ],
+        |p| {
+            p.workflow_budget = BudgetPolicy::Warn {
+                limit_micro_usd: 1_000,
+            };
+            p.bounds = vec![Bound::Cost { micro_usd: 2_500 }];
+        },
+    );
+
+    let init = init_dag(&InitDagCommand {
+        execution_id: "exec-bud".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+
+    // s1 spends 1_500 -> emits RecordBudgetWarn once, continues to s2.
+    let d1 = step_dag(&StepDagCommand {
+        program: prog.clone(),
+        snapshot: *init.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("s1"),
+            envelope: metered_envelope("ok1", 1_500, 100, 50),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(d1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::RecordBudgetWarn { scope, observed_micro_usd: 1_500, limit_micro_usd: 1_000 }
+            if scope == "workflow"
+    )));
+    assert!(d1.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::DispatchAgent { base_stage, .. } if base_stage == "s2"
+    )));
+
+    // s2 spends another 1_500 (total 3_000 > 2_500) -> NO duplicate warn, trips Bound::Cost walk-away halt & skips s3!
+    let d2 = step_dag(&StepDagCommand {
+        program: prog,
+        snapshot: *d1.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("s2"),
+            envelope: metered_envelope("ok2", 1_500, 100, 50),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert!(
+        !d2.effects
+            .iter()
+            .any(|e| matches!(e, StepEffect::RecordBudgetWarn { .. }))
+    );
+    assert!(d2.effects.iter().any(|e| matches!(
+        e,
+        StepEffect::RecordWalkAwayHalt { bound_kind, .. } if bound_kind == "cost"
+    )));
+    assert!(d2.snapshot.walked_away);
+    assert_eq!(d2.snapshot.stages["s3"].status, StageRunStatus::Skipped);
+    assert_eq!(d2.snapshot.status, ExecutionLifecycleStatus::Failed);
+}
+
+#[test]
+fn verify_compiled_program_next_cron_fire_and_replay_dag_byte_identity() {
+    let prog = build_program(
+        "replay-check",
+        vec![
+            make_stage("first", "shell", "echo one", &[], |_| {}),
+            make_stage(
+                "second",
+                "codex",
+                "Got {{ stages.first.content }}",
+                &["first"],
+                |_| {},
+            ),
+        ],
+        |_| {},
+    );
+    let prog_json = serde_json::to_string(&prog).unwrap();
+    let digest_hex = prog.program_hash.to_string();
+
+    // Ed25519 node signature verification over canonical compile-bundle result bytes.
+    let sk = SigningKey::from_seed([0x77; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let msg =
+        compile_bundle_result_signing_bytes("req-42", "bundle-abc", true, Some(&digest_hex), None);
+    let sig_hex = hex::encode(sk.sign(&msg).to_bytes());
+
+    let verified = verify_compiled_program(&VerifyCompiledProgramCommand {
+        program_json: prog_json.clone(),
+        program_digest_hex: digest_hex.clone(),
+        expected_program_hash: Some(digest_hex.clone()),
+        node_signature: Some(CompileResultSignature {
+            node_public_key_hex: pk_hex.clone(),
+            request_id: "req-42".to_owned(),
+            bundle_digest_hex: "bundle-abc".to_owned(),
+            signature_hex: sig_hex,
+        }),
+    });
+    assert!(matches!(
+        verified,
+        VerifyCompiledProgramDecision::Valid {
+            signature_verified: true,
+            stage_count: 2,
+            ..
+        }
+    ));
+
+    // Tampered signature refused fail-closed.
+    let bad_sig = verify_compiled_program(&VerifyCompiledProgramCommand {
+        program_json: prog_json,
+        program_digest_hex: digest_hex,
+        expected_program_hash: None,
+        node_signature: Some(CompileResultSignature {
+            node_public_key_hex: pk_hex,
+            request_id: "req-42".to_owned(),
+            bundle_digest_hex: "bundle-TAMPERED".to_owned(),
+            signature_hex: "00".repeat(64),
+        }),
+    });
+    assert!(matches!(
+        bad_sig,
+        VerifyCompiledProgramDecision::Refused { ref code, .. } if code == "invalid_node_signature"
+    ));
+
+    // NextCronFire valid & invalid.
+    let cron_ok = next_cron_fire(&NextCronFireCommand {
+        expression: "0 2 * * *".to_owned(),
+        now_ms: 1_796_695_200_000, // 2026-12-08T02:00:00Z
+    });
+    assert!(matches!(
+        cron_ok,
+        NextCronFireDecision::Scheduled {
+            next_fire_at_ms: 1_796_781_600_000,
+            ..
+        }
+    ));
+    let cron_bad = next_cron_fire(&NextCronFireCommand {
+        expression: "0 0 30 2 *".to_owned(),
+        now_ms: 1_796_695_200_000,
+    });
+    assert!(matches!(
+        cron_bad,
+        NextCronFireDecision::Refused { ref code, .. } if code == "invalid_cron_expression"
+    ));
+
+    // Replay byte-identity: incremental `init_dag` + `step_dag` == `replay_dag`!
+    let init_cmd = InitDagCommand {
+        execution_id: "exec-replay".to_owned(),
+        program: prog.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: Some("ci".to_owned()),
+        now_ms: 10_000,
+    };
+    let events = vec![
+        TimestampedStepEvent {
+            event: StepEvent::StageCompleted {
+                runtime_stage: SmolStr::new("first"),
+                envelope: serde_json::json!({"content": "hello"}),
+                work_delta_artifact_id: None,
+                observed_changed_files: Vec::new(),
+                enforce_output_closure: false,
+            },
+            now_ms: 11_000,
+        },
+        TimestampedStepEvent {
+            event: StepEvent::StageCompleted {
+                runtime_stage: SmolStr::new("second"),
+                envelope: metered_envelope("world", 250, 20, 10),
+                work_delta_artifact_id: None,
+                observed_changed_files: Vec::new(),
+                enforce_output_closure: false,
+            },
+            now_ms: 12_000,
+        },
+    ];
+
+    let mut snap = *init_dag(&init_cmd).unwrap().snapshot;
+    for ev in &events {
+        snap = *step_dag(&StepDagCommand {
+            program: prog.clone(),
+            snapshot: snap,
+            event: ev.event.clone(),
+            now_ms: ev.now_ms,
+        })
+        .unwrap()
+        .snapshot;
+    }
+
+    let replayed = replay_dag(&ReplayDagCommand {
+        init: init_cmd,
+        events,
+    })
+    .unwrap();
+
+    let live_json = serde_json::to_vec(&snap).unwrap();
+    let replay_json = serde_json::to_vec(&*replayed.snapshot).unwrap();
+    assert_eq!(
+        live_json, replay_json,
+        "replay must reproduce byte-identical DagSnapshot"
+    );
+    assert_eq!(replayed.events_applied, 2);
+}

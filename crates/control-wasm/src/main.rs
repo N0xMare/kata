@@ -2,7 +2,7 @@
 //! (ADR 0009 Part 2).
 //!
 //! Reads a single bounded [`ControlCoreCommand`] JSON document from `stdin`
-//! (hard cap: 8 MiB), dispatches purely through [`kata_control_core::dispatch`]
+//! (hard cap: 16 MiB), dispatches purely through [`kata_control_core::dispatch`]
 //! with zero ambient clock, RNG, environment, or filesystem access, and writes
 //! a single compact [`ControlCoreResponse`] JSON document to `stdout`.
 
@@ -12,8 +12,8 @@ use std::io::{self, Read as _, Write as _};
 
 use kata_control_core::{ControlCoreCommand, ControlCoreResponse, dispatch};
 
-/// Hard maximum accepted command payload on `stdin` (8 MiB).
-const MAX_STDIN_BYTES: usize = 8 * 1024 * 1024;
+/// Hard maximum accepted command payload on `stdin` (16 MiB).
+const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
     let mut input = Vec::new();

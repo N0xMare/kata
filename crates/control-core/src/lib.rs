@@ -16,6 +16,8 @@ pub mod node;
 pub mod placement;
 pub mod protocol;
 pub mod schema;
+pub mod stepper;
 pub mod tunnel;
 
+pub use kata_program_ir;
 pub use protocol::{ControlCoreCommand, ControlCoreResponse, dispatch};

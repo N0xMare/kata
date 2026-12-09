@@ -11,8 +11,11 @@ description = "Shared sans-IO control-plane core for native Linux and Cloudflare
 blake3.workspace = true
 chrono.workspace = true
 hex.workspace = true
+indexmap.workspace = true
 kata-crypto.workspace = true
+kata-program-ir.workspace = true
 kata-types.workspace = true
+minijinja = { workspace = true, features = ["fuel"] }
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
