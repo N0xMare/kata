@@ -19,9 +19,13 @@ import {
   CONTROL_DO_SCHEMA_VERSION,
   CONTROL_DO_SINGLETON_NAME,
   ControlDOEngine,
+  buildSignedR2HeadRequest,
   bytesToHex,
+  casObjectKey,
   parsePinnedGatewayPubkeys,
   presignR2ObjectUrl,
+  presignR2Request,
+  verifyR2CommittedObject,
   type SqlRow,
   type SqlStorageAdapter,
   type SqlValue,
@@ -2226,5 +2230,284 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
     node3ResumeWs.sent[0].includes('"type":"welcome"') &&
       node3ResumeWs.sent[0].includes(`"generation":${largeGenStr}`),
     `Resume with 63-bit generation must welcome cleanly, got: ${node3ResumeWs.sent[0]}`,
+  );
+});
+
+test("ControlDO schema v2 creates all v2 tables/indexes and refuses pre-existing v1 DO SQLite fail-closed on boot", () => {
+  assert.equal(CONTROL_DO_SCHEMA_VERSION, 2);
+  assert.equal(CONTROL_DO_SINGLETON_NAME, "control-v2");
+
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x81);
+  const apiKp = ed25519KeypairFromSeedByte(0x82);
+
+  // 1. Fresh v2 database creates every v2 table, column, and partial index.
+  const fresh = makeNodeSqliteAdapter();
+  new ControlDOEngine(fresh.adapter, wasmMod, {
+    controlSigningKeyHex: controlKp.seedHex,
+    apiVerifyingKeyHex: apiKp.publicKeyHex,
+    expectedRelease: "0.0.2+v2-test",
+  });
+
+  const versionRow = fresh.db
+    .prepare("SELECT schema_version FROM control_schema WHERE id = 1")
+    .get() as { schema_version: number };
+  assert.equal(versionRow.schema_version, 2);
+
+  const tables = new Set(
+    (
+      fresh.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name),
+  );
+  for (const expectedTable of [
+    "control_schema",
+    "control_meta",
+    "executions",
+    "execution_stepper_events",
+    "execution_timers",
+    "execution_children",
+    "execution_input_waits",
+    "cas_objects",
+    "triggers",
+    "webhook_deliveries",
+  ]) {
+    assert.ok(tables.has(expectedTable), `missing v2 table '${expectedTable}'`);
+  }
+
+  const execCols = new Set(
+    (fresh.db.prepare("PRAGMA table_info(executions)").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  );
+  assert.ok(execCols.has("program_json"), "executions missing program_json column");
+  assert.ok(execCols.has("stepper_snapshot_json"), "executions missing stepper_snapshot_json column");
+
+  const indexes = new Set(
+    (
+      fresh.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name),
+  );
+  for (const expectedIdx of [
+    "idx_execution_timers_due",
+    "idx_execution_children_parent",
+    "idx_triggers_next_fire",
+  ]) {
+    assert.ok(indexes.has(expectedIdx), `missing v2 index '${expectedIdx}'`);
+  }
+
+  // 2. Regression: pre-existing v1 DO SQLite database MUST be refused fail-closed on boot
+  //    without migrating or mutating any existing v1 table.
+  const legacyV1 = makeNodeSqliteAdapter();
+  legacyV1.db.exec(`
+    CREATE TABLE control_schema (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL);
+    INSERT INTO control_schema (id, schema_version) VALUES (1, 1);
+    CREATE TABLE executions (execution_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, status TEXT NOT NULL);
+    INSERT INTO executions (execution_id, workflow_name, status) VALUES ('ex-v1', 'legacy', 'completed');
+  `);
+
+  assert.throws(
+    () =>
+      new ControlDOEngine(legacyV1.adapter, wasmMod, {
+        controlSigningKeyHex: controlKp.seedHex,
+        apiVerifyingKeyHex: apiKp.publicKeyHex,
+        expectedRelease: "0.0.2+v2-test",
+      }),
+    /unsupported ControlDO schema_version=1 \(expected 2\).*control-v2/,
+  );
+
+  // Confirm v1 DB was left completely untouched (zero v2 tables created, schema_version still 1).
+  const v1Row = legacyV1.db
+    .prepare("SELECT schema_version FROM control_schema WHERE id = 1")
+    .get() as { schema_version: number };
+  assert.equal(v1Row.schema_version, 1);
+  const v1Tables = new Set(
+    (
+      legacyV1.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name),
+  );
+  assert.equal(v1Tables.has("execution_stepper_events"), false);
+  assert.equal(v1Tables.has("triggers"), false);
+  assert.equal(v1Tables.has("cas_objects"), false);
+});
+
+test("r2-presign produces byte-identical SigV4 signatures to Rust r2_sigv4.rs (GET, PUT, HEAD) and verifies HEAD commits", async () => {
+  // 1. PUT golden vector matching `crates/content-plane/src/r2_sigv4.rs::presign_put_binds_content_length_and_sha256_and_refuses_tampering`.
+  const putNowMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const payload = new TextEncoder().encode("r2-presigned-payload");
+  const digest = await crypto.subtle.digest("SHA-256", payload);
+  const sha = bytesToHex(new Uint8Array(digest));
+  assert.equal(sha, "921da07a9e9a6f8a66c508f6d9540691fe02bc926cda60e48d7f20e3ea40dcae");
+  const objectKey = casObjectKey(sha);
+  assert.equal(objectKey, `cas/92/${sha}.sha256`);
+
+  const putSigned = await presignR2Request({
+    method: "PUT",
+    endpoint: "http://127.0.0.1:9999",
+    bucket: "kata-cas",
+    objectKey,
+    region: "auto",
+    accessKeyId: "kata-test-key",
+    secretAccessKey: "kata-test-secret",
+    nowMs: putNowMs,
+    expiresSeconds: 120,
+    putIntegrity: {
+      contentLength: payload.byteLength,
+      contentSha256Hex: sha.toUpperCase(), // normalized to lowercase
+    },
+  });
+  assert.deepEqual(putSigned.requiredHeaders, {
+    "content-length": "20",
+    "x-amz-content-sha256": sha,
+  });
+  assert.equal(putSigned.expiresAtUnix, Math.floor(putNowMs / 1000) + 120);
+  assert.ok(
+    putSigned.url.includes("X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256"),
+    `PUT must sign content-length;host;x-amz-content-sha256, got: ${putSigned.url}`,
+  );
+  assert.ok(
+    putSigned.url.endsWith(
+      "&X-Amz-Signature=13257bdc12cfa30b8eacc1ce0d98c25c24ee6a5e585963af2566bbf4ebe5f9cf",
+    ),
+    `PUT SigV4 signature diverged from r2_sigv4.rs golden vector: ${putSigned.url}`,
+  );
+
+  // 2. GET golden vector matching `crates/content-plane/src/r2_sigv4.rs::presign_get_matches_aws_sigv4_reference_vector`.
+  const getNowMs = Date.UTC(2013, 4, 24, 0, 0, 0);
+  const awsAccessKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+  const awsSecretKey = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCYEXAMPLEKEY"].join("");
+  const getSigned = await presignR2Request({
+    method: "GET",
+    endpoint: "https://s3.amazonaws.com",
+    bucket: "examplebucket",
+    objectKey: "test.txt",
+    region: "us-east-1",
+    accessKeyId: awsAccessKey,
+    secretAccessKey: awsSecretKey,
+    nowMs: getNowMs,
+    expiresSeconds: 86_400,
+  });
+  assert.deepEqual(getSigned.requiredHeaders, {});
+  assert.ok(
+    getSigned.url.startsWith("https://s3.amazonaws.com/examplebucket/test.txt?"),
+    `unexpected GET base URL: ${getSigned.url}`,
+  );
+  assert.ok(
+    getSigned.url.endsWith(
+      "&X-Amz-Signature=733255ef022bec3f2a8701cd61d4b371f3f28c9f193a1f02279211d48d5193d7",
+    ),
+    `GET SigV4 signature diverged from r2_sigv4.rs golden vector: ${getSigned.url}`,
+  );
+
+  // 3. HEAD golden vector + zero-body commit verification helper.
+  const headBuilt = await buildSignedR2HeadRequest({
+    endpoint: "http://127.0.0.1:9999",
+    bucket: "kata-cas",
+    objectKey,
+    region: "auto",
+    accessKeyId: "kata-test-key",
+    secretAccessKey: "kata-test-secret",
+    nowMs: putNowMs,
+    expiresSeconds: 120,
+  });
+  assert.equal(headBuilt.request.method, "HEAD");
+  assert.equal(headBuilt.request.body, null);
+  assert.ok(
+    headBuilt.url.endsWith(
+      "&X-Amz-Signature=3f64bd63fd6eff3c2d423de3a576854d8d1fcd06d845b0e7def36577df0b2aed",
+    ),
+    `HEAD SigV4 signature diverged from r2_sigv4.rs golden vector: ${headBuilt.url}`,
+  );
+
+  let seenMethod = "";
+  const verifiedOk = await verifyR2CommittedObject({
+    endpoint: "http://127.0.0.1:9999",
+    bucket: "kata-cas",
+    objectKey,
+    region: "auto",
+    accessKeyId: "kata-test-key",
+    secretAccessKey: "kata-test-secret",
+    nowMs: putNowMs,
+    expiresSeconds: 120,
+    expectedSizeBytes: 20,
+    fetchFn: async (req) => {
+      const r = req as Request;
+      seenMethod = r.method;
+      return new Response(null, { status: 200, headers: { "content-length": "20" } });
+    },
+  });
+  assert.equal(seenMethod, "HEAD");
+  assert.deepEqual(verifiedOk, { ok: true, sizeBytes: 20 });
+
+  // Mismatched Content-Length, missing header, and 404 all fail closed.
+  const verifiedMismatch = await verifyR2CommittedObject({
+    endpoint: "http://127.0.0.1:9999",
+    bucket: "kata-cas",
+    objectKey,
+    accessKeyId: "kata-test-key",
+    secretAccessKey: "kata-test-secret",
+    nowMs: putNowMs,
+    expiresSeconds: 120,
+    expectedSizeBytes: 20,
+    fetchFn: async () => new Response(null, { status: 200, headers: { "content-length": "21" } }),
+  });
+  assert.equal(verifiedMismatch.ok, false);
+
+  const verifiedMissing = await verifyR2CommittedObject({
+    endpoint: "http://127.0.0.1:9999",
+    bucket: "kata-cas",
+    objectKey,
+    accessKeyId: "kata-test-key",
+    secretAccessKey: "kata-test-secret",
+    nowMs: putNowMs,
+    expiresSeconds: 120,
+    expectedSizeBytes: 20,
+    fetchFn: async () => new Response(null, { status: 404 }),
+  });
+  assert.equal(verifiedMissing.ok, false);
+  assert.equal(verifiedMissing.status, 404);
+
+  // 4. Fail-closed parameter guards: PUT without putIntegrity, GET with putIntegrity, bad expiry.
+  await assert.rejects(
+    presignR2Request({
+      method: "PUT",
+      endpoint: "http://127.0.0.1:9999",
+      bucket: "kata-cas",
+      objectKey,
+      accessKeyId: "kata-test-key",
+      secretAccessKey: "kata-test-secret",
+      expiresSeconds: 120,
+    }),
+    /requires putIntegrity/,
+  );
+  await assert.rejects(
+    presignR2Request({
+      method: "GET",
+      endpoint: "http://127.0.0.1:9999",
+      bucket: "kata-cas",
+      objectKey,
+      accessKeyId: "kata-test-key",
+      secretAccessKey: "kata-test-secret",
+      expiresSeconds: 120,
+      putIntegrity: { contentLength: 20, contentSha256Hex: sha },
+    }),
+    /must not specify putIntegrity/,
+  );
+  await assert.rejects(
+    presignR2Request({
+      method: "GET",
+      endpoint: "http://127.0.0.1:9999",
+      bucket: "kata-cas",
+      objectKey,
+      accessKeyId: "kata-test-key",
+      secretAccessKey: "kata-test-secret",
+      expiresSeconds: 604_801,
+    }),
+    /X-Amz-Expires/,
   );
 });

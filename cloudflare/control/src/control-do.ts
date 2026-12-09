@@ -2,7 +2,7 @@
  * `ControlDO` — Cloudflare Durable Object SQLite control plane powered by the
  * compiled sans-IO Rust `kata-control-wasm` (`wasm32-wasip1`) engine (ADR 0009 Part 2).
  *
- * - Runs `control-core`'s canonical DDL (`CONTROL_DO_SCHEMA_VERSION = 1`) on DO SQLite.
+ * - Runs `control-core`'s canonical DDL (`CONTROL_DO_SCHEMA_VERSION = 2`) on DO SQLite.
  * - Routes EVERY auth, node handshake, lease expiry, tunnel handshake, placement,
  *   escrow, approval, steering, and comparison decision through Rust WASM.
  * - Uses Durable Object WebSocket Hibernation (`ctx.acceptWebSocket(ws, ["kind:..."])`
@@ -12,9 +12,44 @@
  * - Uses DO `alarm()` for deterministic lease-expiry sweeps via Rust WASM.
  */
 
+import {
+  bytesToHex,
+  buildSignedR2HeadRequest,
+  casObjectKey,
+  presignR2ObjectUrl,
+  presignR2Request,
+  validateR2BucketName,
+  validateR2ObjectKey,
+  verifyR2CommittedObject,
+  type PresignedR2Url,
+  type R2CommitVerifyResult,
+  type R2HeadInput,
+  type R2PresignInput,
+  type R2PresignMethod,
+  type R2PutIntegrity,
+  type SignedR2HeadRequest,
+} from "./r2-presign.ts";
 import { dispatchControlCore } from "./wasm-bridge.ts";
 
-export const CONTROL_DO_SCHEMA_VERSION = 1;
+export {
+  bytesToHex,
+  buildSignedR2HeadRequest,
+  casObjectKey,
+  presignR2ObjectUrl,
+  presignR2Request,
+  validateR2BucketName,
+  validateR2ObjectKey,
+  verifyR2CommittedObject,
+  type PresignedR2Url,
+  type R2CommitVerifyResult,
+  type R2HeadInput,
+  type R2PresignInput,
+  type R2PresignMethod,
+  type R2PutIntegrity,
+  type SignedR2HeadRequest,
+};
+
+export const CONTROL_DO_SCHEMA_VERSION = 2;
 export const CONTROL_DO_SINGLETON_NAME = `control-v${CONTROL_DO_SCHEMA_VERSION}`;
 export const CONTROL_VERSION = "0.0.2-edge";
 const MIN_COMPARE_EXECUTIONS = 2;
@@ -80,18 +115,6 @@ export interface ControlDOEnv {
   KATA_EFFECTS_PEER_PUBKEYS_HEX?: string;
   KATA_GATEWAY_PEER_PUBKEYS_HEX?: string;
   CONTROL_WASM_MODULE?: WebAssembly.Module;
-}
-
-export interface R2PresignInput {
-  endpoint: string;
-  bucket: string;
-  objectKey: string;
-  method: "GET" | "PUT";
-  accessKeyId: string;
-  secretAccessKey: string;
-  expiresSeconds: number;
-  region?: string;
-  nowMs?: number;
 }
 
 export interface OpenAttemptRecord {
@@ -188,143 +211,6 @@ function defaultRngHex32(): string {
   const buf = new Uint8Array(32);
   crypto.getRandomValues(buf);
   return bytesToHex(buf);
-}
-
-export function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-function encodeRfc3986(value: string): string {
-  return encodeURIComponent(value).replace(
-    /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-}
-
-async function hmacSha256(key: Uint8Array | string, data: string): Promise<Uint8Array> {
-  const rawKey = typeof key === "string" ? new TextEncoder().encode(key) : key;
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    rawKey as BufferSource,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(data));
-  return new Uint8Array(sig);
-}
-
-/** Validate an R2/S3 bucket name strictly (DNS-safe, no path separators or traversal). */
-export function validateR2BucketName(bucket: string): void {
-  if (
-    typeof bucket !== "string" ||
-    bucket.length < 3 ||
-    bucket.length > 63 ||
-    bucket.includes("..") ||
-    !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)
-  ) {
-    throw new Error(`Invalid R2 bucket name: ${JSON.stringify(bucket)}`);
-  }
-}
-
-/** Validate an R2 object key fail-closed against traversal, leading slashes, NUL, and control chars. */
-export function validateR2ObjectKey(objectKey: string): void {
-  if (typeof objectKey !== "string" || objectKey.length === 0 || objectKey.length > 1024) {
-    throw new Error("Invalid R2 objectKey: must be 1..=1024 chars");
-  }
-  if (objectKey.startsWith("/") || objectKey.endsWith("/")) {
-    throw new Error("Invalid R2 objectKey: leading or trailing '/' is forbidden");
-  }
-  if (objectKey.includes("\\") || /[\x00-\x1f\x7f]/.test(objectKey)) {
-    throw new Error("Invalid R2 objectKey: backslashes and control characters are forbidden");
-  }
-  const lower = objectKey.toLowerCase();
-  if (
-    lower.includes("%2e") ||
-    lower.includes("%2f") ||
-    lower.includes("%5c") ||
-    lower.includes("%00")
-  ) {
-    throw new Error("Invalid R2 objectKey: encoded traversal or separator sequences are forbidden");
-  }
-  for (const seg of objectKey.split("/")) {
-    if (seg === "" || seg === "." || seg === "..") {
-      throw new Error(`Invalid R2 objectKey segment '${seg}'`);
-    }
-  }
-}
-
-/**
- * Zero-dependency AWS S3 SigV4 query-string presigner for Cloudflare R2 content
- * plane object transfers (`GET`/`PUT`), runnable identically in Node 26 and `workerd`.
- */
-export async function presignR2ObjectUrl(input: R2PresignInput): Promise<string> {
-  if (input.method !== "GET" && input.method !== "PUT") {
-    throw new Error(`Invalid R2 presign method: ${String(input.method)}`);
-  }
-  validateR2BucketName(input.bucket);
-  validateR2ObjectKey(input.objectKey);
-  if (!input.accessKeyId?.trim() || !input.secretAccessKey?.trim()) {
-    throw new Error("R2 presign requires non-empty accessKeyId and secretAccessKey");
-  }
-  if (!Number.isFinite(input.expiresSeconds) || input.expiresSeconds < 1) {
-    throw new Error("R2 presign expiresSeconds must be a finite positive number");
-  }
-
-  const region = (input.region ?? "auto").trim() || "auto";
-  const expires = Math.max(1, Math.min(604_800, Math.trunc(input.expiresSeconds)));
-  const now = new Date(input.nowMs ?? Date.now());
-  const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
-  const dateStamp = amzDate.slice(0, 8);
-  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-
-  const base = new URL(input.endpoint);
-  if (base.protocol !== "https:" && base.protocol !== "http:") {
-    throw new Error(`Invalid R2 endpoint protocol: ${base.protocol}`);
-  }
-  const keyPath = input.objectKey.split("/").map(encodeRfc3986).join("/");
-  const canonicalUri = `/${encodeRfc3986(input.bucket)}/${keyPath}`;
-
-  const queryParams: Array<[string, string]> = [
-    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
-    ["X-Amz-Credential", `${input.accessKeyId}/${credentialScope}`],
-    ["X-Amz-Date", amzDate],
-    ["X-Amz-Expires", String(expires)],
-    ["X-Amz-SignedHeaders", "host"],
-  ];
-  queryParams.sort((a, b) => a[0].localeCompare(b[0]));
-  const canonicalQuery = queryParams
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .join("&");
-
-  const canonicalRequest = [
-    input.method,
-    canonicalUri,
-    canonicalQuery,
-    `host:${base.host}\n`,
-    "host",
-    "UNSIGNED-PAYLOAD",
-  ].join("\n");
-
-  const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalRequest));
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    amzDate,
-    credentialScope,
-    bytesToHex(new Uint8Array(hashBuf)),
-  ].join("\n");
-
-  const kDate = await hmacSha256(`AWS4${input.secretAccessKey}`, dateStamp);
-  const kRegion = await hmacSha256(kDate, region);
-  const kService = await hmacSha256(kRegion, "s3");
-  const kSigning = await hmacSha256(kService, "aws4_request");
-  const signature = bytesToHex(await hmacSha256(kSigning, stringToSign));
-
-  return `${base.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
 function parseCsvList(raw: string | undefined): string[] {
@@ -491,6 +377,16 @@ export class ControlDOEngine {
 
     if (schemaResp.kind !== "schema") {
       throw new Error(`unexpected get_schema response: ${JSON.stringify(schemaResp)}`);
+    }
+    if (
+      schemaResp.schema_version !== CONTROL_DO_SCHEMA_VERSION ||
+      schemaResp.singleton_name !== CONTROL_DO_SINGLETON_NAME
+    ) {
+      throw new Error(
+        `ControlDO schema constant mismatch: host expects version=${CONTROL_DO_SCHEMA_VERSION} ` +
+          `(${CONTROL_DO_SINGLETON_NAME}) but WASM returned version=${schemaResp.schema_version} ` +
+          `(${schemaResp.singleton_name})`,
+      );
     }
 
     const existingTables = new Set(

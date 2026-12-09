@@ -316,8 +316,9 @@ fn native_binary_dispatches_commands_and_enforces_8mib_stdin_cap() {
     let resp = run_native_bin(&cmd_bytes);
     match resp {
         ControlCoreResponse::Schema(spec) => {
-            assert_eq!(spec.schema_version, 1);
-            assert!(spec.statements.len() >= 11);
+            assert_eq!(spec.schema_version, 2);
+            assert_eq!(spec.singleton_name, "control-v2");
+            assert!(spec.statements.len() >= 20);
         }
         other => panic!("expected Schema response, got {other:?}"),
     }

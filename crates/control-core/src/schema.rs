@@ -6,10 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Current durable schema version of `ControlDO` SQLite storage.
-pub const CONTROL_DO_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_DO_SCHEMA_VERSION: u32 = 2;
 
 /// Canonical Durable Object singleton name pinned to [`CONTROL_DO_SCHEMA_VERSION`].
-pub const CONTROL_DO_SINGLETON_NAME: &str = "control-v1";
+pub const CONTROL_DO_SINGLETON_NAME: &str = "control-v2";
 
 /// Schema DDL response returned by `GetSchema`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +39,7 @@ pub const CONTROL_DO_DDL: &[&str] = &[
         repo TEXT,
         program_digest_hex TEXT,
         program_json TEXT,
+        stepper_snapshot_json TEXT,
         inputs_json TEXT NOT NULL DEFAULT '{}',
         outputs_json TEXT,
         error TEXT,
@@ -194,6 +195,69 @@ pub const CONTROL_DO_DDL: &[&str] = &[
         created_at_ms INTEGER NOT NULL,
         completed_at_ms INTEGER
     )",
+    "CREATE TABLE IF NOT EXISTS execution_stepper_events (
+        execution_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        event_json TEXT NOT NULL,
+        recorded_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (execution_id, seq)
+    )",
+    "CREATE TABLE IF NOT EXISTS execution_timers (
+        timer_id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        due_at_ms INTEGER NOT NULL,
+        fired_at_ms INTEGER
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_execution_timers_due ON execution_timers(due_at_ms) WHERE fired_at_ms IS NULL",
+    "CREATE TABLE IF NOT EXISTS execution_children (
+        child_execution_id TEXT PRIMARY KEY,
+        parent_execution_id TEXT NOT NULL,
+        parent_stage_id TEXT NOT NULL,
+        occurrence_path TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        settled_at_ms INTEGER
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_execution_children_parent ON execution_children(parent_execution_id)",
+    "CREATE TABLE IF NOT EXISTS execution_input_waits (
+        execution_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        deadline_ms INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        resolved_at_ms INTEGER,
+        PRIMARY KEY (execution_id, request_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS cas_objects (
+        sha256 TEXT PRIMARY KEY,
+        size_bytes INTEGER NOT NULL,
+        r2_key TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS triggers (
+        trigger_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        workflow_bundle_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_fire_ms INTEGER,
+        last_fired_ms INTEGER,
+        created_at_ms INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_triggers_next_fire ON triggers(next_fire_ms) WHERE enabled = 1 AND next_fire_ms IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        trigger_id TEXT,
+        execution_id TEXT,
+        received_at_ms INTEGER NOT NULL
+    )",
 ];
 
 /// Return the canonical schema specification for `ControlDO`.
@@ -203,5 +267,38 @@ pub fn control_schema_spec() -> ControlSchemaSpec {
         schema_version: CONTROL_DO_SCHEMA_VERSION,
         singleton_name: CONTROL_DO_SINGLETON_NAME.to_owned(),
         statements: CONTROL_DO_DDL.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_spec_reports_v2_and_includes_all_v2_tables_and_indexes() {
+        let spec = control_schema_spec();
+        assert_eq!(spec.schema_version, 2);
+        assert_eq!(spec.singleton_name, "control-v2");
+
+        let joined = spec.statements.join("\n");
+        for required in [
+            "stepper_snapshot_json TEXT",
+            "program_json TEXT",
+            "CREATE TABLE IF NOT EXISTS execution_stepper_events",
+            "CREATE TABLE IF NOT EXISTS execution_timers",
+            "ON execution_timers(due_at_ms) WHERE fired_at_ms IS NULL",
+            "CREATE TABLE IF NOT EXISTS execution_children",
+            "ON execution_children(parent_execution_id)",
+            "CREATE TABLE IF NOT EXISTS execution_input_waits",
+            "CREATE TABLE IF NOT EXISTS cas_objects",
+            "CREATE TABLE IF NOT EXISTS triggers",
+            "ON triggers(next_fire_ms) WHERE enabled = 1 AND next_fire_ms IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS webhook_deliveries",
+        ] {
+            assert!(
+                joined.contains(required),
+                "CONTROL_DO_DDL missing required fragment: {required}"
+            );
+        }
     }
 }
