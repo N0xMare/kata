@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
@@ -28,10 +29,10 @@ use std::time::{Duration, Instant};
 use kata_firecracker_protocol::{
     FIRECRACKER_CERTIFICATE_VERSION, FIRECRACKER_GUEST_CID, FIRECRACKER_PROTOCOL_VERSION,
     FirecrackerMeasuredBasis, FirecrackerVmPlan, GuestVsockFrame, HostVsockFrame,
-    MAX_WORK_CHUNK_BYTES, ResolvedGuestShims, VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS,
-    VSOCK_PORT_TOOLHOST, VmCaptureSpec, VmProviderCertificate, VmProviderFrame, VmProviderHello,
-    VmSnapshotPlan, VmStageMode, VmSupervisorFrame, read_frame, resolve_canonical_guest_shims,
-    write_frame,
+    MAX_WORK_CHUNK_BYTES, ResolvedGuestShims, VSOCK_PORT_BUILD_CACHE, VSOCK_PORT_CONTROL,
+    VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST, VmCaptureSpec, VmProviderCertificate, VmProviderFrame,
+    VmProviderHello, VmSnapshotPlan, VmStageMode, VmSupervisorFrame, read_frame,
+    resolve_canonical_guest_shims, write_frame,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -273,6 +274,23 @@ fn execute_assignment(
     let env_cache_dir = validate_abs_clean("env_cache_dir", &plan.env_cache_dir)?;
     let spool_dir = validate_abs_clean("spool_dir", &capture.spool_dir)?;
     let guest_init_path = validate_abs_clean("guest_init_path", &plan.guest_init_path)?;
+    let build_cache_socket = plan
+        .build_cache_socket
+        .as_deref()
+        .map(|raw| validate_abs_clean("build_cache_socket", raw))
+        .transpose()?;
+    if build_cache_socket.is_some() && !plan.egress_allow.is_empty() {
+        return Err(Refusal::new(
+            "build_cache_egress_unsupported",
+            "build_cache_socket cannot be combined with egress_allow",
+        ));
+    }
+    if build_cache_socket.is_some() && matches!(plan.mode, VmStageMode::AgentToolhost { .. }) {
+        return Err(Refusal::new(
+            "build_cache_requires_shell",
+            "build_cache_socket is only supported on shell stages",
+        ));
+    }
 
     // Re-verify pinned binary & kernel digests right before launch (fail closed).
     verify_artifact_digest(
@@ -327,16 +345,24 @@ fn execute_assignment(
             ));
         }
         return match snap_plan {
-            VmSnapshotPlan::Capture { output_dir } => execute_snapshot_capture(
-                assignment_id,
-                basis,
-                plan,
-                &state_root,
-                &env_cache_dir,
-                &guest_init_path,
-                output_dir,
-                initial_lease_ns,
-            ),
+            VmSnapshotPlan::Capture { output_dir } => {
+                if build_cache_socket.is_some() {
+                    return Err(Refusal::new(
+                        "plan_refused",
+                        "warm snapshot capture must not attach build_cache_socket",
+                    ));
+                }
+                execute_snapshot_capture(
+                    assignment_id,
+                    basis,
+                    plan,
+                    &state_root,
+                    &env_cache_dir,
+                    &guest_init_path,
+                    output_dir,
+                    initial_lease_ns,
+                )
+            }
             VmSnapshotPlan::Restore {
                 vmstate_path,
                 vmstate_sha256,
@@ -355,6 +381,7 @@ fn execute_assignment(
                 &state_root,
                 &work_dir,
                 &spool_dir,
+                build_cache_socket.as_deref(),
                 vmstate_path,
                 vmstate_sha256,
                 mem_path,
@@ -471,7 +498,7 @@ fn execute_assignment(
     };
 
     // Optional L7 HTTP/HTTPS CONNECT egress allowlist proxy listener (port 5002).
-    let egress_stop = Arc::new(AtomicBool::new(false));
+    let egress_stop = StopFlagGuard::new();
     let egress_enabled = !plan.egress_allow.is_empty();
     if egress_enabled {
         let eg_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_EGRESS));
@@ -492,7 +519,30 @@ fn execute_assignment(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        spawn_l7_egress_proxy(eg_listener, allowed, Arc::clone(&egress_stop));
+        spawn_l7_egress_proxy(eg_listener, allowed, egress_stop.flag());
+    }
+
+    // Optional worker-owned build cache proxy vsock relay (port 5003).
+    let build_cache_stop = StopFlagGuard::new();
+    let build_cache_enabled = build_cache_socket.is_some();
+    if let Some(target_uds) = build_cache_socket {
+        let bc_sock_path = PathBuf::from(format!(
+            "{}_{}",
+            vsock_base.display(),
+            VSOCK_PORT_BUILD_CACHE
+        ));
+        let _ = fs::remove_file(&bc_sock_path);
+        let bc_listener = UnixListener::bind(&bc_sock_path).map_err(|e| {
+            Refusal::new(
+                "vsock_bind_failed",
+                format!("bind build_cache vsock `{}`: {e}", bc_sock_path.display()),
+            )
+        })?;
+        if let Some(jcfg) = jailer_cfg {
+            let _ = fs::set_permissions(&bc_sock_path, fs::Permissions::from_mode(0o660));
+            jailer::try_chown_group_for_jail(&bc_sock_path, jcfg.gid);
+        }
+        spawn_build_cache_vsock_relay(bc_listener, target_uds, build_cache_stop.flag());
     }
 
     // Write Firecracker VM JSON (ZERO virtio-net!). When jailed, translate every
@@ -687,6 +737,7 @@ fn execute_assignment(
         &HostVsockFrame::Configure {
             work_tmpfs_mib: plan.work_tmpfs_mib.max(16),
             egress_enabled,
+            build_cache_enabled,
             mount_nix_store_vdb: true,
             sh_path: env_shims.sh_path,
             busybox_path: env_shims.busybox_path,
@@ -723,7 +774,8 @@ fn execute_assignment(
         toolhost_thread,
         toolhost_stderr_fifo,
         &vmm_handle,
-        &egress_stop,
+        egress_stop.flag_ref(),
+        build_cache_stop.flag_ref(),
         &toolhost_stop,
         &cancel_flag,
         vmm_ready_us,
@@ -751,6 +803,7 @@ fn drive_configured_stage(
     mut toolhost_stderr_fifo: Option<File>,
     vmm_handle: &Arc<Mutex<Option<Child>>>,
     egress_stop: &Arc<AtomicBool>,
+    build_cache_stop: &Arc<AtomicBool>,
     toolhost_stop: &Arc<AtomicBool>,
     cancel_flag: &Arc<AtomicBool>,
     vmm_ready_us: Option<u64>,
@@ -911,6 +964,7 @@ fn drive_configured_stage(
     drop(ctrl_stream);
 
     egress_stop.store(true, Ordering::SeqCst);
+    build_cache_stop.store(true, Ordering::SeqCst);
     toolhost_stop.store(true, Ordering::SeqCst);
     cancel_flag.store(true, Ordering::SeqCst);
     if let Some(handle) = toolhost_thread {
@@ -960,6 +1014,12 @@ fn execute_snapshot_capture(
     let rootfs_erofs_sha256 = sha256_file(&rootfs_erofs_path)?;
     let env_erofs_sha256 = sha256_file(&env_erofs_path)?;
 
+    // Stage CWD-relative `rootfs.erofs` & `env.erofs` so `vmstate.bin` embeds
+    // host-path-independent filenames portable across nodes (ADR 0006 §7).
+    let drives_dir =
+        snapshot::prepare_portable_drives_dir(state_root, &rootfs_erofs_path, &env_erofs_path)
+            .map_err(|(c, r)| Refusal::new(c, r))?;
+
     let (vsock_base, _vsock_dir_guard) = prepare_vsock_base(state_root)?;
     let api_sock = snapshot::api_socket_path_beside(&vsock_base);
     let ctrl_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_CONTROL));
@@ -979,12 +1039,13 @@ fn execute_snapshot_capture(
 
     let vm_json_path = state_root.join("vm-capture.json");
     let vm_log_path = state_root.join("firecracker-capture.log");
-    let vm_cfg = build_firecracker_vm_json(
+    let vm_cfg = build_firecracker_vm_json_from_paths(
         plan,
         basis,
-        &rootfs_erofs_path,
-        &env_erofs_path,
-        &vsock_base,
+        &basis.kernel.store_path,
+        snapshot::PORTABLE_ROOTFS_DRIVE_NAME,
+        snapshot::PORTABLE_ENV_DRIVE_NAME,
+        &vsock_base.to_string_lossy(),
     );
     fs::write(&vm_json_path, vm_cfg)
         .map_err(|e| Refusal::new("vm_config_io", format!("write vm-capture.json: {e}")))?;
@@ -1004,6 +1065,7 @@ fn execute_snapshot_capture(
     // Launch with `--api-sock` AND `--config-file` (built-in seccomp v2 enabled;
     // `--no-seccomp` is never passed) so we can pause & snapshot via HTTP API.
     let child = Command::new(&basis.firecracker.store_path)
+        .current_dir(&drives_dir)
         .args([
             "--api-sock",
             api_sock.to_str().unwrap_or_default(),
@@ -1190,6 +1252,7 @@ fn execute_snapshot_restore(
     state_root: &Path,
     work_dir: &Path,
     spool_dir: &Path,
+    build_cache_socket: Option<&Path>,
     vmstate_path_raw: &str,
     vmstate_sha256: &str,
     mem_path_raw: &str,
@@ -1206,22 +1269,9 @@ fn execute_snapshot_restore(
         validate_abs_clean("snapshot.rootfs_erofs_path", rootfs_erofs_path_raw)?;
     let env_erofs_path = validate_abs_clean("snapshot.env_erofs_path", env_erofs_path_raw)?;
 
-    // Fail-closed: if the plan names an explicit prebuilt `env_erofs_path` /
-    // `env_erofs_sha256`, it MUST match the exact `/dev/vdb` backing drive that
-    // Firecracker's `vmstate.bin` will open.
-    if let Some(ref plan_env_raw) = plan.env_erofs_path {
-        let plan_env_path = validate_abs_clean("env_erofs_path", plan_env_raw)?;
-        if plan_env_path != env_erofs_path {
-            return Err(Refusal::new(
-                "snapshot_drive_path_mismatch",
-                format!(
-                    "snapshot env_erofs_path `{}` != plan env_erofs_path `{}`",
-                    env_erofs_path.display(),
-                    plan_env_path.display()
-                ),
-            ));
-        }
-    }
+    // Fail-closed: if the plan names an explicit prebuilt `env_erofs_sha256`,
+    // it MUST match the verified SHA-256 of the `/dev/vdb` drive staged for
+    // restore (content-addressed, independent of host directory paths).
     if let Some(ref plan_env_sha) = plan.env_erofs_sha256
         && plan_env_sha != env_erofs_sha256
     {
@@ -1242,6 +1292,13 @@ fn execute_snapshot_restore(
     snapshot::verify_restore_backing(&vmstate_path, vmstate_sha256, &mem_path, mem_sha256)
         .map_err(|(c, r)| Refusal::new(c, r))?;
 
+    // Stage local verified `rootfs.erofs` & `env.erofs` inside `<state_root>/drives/`
+    // so Firecracker's `PUT /snapshot/load` opens the portable CWD-relative names
+    // embedded in `vmstate.bin` regardless of host `--state-dir` (ADR 0006 §7).
+    let drives_dir =
+        snapshot::prepare_portable_drives_dir(state_root, &rootfs_erofs_path, &env_erofs_path)
+            .map_err(|(c, r)| Refusal::new(c, r))?;
+
     // Fresh per-attempt 32-byte host CSPRNG entropy seed for guest CRNG reseed.
     let entropy_seed_hex =
         snapshot::generate_entropy_seed_hex().map_err(|(c, r)| Refusal::new(c, r))?;
@@ -1253,6 +1310,7 @@ fn execute_snapshot_restore(
     let _ = fs::remove_file(&vsock_base);
 
     let egress_enabled = !plan.egress_allow.is_empty();
+    let build_cache_enabled = build_cache_socket.is_some();
 
     let vm_log_path = state_root.join("firecracker-restore.log");
     let serial_log = OpenOptions::new()
@@ -1270,6 +1328,7 @@ fn execute_snapshot_restore(
     // Spawn Firecracker with `--api-sock` ONLY (no `--config-file`; built-in
     // seccomp v2 stays active; `--no-seccomp` is never passed).
     let child = Command::new(&basis.firecracker.store_path)
+        .current_dir(&drives_dir)
         .args([
             "--api-sock",
             api_sock.to_str().unwrap_or_default(),
@@ -1351,12 +1410,13 @@ fn execute_snapshot_restore(
     })?;
 
     // Send per-attempt Configure carrying mandatory 32-byte host CSPRNG entropy
-    // seed and current host CLOCK_REALTIME timestamp.
+    // seed, current host CLOCK_REALTIME timestamp, and per-attempt build cache flag.
     write_frame(
         &mut ctrl_stream,
         &HostVsockFrame::Configure {
             work_tmpfs_mib: plan.work_tmpfs_mib.max(16),
             egress_enabled,
+            build_cache_enabled,
             mount_nix_store_vdb: false,
             sh_path: None,
             busybox_path: None,
@@ -1454,7 +1514,7 @@ fn execute_snapshot_restore(
         VmStageMode::Shell { .. } => (None, None),
     };
 
-    let egress_stop = Arc::new(AtomicBool::new(false));
+    let egress_stop = StopFlagGuard::new();
     if egress_enabled {
         let eg_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_EGRESS));
         let _ = fs::remove_file(&eg_sock_path);
@@ -1472,7 +1532,30 @@ fn execute_snapshot_restore(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        spawn_l7_egress_proxy(eg_listener, allowed, Arc::clone(&egress_stop));
+        spawn_l7_egress_proxy(eg_listener, allowed, egress_stop.flag());
+    }
+
+    let build_cache_stop = StopFlagGuard::new();
+    if let Some(target_uds) = build_cache_socket {
+        let bc_sock_path = PathBuf::from(format!(
+            "{}_{}",
+            vsock_base.display(),
+            VSOCK_PORT_BUILD_CACHE
+        ));
+        let _ = fs::remove_file(&bc_sock_path);
+        let bc_listener = UnixListener::bind(&bc_sock_path).map_err(|e| {
+            kill_vmm(&vmm_handle);
+            let _ = fs::remove_file(&api_sock);
+            Refusal::new(
+                "vsock_bind_failed",
+                format!("bind build_cache vsock `{}`: {e}", bc_sock_path.display()),
+            )
+        })?;
+        spawn_build_cache_vsock_relay(
+            bc_listener,
+            target_uds.to_path_buf(),
+            build_cache_stop.flag(),
+        );
     }
 
     // Restore & guest configure succeeded — commit Accepted and start lease watchers.
@@ -1511,7 +1594,8 @@ fn execute_snapshot_restore(
         toolhost_thread,
         toolhost_stderr_fifo,
         &vmm_handle,
-        &egress_stop,
+        egress_stop.flag_ref(),
+        build_cache_stop.flag_ref(),
         &toolhost_stop,
         &cancel_flag,
         vmm_ready_us,
@@ -2180,9 +2264,33 @@ impl Drop for VsockDirGuard {
     }
 }
 
+/// RAII stop-flag guard so vsock proxy/relay accept loops always terminate on
+/// every normal exit, refusal, or early error return.
+struct StopFlagGuard(Arc<AtomicBool>);
+
+impl StopFlagGuard {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+
+    fn flag_ref(&self) -> &Arc<AtomicBool> {
+        &self.0
+    }
+}
+
+impl Drop for StopFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 fn prepare_vsock_base(state_root: &Path) -> Result<(PathBuf, VsockDirGuard), Refusal> {
     let direct = state_root.join("v.sock");
-    let probe_len = format!("{}_{}", direct.display(), VSOCK_PORT_EGRESS).len();
+    let probe_len = format!("{}_{}", direct.display(), VSOCK_PORT_BUILD_CACHE).len();
     if probe_len < 96 {
         return Ok((direct, VsockDirGuard(None)));
     }
@@ -2230,6 +2338,88 @@ fn spawn_toolhost_bridge(
         });
         copy_userspace(vsock_read, fifo_out);
     })
+}
+
+/// Connect to a host Unix domain socket safely even when `path` exceeds Linux's
+/// 108-byte `sockaddr_un.sun_path` (`SUN_LEN`) ceiling, using an `O_PATH`
+/// parent directory descriptor and `/proc/self/fd/<fd>/<name>`.
+fn connect_unix_long_path(path: &Path) -> io::Result<UnixStream> {
+    if path.as_os_str().as_encoded_bytes().len() < 100 {
+        return UnixStream::connect(path);
+    }
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unix socket path `{}` has no parent", path.display()),
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unix socket path `{}` has no file name", path.display()),
+        )
+    })?;
+    let dir_fd = rustix::fs::open(
+        parent,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let short_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())).join(name);
+    UnixStream::connect(&short_path)
+}
+
+/// Host-side stream relay bridging Firecracker's vsock port `5003`
+/// (`<vsock_base>_5003`) directly to `kata-worker`'s per-capsule
+/// `BuildCacheProxy` Unix socket (ADR 0006 + ADR 0007).
+///
+/// Zero cache storage, credentials, or HTTP policy live inside
+/// `kata-provider-firecracker`; every request is enforced by `kata-worker`.
+fn spawn_build_cache_vsock_relay(
+    listener: UnixListener,
+    target_uds: PathBuf,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = listener.set_nonblocking(true);
+    let target = Arc::new(target_uds);
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let target_path = Arc::clone(&target);
+                    thread::spawn(move || {
+                        let Ok(upstream) = connect_unix_long_path(&target_path) else {
+                            let _ = client.shutdown(std::net::Shutdown::Both);
+                            return;
+                        };
+                        bridge_unix_streams(client, upstream);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn bridge_unix_streams(a: UnixStream, b: UnixStream) {
+    let (Ok(mut a_r), Ok(mut b_w)) = (a.try_clone(), b.try_clone()) else {
+        return;
+    };
+    let mut b_r = b;
+    let mut a_w = a;
+    let t = thread::spawn(move || {
+        let _ = io::copy(&mut a_r, &mut b_w);
+        let _ = b_w.flush();
+        let _ = b_w.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = io::copy(&mut b_r, &mut a_w);
+    let _ = a_w.flush();
+    let _ = a_w.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
 }
 
 /// Host-side L7 HTTP/HTTPS CONNECT allowlist proxy bound to Firecracker's
@@ -2498,5 +2688,55 @@ mod tests {
         assert!(validate_guest_symlink_target("a/b", "../c").is_ok());
         assert!(validate_guest_symlink_target("a/b", "../../escape").is_err());
         assert!(validate_guest_symlink_target("a/b", "/etc/shadow").is_err());
+    }
+
+    #[test]
+    fn build_cache_vsock_relay_forwards_over_long_unix_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // Construct a >115-byte target Unix socket path to exercise `O_PATH` connect.
+        let deep = dir
+            .path()
+            .join("very-long-attempt-directory-segment-0123456789")
+            .join("second-long-nested-segment-0123456789abcdef")
+            .join("third-segment");
+        fs::create_dir_all(&deep).unwrap();
+        let target_sock = deep.join("build-cache.sock");
+        assert!(target_sock.as_os_str().as_encoded_bytes().len() > 110);
+
+        // Bind target via O_PATH `/proc/self/fd/<fd>/build-cache.sock`.
+        let dir_fd = rustix::fs::open(
+            &deep,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let bind_short =
+            PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())).join("build-cache.sock");
+        let upstream_listener = UnixListener::bind(&bind_short).unwrap();
+        drop(dir_fd);
+
+        let vsock_path = dir.path().join("v.sock_5003");
+        let vsock_listener = UnixListener::bind(&vsock_path).unwrap();
+        let stop = StopFlagGuard::new();
+        spawn_build_cache_vsock_relay(vsock_listener, target_sock, stop.flag());
+
+        let upstream = thread::spawn(move || {
+            let (mut conn, _) = upstream_listener.accept().unwrap();
+            let mut req = [0u8; 4];
+            conn.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"PING");
+            conn.write_all(b"PONG").unwrap();
+            conn.flush().unwrap();
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+        });
+
+        let mut client = UnixStream::connect(&vsock_path).unwrap();
+        client.write_all(b"PING").unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"PONG");
+        upstream.join().unwrap();
     }
 }

@@ -95,6 +95,11 @@ pub struct NodeHelloPayload {
     /// Certified isolation tier provided by this node (`oci` or `microvm`).
     #[serde(default)]
     pub isolation_class: NodeIsolationClass,
+    /// Whether this node has a configured build-cache store (`--build-cache-dir`
+    /// or `--build-cache-r2`) and can serve scoped `build_cache(...)` stages
+    /// (ADR 0007). Typed boolean so a remote node cannot spoof `isolation:*`.
+    #[serde(default)]
+    pub build_cache_available: bool,
     /// Whether host containment self-check passed with zero skips (a SKIP is a FAILURE).
     pub containment_certified: bool,
     /// Whether the node confirmed its kata cgroup subtree empty before dialing (`Hello`).
@@ -705,6 +710,7 @@ mod tests {
             release: "0.0.1".to_owned(),
             executor_term_hex: "aa".repeat(32),
             isolation_class: NodeIsolationClass::Oci,
+            build_cache_available: false,
             containment_certified: true,
             subtree_clean: true,
             slots: 4,
@@ -730,6 +736,18 @@ mod tests {
         let mut downgraded = microvm_hello.clone();
         downgraded.payload.isolation_class = NodeIsolationClass::Oci;
         assert!(downgraded.verify_signature().is_err());
+
+        // Switching build_cache_available must also break the Ed25519 signature.
+        let mut bc_payload = hello.payload.clone();
+        bc_payload.build_cache_available = true;
+        let bc_hello = NodeHello::sign(bc_payload, &node_sk).unwrap();
+        assert_eq!(
+            bc_hello.verify_signature().unwrap(),
+            node_sk.verifying_key()
+        );
+        let mut tampered_bc = bc_hello;
+        tampered_bc.payload.build_cache_available = false;
+        assert!(tampered_bc.verify_signature().is_err());
 
         let welcome_payload = ControlWelcomePayload {
             protocol_version: NODE_SESSION_PROTOCOL_VERSION,

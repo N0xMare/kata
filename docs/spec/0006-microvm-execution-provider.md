@@ -129,7 +129,7 @@ Therefore `certify_firecracker`:
 
 ### 3. Split-drive Nix closure EROFS + zero-host-FS-parser `/work` sync
 
-- **Split-drive read-only EROFS layout (`FIRECRACKER_PROTOCOL_VERSION = 2`):**
+- **Split-drive read-only EROFS layout (`FIRECRACKER_PROTOCOL_VERSION = 3`):**
   - **Drive 0 (`/dev/vda`, `rootfs`):** Tiny (~3 MiB) read-only runtime EROFS
     containing ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost` and
     `/.kata/kata-harness`, `/etc/{passwd,group,hosts}`, and empty mountpoints
@@ -152,9 +152,14 @@ Therefore `certify_firecracker`:
       attempt, and `kata-provider-firecracker` re-verifies SHA-256 fail-closed
       before launching Firecracker — zero local Nix eval and zero `mkfs.erofs`
       on the node's execution hot path.
-    - **On-node fallback:** When `env_erofs_path` is omitted,
-      `kata-provider-firecracker` packs `closure_store_paths` into a cached
-      read-only `env-<hash>.erofs` under `env_cache_dir`.
+    - **On-node fallback & cross-node R2 index:** When `env_erofs_path` is
+      omitted, `kata-provider-firecracker` packs `closure_store_paths` into a
+      cached read-only `env-<hash>.erofs` under `env_cache_dir`. When
+      `--firecracker-r2-sync` is active, `R2ErofsEnvIndex`
+      (`fc-envs/v1/<environment_id>.json` pointing at CAS blob
+      `cas/<aa>/<sha256>.sha256`) hydrates and shares deterministic `env.erofs`
+      images across Firecracker nodes so a fresh node avoids rebuilding closures
+      locally before warm-snapshot lookup.
   - **Guest shims:** After mounting `/dev/vdb` on `/nix/store`, `kata-vm-init`
     mounts tiny 1 MiB `tmpfs` overlays on `/bin` and `/usr/bin` to wire
     `/bin/sh`, `/bin/busybox`, and `/usr/bin/env` (so `#!/usr/bin/env python3`
@@ -205,6 +210,25 @@ Therefore `certify_firecracker`:
     `smoltcp`/slirp tunneled over the same `vsock` port) is the clean upgrade
     path if raw-socket egress is ever required without `CAP_NET_ADMIN`.
 
+- **`build_cache` over `virtio-vsock` (ADR 0007, `NetPolicy::Offline` only):**
+  Offline shell microVMs declaring `build_cache(...)` keep zero `virtio-net`
+  NICs and zero arbitrary egress (combining `NetPolicy::Egress` with
+  `build_cache` fails closed with `build_cache_egress_unsupported`).
+  `kata-worker` runs `BuildCacheProxy` strictly inside the worker process on a
+  per-attempt Unix domain socket (`BuildCacheBridge::for_capsule_unix`,
+  `O_PATH`-safe against Linux's 108-byte `SUN_LEN`), sets
+  `FirecrackerVmPlan::build_cache_socket`, and injects only the three loopback
+  build-cache env vars (`KATA_BUILD_CACHE_URL`, `SCCACHE_WEBDAV_ENDPOINT`,
+  `SCCACHE_WEBDAV_RW_MODE`). `kata-provider-firecracker` binds
+  `<vsock_base>_5003` (`VSOCK_PORT_BUILD_CACHE = 5003`, chowning/chmodding
+  `0o660` for `jailer` when enabled) on both cold boot and warm restore,
+  relaying bytes bidirectionally to the worker UDS — zero R2 credentials or
+  cache storage ever enter `kata-provider-firecracker` or the guest. Inside the
+  guest, `kata-vm-init` binds `127.0.0.1:19201` (`GUEST_BUILD_CACHE_LISTEN`)
+  and bridges each TCP connection to `(VMADDR_CID_HOST, 5003)` ONLY when
+  `HostVsockFrame::Configure { build_cache_enabled: true, .. }` arrives (after
+  warm snapshot restore too, keeping warm snapshots zero-leakage).
+
 ### 5. Single-provider-per-node routing with strict `IsolationClass`
 
 - Execution nodes advertise `IsolationClass` (`oci` or `microvm`) in signed
@@ -220,15 +244,17 @@ Therefore `certify_firecracker`:
 ### 6. Protocol & certificate versioning
 
 - The microVM wire contract lives in a dedicated leaf crate,
-  `crates/firecracker-protocol` (`FIRECRACKER_PROTOCOL_VERSION = 2`,
+  `crates/firecracker-protocol` (`FIRECRACKER_PROTOCOL_VERSION = 3`,
   `FIRECRACKER_CERTIFICATE_VERSION = 1`), keeping `crates/provider-protocol`
   (rootless OCI `youki`) and `TOOLHOST_SOURCE_DIGEST` independently versioned
   with zero cross-coupling.
 - `crates/firecracker-protocol` defines both the host↔provider frames
   (`VmSupervisorFrame` / `VmProviderFrame` / `FirecrackerMeasuredBasis` /
-  `FirecrackerVmPlan` / optional `VmSnapshotPlan`) and the host↔guest
-  `virtio-vsock` frames (`HostVsockFrame` / `GuestVsockFrame` for `/work`
-  upload, warm-snapshot preparation, stage/toolhost execution, capture
+  `FirecrackerVmPlan` with optional `build_cache_socket` / optional
+  `VmSnapshotPlan`) and the host↔guest `virtio-vsock` frames (`HostVsockFrame`
+  including `Configure::build_cache_enabled`, `GuestVsockFrame`, and
+  `VSOCK_PORT_BUILD_CACHE = 5003` alongside control/toolhost/egress ports for
+  `/work` upload, warm-snapshot preparation, stage/toolhost execution, capture
   streaming, and post-run `/work` delta collection).
 - Every decode enforces `#[serde(deny_unknown_fields)]` and exhaustive
   destructuring.
@@ -241,9 +267,9 @@ and `kata-provider-firecracker` (`bin/kata-provider-firecracker/src/snapshot.rs`
 support optional digest-pinned warm snapshots (direct unprivileged Firecracker
 mode; `jailer` mode stays on cold boot fail-closed):
 
-- **Strict `WarmSnapshotKey` derivation:** A domain-separated BLAKE3 digest
-  (`"kata.firecracker.warm-snapshot-key.v1\0"`) with length-prefixed labeled
-  fields over ALL execution-relevant inputs:
+- **Strict portable `WarmSnapshotKey` derivation (`schema = 2`):** A
+  domain-separated BLAKE3 digest (`"kata.firecracker.warm-snapshot-key.v2\0"`)
+  with length-prefixed labeled fields over ALL execution-relevant inputs:
   - Firecracker `ExecutorTerm` digest (including the ADR 0003 S4 `harness` term)
   - `EnvironmentId` and pinned `/dev/vdb` `env.erofs` SHA-256
   - Pinned `vmlinux` SHA-256 and canonical `boot_args` SHA-256
@@ -251,12 +277,51 @@ mode; `jailer` mode stays on cold boot fail-closed):
     incorporating `kata-vm-init`, optional `kata-toolhost`, and optional `kata-harness`)
     and `kata-vm-init` SHA-256
   - Pinned `firecracker` binary SHA-256
-  - Guest `vcpu_count`, `mem_size_mib`, host `ARCH`, `cpu_template`, `kvm_api_version`
+  - Guest `vcpu_count`, `mem_size_mib`, host `ARCH`, `cpu_template`,
+    `host_cpu_compat`, `kvm_api_version`
+    - **`host_cpu_compat` CPU compatibility gate:** When `cpu_template` is
+      pinned (`Some(tmpl)`), `host_cpu_compat = "<vendor>:template:<tmpl>"`,
+      making warm snapshots portable across same-vendor KVM nodes. When
+      unpinned (`None`), `host_cpu_compat = "<vendor>:host:<blake3>"` hashes
+      `/proc/cpuinfo` vendor, family, model, stepping, and sorted feature flags
+      so incompatible bare-metal CPUs fail closed without loading foreign
+      vCPU register state.
   - Guest shim paths (`sh_path`, `busybox_path`, `env_path`, `ssl_cert_file`)
     resolved identically by `resolve_canonical_guest_shims` on both driver
     lookup and provider capture/commit so local-closure and prebuilt-EROFS
     lookup keys always match committed manifest keys.
   Moving ANY axis by 1 bit misses the store and never aliases a stale snapshot.
+- **Host-path-independent `vmstate.bin` (CWD-relative portable drives):**
+  Firecracker `PUT /snapshot/load` opens the exact `path_on_host` strings
+  embedded in `vmstate.bin` during capture. To keep snapshots portable across
+  nodes and different `--state-dir`s with zero root or mount-namespace tricks,
+  `kata-provider-firecracker` stages `<state_root>/drives/{rootfs.erofs,env.erofs}`
+  via hardlinks (falling back to read-only symlinks across filesystems) pointing
+  at the SHA-256-verified local `rootfs.erofs` and `env.erofs`, launches
+  Firecracker with `.current_dir(&drives_dir)`, and writes relative
+  `"path_on_host": "rootfs.erofs"` / `"env.erofs"` into `vm.json` on capture.
+  Restore verifies both drives strictly by SHA-256 digest (never host path
+  string equality).
+- **Cross-node Cloudflare R2 warm snapshot & EROFS sync (`crates/content-plane/src/firecracker_r2.rs`):**
+  - `R2WarmSnapshotSync` stores portable snapshots under
+    `fc-snapshots/v1/<key_hex>/{vmstate.bin,mem.bin,manifest.json}` using
+    streamed uploads/downloads (bounded RSS, SHA-256 verified) with
+    `manifest.json` written **LAST** as the atomic commit point and idempotent
+    `HEAD manifest.json` deduplication.
+  - `R2ErofsEnvIndex` stores deterministic environment indexes at
+    `fc-envs/v1/<environment_id>.json` (`ErofsEnvManifest`) referencing CAS
+    blobs at `cas/<aa>/<sha256>.sha256`.
+  - Lookup order in `FirecrackerStageDriver::resolve_warm_snapshot_for_plan`:
+    1. Ensure deterministic local `runtime.erofs` & `env.erofs` exist (fetching
+       `env.erofs` via `R2ErofsEnvIndex` when configured),
+    2. Local `WarmSnapshotStore` hit (SHA-256 + `host_cpu_compat` verified),
+    3. R2 `R2WarmSnapshotSync::fetch_to_store` hit (verifies `schema == 2`,
+       `key_hex`, `WarmSnapshotKeyInputs` including `host_cpu_compat` BEFORE
+       downloading `mem.bin`, streams + SHA-256-verifies into `StagedSnapshotDir`,
+       commits atomically `0444`/`0600`),
+    4. Cold capture (stripped of `build_cache_socket` and `egress_allow`) +
+       asynchronous background R2 publish (`env.erofs` + `vmstate.bin` ->
+       `mem.bin` -> `manifest.json` last).
 - **Atomic on-disk store & pinned LRU (`<state_dir>/fc-snapshots/<key_hex>/`, or `<worker_state>/fc-snapshots/<key_hex>/` via `with_default_warm_snapshots`):**
   - Root and entry directories are owner-only (`0700`); `WarmSnapshotStore::open`
     fails closed if an existing root path is a symlink, non-directory, wrong UID,
@@ -285,9 +350,10 @@ mode; `jailer` mode stays on cold boot fail-closed):
     `WarmSnapshotStore::acquire_verified_for_drives` and
     `kata-provider-firecracker` verify non-symlink regular snapshot backing
     files, strictly read-only permissions (`(mode & 0o222) == 0`), exact sizes,
-    exact SHA-256 of `vmstate.bin`, `mem.bin`, AND the exact `/dev/vda`
-    `rootfs.erofs` and `/dev/vdb` `env.erofs` drive paths & SHA-256 digests
-    that Firecracker will open, plus exact `WarmSnapshotKeyInputs` match.
+    exact SHA-256 of `vmstate.bin`, `mem.bin`, AND the `/dev/vda`
+    `rootfs.erofs` and `/dev/vdb` `env.erofs` backing drives staged into
+    `<state_root>/drives/`, plus exact `WarmSnapshotKeyInputs` (including
+    `host_cpu_compat`) match.
   - **Pre-`Accepted` restore & cold-boot fallback:** The provider emits
     `VmProviderFrame::Accepted` ONLY after `PUT /snapshot/load`, the
     post-restore vsock handshake, guest CRNG reseeding, guest `CLOCK_REALTIME`
@@ -334,9 +400,17 @@ mode; `jailer` mode stays on cold boot fail-closed):
   - `--firecracker-snapshot-max-entries <N>`
     (`KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES`): optional bounded-LRU entry cap
     (default `8`, must be `>= 1`; requires `--firecracker-warm-snapshots`).
+  - `--firecracker-r2-sync` (`KATA_FIRECRACKER_R2_SYNC=1`): attaches
+    `R2WarmSnapshotSync` and `R2ErofsEnvIndex` to `FirecrackerStageDriver`
+    reusing `--r2-endpoint` (`R2_ENDPOINT`), `--r2-bucket` (`R2_BUCKET`),
+    `--r2-region` (`R2_REGION`), and `R2_ACCESS_KEY_ID` /
+    `R2_SECRET_ACCESS_KEY` (refused fail-closed under `--isolation oci` or when
+    R2 configuration/credentials are incomplete).
   - On NixOS, configure declaratively via
-    `services.kata.node.firecracker.warmSnapshots.{enable,dir,maxEntries}` in
-    `nix/modules/kata-node.nix` (disabled by default).
+    `services.kata.node.firecracker.warmSnapshots.{enable,dir,maxEntries}` and
+    `services.kata.node.firecracker.r2Sync.{enable,endpoint,bucket,region}` in
+    `nix/modules/kata-node.nix` (disabled by default; R2 keys are supplied
+    strictly via `services.kata.node.environmentFile`).
 
 ## Acceptance criteria
 
@@ -371,5 +445,19 @@ mode; `jailer` mode stays on cold boot fail-closed):
      local-closure environments, fail-closed refusal on mutated `ExecutorTerm`
      or 1-byte `vmstate.bin` / `env.erofs` tampering, and key invalidation +
      clean cold-boot fallback on poisoned `PUT /snapshot/load` failure.
+  6. `build_cache` over `virtio-vsock` (`firecracker_build_cache_vsock_live`):
+     real Firecracker KVM `Offline` microVMs (zero NIC) prove `read_write` CAS
+     and WebDAV population + SHA-256 mismatch `400`, `read_only` byte-exact
+     hits (`hits == 2`) + `PUT`/`MKCOL` `403` refusals (`refused_writes >= 2`)
+     on warm-snapshot restore, and `build_cache = None` refusing `127.0.0.1:19201`
+     on the exact same zero-leakage warm snapshot.
+  7. Cross-node portable R2 warm snapshots
+     (`firecracker_cross_node_r2_warm_snapshot_live`): real Firecracker KVM +
+     real Cloudflare R2 proves Node A captures a CWD-relative portable warm
+     snapshot and publishes `vmstate.bin`, `mem.bin`, `manifest.json` (last),
+     and `fc-envs/v1/` to R2, Node B on a completely different host path with
+     an empty local snapshot & EROFS cache hydrates from R2 on turn 1 with
+     `restored_from_snapshot=true` and `< 30 ms` VMM ready, mismatched
+     `host_cpu_compat` fails closed, and teardown leaves `0` leaked R2 objects.
 - Protected properties and live cells are recorded in
   `docs/architecture/protected-properties.{md,toml}` and verified in L1 gates.

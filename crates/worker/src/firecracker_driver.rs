@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use kata_agent::adapter::{InteractiveProcess, Signal};
 use kata_agent::resource_bounds::{AmbiguousTeardown, TeardownOutcome, TeardownProbe};
+use kata_build_cache_proxy::BuildCacheMetricsSnapshot;
 use kata_content_contract::ContentPlane;
+use kata_content_plane::build_cache::BuildCacheStore;
+use kata_content_plane::firecracker_r2::{R2ErofsEnvIndex, R2WarmSnapshotSync};
 use kata_content_plane::node_cache::NodeContentCache;
 use kata_firecracker_protocol::{
     ErofsEnvManifest, FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
@@ -34,12 +37,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::unix::pipe;
 
 use crate::attempt_root::OwnedAttemptRoot;
+use crate::build_cache_bridge::{BUILD_CACHE_GUEST_PORT, BuildCacheBridge, BuildCachePlumbing};
 use crate::firecracker_runtime::{
     FirecrackerProviderHandle, certify_firecracker, firecracker_executor_term,
 };
 use crate::firecracker_snapshot::{
     PinnedWarmSnapshot, WarmSnapshotConfig, WarmSnapshotStore, capture_warm_snapshot_for_plan,
-    derive_plan_snapshot_lookup,
+    derive_plan_snapshot_lookup, ensure_local_erofs_for_plan, local_env_erofs_cache_path,
 };
 use crate::interactive_capsule::{
     ATTEMPT_IO_DIRECTORY, InteractiveLaunchRefusal, InteractivePlacement, InteractiveTeardown,
@@ -492,8 +496,18 @@ pub async fn publish_erofs_env(
     })
 }
 
+/// Telemetry captured for the most recently completed Firecracker stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirecrackerStageTelemetry {
+    pub restored_from_snapshot: bool,
+    pub snapshot_captured: bool,
+    pub snapshot_key: Option<String>,
+    pub snapshot_load_us: Option<u64>,
+    pub vmm_ready_us: Option<u64>,
+}
+
 /// Production Firecracker microVM driver implementing [`CapsuleDriver`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FirecrackerStageDriver {
     basis: FirecrackerMeasuredBasis,
     binaries: FirecrackerBinaries,
@@ -503,9 +517,39 @@ pub struct FirecrackerStageDriver {
     env_erofs: Option<FirecrackerEnvErofs>,
     jailer: Option<FirecrackerJailerConfig>,
     warm_snapshots: Option<WarmSnapshotStore>,
+    /// Optional worker-owned backing store for per-capsule `BuildCacheProxy`
+    /// listeners relayed over `virtio-vsock` port `5003` (ADR 0006 + ADR 0007).
+    build_cache_store: Option<Arc<dyn BuildCacheStore>>,
+    /// Optional cross-node Cloudflare R2 warm snapshot synchronizer.
+    r2_snapshot_sync: Option<Arc<R2WarmSnapshotSync>>,
+    /// Optional cross-node Cloudflare R2 EROFS environment index.
+    r2_erofs_index: Option<Arc<R2ErofsEnvIndex>>,
+    /// Background R2 warm snapshot publish tasks spawned after local capture.
+    pending_r2_publishes: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Last completed stage's build-cache proxy metrics snapshot (when active).
+    last_build_cache_metrics: Arc<std::sync::Mutex<Option<BuildCacheMetricsSnapshot>>>,
+    /// Last completed stage's warm-snapshot & VMM readiness telemetry.
+    last_stage_telemetry: Arc<std::sync::Mutex<Option<FirecrackerStageTelemetry>>>,
     /// The node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4), bound once a
     /// remote node session's welcome is verified; unbound on a co-located worker.
     lease_deadlines: Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>>,
+}
+
+impl std::fmt::Debug for FirecrackerStageDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirecrackerStageDriver")
+            .field("worker_state", &self.worker_state)
+            .field("env_erofs", &self.env_erofs)
+            .field("jailer", &self.jailer)
+            .field("warm_snapshots", &self.warm_snapshots)
+            .field(
+                "build_cache_backend",
+                &self.build_cache_store.as_ref().map(|s| s.backend_name()),
+            )
+            .field("r2_snapshot_sync", &self.r2_snapshot_sync.is_some())
+            .field("r2_erofs_index", &self.r2_erofs_index.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FirecrackerStageDriver {
@@ -526,6 +570,12 @@ impl FirecrackerStageDriver {
             env_erofs: None,
             jailer: None,
             warm_snapshots: None,
+            build_cache_store: None,
+            r2_snapshot_sync: None,
+            r2_erofs_index: None,
+            pending_r2_publishes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            last_build_cache_metrics: Arc::new(std::sync::Mutex::new(None)),
+            last_stage_telemetry: Arc::new(std::sync::Mutex::new(None)),
             lease_deadlines: Arc::default(),
         })
     }
@@ -614,11 +664,67 @@ impl FirecrackerStageDriver {
         self.warm_snapshots.as_ref()
     }
 
-    /// Resolve a verified [`PinnedWarmSnapshot`] for `plan` (or capture one when
-    /// `capture_on_miss` is enabled), returning `(pinned, captured_fresh)` or
-    /// falling back fail-closed to `None` (cold boot) on any mismatch,
-    /// corruption, or unsupported mode (such as `jailer`).
-    fn resolve_warm_snapshot_for_plan(
+    /// Attach a worker-owned [`BuildCacheStore`] so shell capsules declaring
+    /// `build_cache(...)` receive a per-capsule `BuildCacheProxy` relayed over
+    /// `virtio-vsock` port `5003` (ADR 0006 + ADR 0007).
+    #[must_use]
+    pub fn with_build_cache_store(mut self, store: Arc<dyn BuildCacheStore>) -> Self {
+        self.build_cache_store = Some(store);
+        self
+    }
+
+    /// Attach a cross-node Cloudflare R2 warm snapshot synchronizer
+    /// (`fc-snapshots/v1/<key_hex>/`, ADR 0006 §7).
+    #[must_use]
+    pub fn with_r2_snapshot_sync(mut self, sync: Arc<R2WarmSnapshotSync>) -> Self {
+        self.r2_snapshot_sync = Some(sync);
+        self
+    }
+
+    /// Attach a cross-node Cloudflare R2 EROFS environment index
+    /// (`fc-envs/v1/<environment_id>.json`, ADR 0006 §7).
+    #[must_use]
+    pub fn with_r2_erofs_index(mut self, index: Arc<R2ErofsEnvIndex>) -> Self {
+        self.r2_erofs_index = Some(index);
+        self
+    }
+
+    /// Await all background R2 warm snapshot publish tasks spawned by this driver.
+    pub async fn flush_r2_publishes(&self) {
+        let handles = {
+            let mut guard = self.pending_r2_publishes.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    /// Snapshot of the most recently completed stage's build-cache proxy metrics.
+    #[must_use]
+    pub fn last_build_cache_metrics(&self) -> Option<BuildCacheMetricsSnapshot> {
+        self.last_build_cache_metrics.lock().ok().and_then(|g| *g)
+    }
+
+    /// Snapshot of the most recently completed stage's warm-snapshot & VMM timing telemetry.
+    #[must_use]
+    pub fn last_stage_telemetry(&self) -> Option<FirecrackerStageTelemetry> {
+        self.last_stage_telemetry
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Resolve a verified [`PinnedWarmSnapshot`] for `plan` following the
+    /// cross-node lookup hierarchy:
+    /// 1. Local `WarmSnapshotStore` hit (SHA-256 + `host_cpu_compat` verified),
+    /// 2. Cloudflare R2 `fc-snapshots/v1/<key_hex>/` hit + atomic local commit,
+    /// 3. Cold warm-snapshot capture (when `capture_on_miss` is enabled) +
+    ///    asynchronous R2 publish (`vmstate.bin` -> `mem.bin` -> `manifest.json` LAST).
+    ///
+    /// Falls back fail-closed to `None` (cold boot) on any mismatch, corruption,
+    /// or unsupported mode (such as `jailer`).
+    async fn resolve_warm_snapshot_for_plan(
         &self,
         plan: &FirecrackerVmPlan,
         capture_spool_dir: &Path,
@@ -635,39 +741,192 @@ impl FirecrackerStageDriver {
             }
         };
 
-        if let Some((inputs, rootfs_path, env_path)) =
-            derive_plan_snapshot_lookup(&self.basis, &executor_term, plan)
-        {
-            match store.acquire_verified_for_drives(&inputs, &rootfs_path, &env_path) {
-                Ok(Some(pinned)) => return Some((pinned, false)),
-                Ok(None) => {}
-                Err(refusal) => {
+        // Ensure deterministic local EROFS drives exist BEFORE key derivation so
+        // a brand-new node with an empty local cache can hit R2 on turn 1.
+        let mut lookup = derive_plan_snapshot_lookup(&self.basis, &executor_term, plan);
+        if lookup.is_none() && (self.r2_snapshot_sync.is_some() || store.config().capture_on_miss) {
+            if plan.env_erofs_path.is_none()
+                && let Some(ref erofs_idx) = self.r2_erofs_index
+            {
+                let env_dst = local_env_erofs_cache_path(
+                    Path::new(&plan.env_cache_dir),
+                    &plan.environment_id,
+                    &plan.closure_store_paths,
+                );
+                if !env_dst.is_file() {
+                    let _ = erofs_idx
+                        .fetch_or_publish(&plan.environment_id, &env_dst, None)
+                        .await;
+                }
+            }
+            let basis_c = self.basis.clone();
+            let plan_c = plan.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || ensure_local_erofs_for_plan(&basis_c, &plan_c))
+                    .await;
+            lookup = derive_plan_snapshot_lookup(&self.basis, &executor_term, plan);
+        }
+
+        if let Some((inputs, rootfs_path, env_path)) = lookup {
+            // 1. Local hit (SHA-256 + host_cpu_compat verified).
+            let store_c = store.clone();
+            let inputs_c = inputs.clone();
+            let rootfs_c = rootfs_path.clone();
+            let env_c = env_path.clone();
+            let local_res = tokio::task::spawn_blocking(move || {
+                store_c.acquire_verified_for_drives(&inputs_c, &rootfs_c, &env_c)
+            })
+            .await;
+            match local_res {
+                Ok(Ok(Some(pinned))) => return Some((pinned, false)),
+                Ok(Ok(None)) => {}
+                Ok(Err(refusal)) => {
                     tracing::warn!(
                         %refusal,
                         "firecracker warm snapshot refused fail-closed; falling back to cold boot"
                     );
                     return None;
                 }
+                Err(err) => {
+                    tracing::warn!(%err, "firecracker warm snapshot local lookup task failed");
+                    return None;
+                }
+            }
+
+            // 2. Cross-node R2 hit + verify + atomic commit locally.
+            if let Some(ref r2) = self.r2_snapshot_sync {
+                match store
+                    .fetch_from_r2(r2, &inputs, &rootfs_path, &env_path)
+                    .await
+                {
+                    Ok(Some(pinned)) => {
+                        tracing::info!(
+                            snapshot_key = %pinned.key(),
+                            "firecracker warm snapshot hydrated from R2 and committed locally"
+                        );
+                        return Some((pinned, false));
+                    }
+                    Ok(None) => {}
+                    Err(refusal) => {
+                        tracing::warn!(
+                            %refusal,
+                            "firecracker R2 warm snapshot refused fail-closed; falling back to cold boot"
+                        );
+                        return None;
+                    }
+                }
             }
         }
 
+        // 3. Cold warm-snapshot capture (strictly pre-assignment idle: ZERO
+        //    build_cache_socket and ZERO egress_allow!) + async R2 publish.
         if store.config().capture_on_miss {
             let mut cap_plan = plan.clone();
             cap_plan.vm_id = format!("{}-cap", plan.vm_id);
-            match capture_warm_snapshot_for_plan(
-                store,
-                &self.binaries.provider_bin,
-                &self.basis,
-                &executor_term,
-                cap_plan,
-                capture_spool_dir,
-            ) {
-                Ok((pinned, _)) => return Some((pinned, true)),
-                Err(err) => {
+            cap_plan.build_cache_socket = None;
+            cap_plan.egress_allow = Vec::new();
+            let store_c = store.clone();
+            let provider_bin = self.binaries.provider_bin.clone();
+            let basis_c = self.basis.clone();
+            let spool_c = capture_spool_dir.to_path_buf();
+            let cap_res = tokio::task::spawn_blocking(move || {
+                capture_warm_snapshot_for_plan(
+                    &store_c,
+                    &provider_bin,
+                    &basis_c,
+                    &executor_term,
+                    cap_plan,
+                    &spool_c,
+                )
+            })
+            .await;
+            match cap_res {
+                Ok(Ok((pinned, _))) => {
+                    if self.r2_snapshot_sync.is_some() || self.r2_erofs_index.is_some() {
+                        let r2_snap = self.r2_snapshot_sync.clone();
+                        let r2_erofs = self.r2_erofs_index.clone();
+                        let key_hex = pinned.key().as_hex();
+                        let snap_dir = pinned.snapshot_dir();
+                        let env_id = plan.environment_id.clone();
+                        let env_erofs_local = if plan.env_erofs_path.is_none() {
+                            Some(local_env_erofs_cache_path(
+                                Path::new(&plan.env_cache_dir),
+                                &plan.environment_id,
+                                &plan.closure_store_paths,
+                            ))
+                        } else {
+                            None
+                        };
+                        let env_manifest_opt = env_erofs_local.as_ref().and_then(|p| {
+                            let size_bytes = fs::metadata(p).ok()?.len();
+                            let inputs = &pinned.manifest().inputs;
+                            Some(ErofsEnvManifest {
+                                schema: 1,
+                                label: env_id.clone(),
+                                system: format!("{}-linux", std::env::consts::ARCH),
+                                sha256: inputs.env_erofs_sha256.clone(),
+                                size_bytes,
+                                roots: plan.closure_store_paths.clone(),
+                                path_prepend: plan.path_prepend.clone(),
+                                closure_count: plan.closure_store_paths.len(),
+                                closure_store_paths: plan.closure_store_paths.clone(),
+                                busybox_path: inputs.busybox_path.clone(),
+                                sh_path: inputs.sh_path.clone(),
+                                env_path: inputs.env_path.clone(),
+                                ssl_cert_file: inputs.ssl_cert_file.clone(),
+                            })
+                        });
+                        let handle = tokio::spawn(async move {
+                            if let (Some(erofs_idx), Some(env_path), Some(env_manifest)) =
+                                (r2_erofs, env_erofs_local, env_manifest_opt)
+                            {
+                                match erofs_idx
+                                    .fetch_or_publish(
+                                        &env_id,
+                                        &env_path,
+                                        Some((&env_path, &env_manifest)),
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => tracing::info!(
+                                        environment_id = %env_id,
+                                        action = ?res,
+                                        "firecracker env.erofs synced to R2 index"
+                                    ),
+                                    Err(err) => tracing::warn!(
+                                        environment_id = %env_id,
+                                        %err,
+                                        "firecracker env.erofs R2 publish failed"
+                                    ),
+                                }
+                            }
+                            if let Some(r2) = r2_snap {
+                                match r2.publish_from_store(&key_hex, &snap_dir).await {
+                                    Ok(published) => tracing::info!(
+                                        snapshot_key = %key_hex,
+                                        published,
+                                        "firecracker warm snapshot published to R2"
+                                    ),
+                                    Err(err) => tracing::warn!(
+                                        snapshot_key = %key_hex,
+                                        %err,
+                                        "firecracker warm snapshot R2 publish failed"
+                                    ),
+                                }
+                            }
+                        });
+                        self.pending_r2_publishes.lock().await.push(handle);
+                    }
+                    return Some((pinned, true));
+                }
+                Ok(Err(err)) => {
                     tracing::warn!(
                         %err,
                         "firecracker warm snapshot capture failed; falling back to cold boot"
                     );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "firecracker warm snapshot capture task panicked");
                 }
             }
         }
@@ -815,6 +1074,7 @@ impl FirecrackerStageDriver {
             cgroup_parent,
             boot_args: self.boot_args.clone(),
             egress_allow,
+            build_cache_socket: None,
             measured_basis: self.basis.clone(),
             snapshot: None,
             mode,
@@ -1028,14 +1288,48 @@ impl CapsuleDriver for FirecrackerStageDriver {
         attempt_tag: &str,
         request: &OciStageRequest<'_>,
         assign_by: Instant,
-        mut cancel: tokio::sync::oneshot::Receiver<String>,
+        cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<OciStageOutput, OciDriveRefusal> {
-        if request.capsule.build_cache().is_some() {
-            return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
-                "build_cache_microvm_unsupported: Firecracker microVM isolation does not support \
-                 capsule build_cache proxies; omit build_cache or run on an OCI worker (ADR 0007)"
-                    .to_owned(),
-            )));
+        self.drive_capsule_with_build_cache(attempt_tag, request, assign_by, cancel, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn drive_capsule_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: Instant,
+        mut cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<Arc<dyn BuildCacheStore>>,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
+        let effective_store = build_cache_store.or_else(|| self.build_cache_store.clone());
+        if let Some(policy) = request.capsule.build_cache() {
+            if matches!(request.capsule.network(), CapsuleNetwork::Egress { .. }) {
+                return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                    "build_cache_egress_unsupported: combining `network: egress` with \
+                     `build_cache` is unsupported; `build_cache` is supported on `network: \
+                     offline` shell stages only (ADR 0007)"
+                        .to_owned(),
+                )));
+            }
+            if matches!(request.capsule.process(), CapsuleProcess::Agent(_)) {
+                return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                    "build_cache_requires_shell: capsule build_cache is supported only on shell \
+                     stages, not agent turns (ADR 0007)"
+                        .to_owned(),
+                )));
+            }
+            if effective_store.is_none() {
+                return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                    format!(
+                        "build_cache_store_unconfigured: capsule declares build_cache scope `{}` \
+                         ({}) but this worker has no BuildCacheStore configured",
+                        policy.scope(),
+                        policy.mode().as_tag(),
+                    ),
+                )));
+            }
         }
         let attempt_root = OwnedAttemptRoot::acquire(&self.attempt_root(attempt_tag))
             .map_err(OciDriveRefusal::AttemptRootUnavailable)?;
@@ -1101,10 +1395,27 @@ impl CapsuleDriver for FirecrackerStageDriver {
             ))));
         }
 
+        // Bind per-capsule worker-owned `BuildCacheProxy` on Unix socket inside
+        // `state_root` (`O_PATH`-safe against 108B `SUN_LEN`). Zero R2 creds or
+        // cache storage cross into `kata-provider-firecracker` or the guest.
+        let build_cache_sock_path = state_root.join("build-cache.sock");
+        let build_cache_bridge = match BuildCacheBridge::for_capsule_unix(
+            request.capsule,
+            &build_cache_sock_path,
+            effective_store,
+        ) {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                attempt_root.remove(attempt_tag, "plan_refused");
+                return Err(OciDriveRefusal::PlanRefused(err));
+            }
+        };
+
         let resolved_env = match &self.env_erofs {
             Some(src) => match src.resolve(attempt_tag).await {
                 Ok(env) => Some(env),
                 Err(err) => {
+                    let _ = build_cache_bridge.shutdown().await;
                     attempt_root.remove(attempt_tag, "env_erofs_unavailable");
                     return Err(OciDriveRefusal::ProviderLaunchRefused(err));
                 }
@@ -1114,7 +1425,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
-        let shell_env = if request.capsule.shell_capture().is_some() {
+        let mut shell_env = if request.capsule.shell_capture().is_some() {
             vec![(
                 kata_types::execution_contract::KATA_OUTPUT_JSON_ENV.to_owned(),
                 kata_types::execution_contract::SHELL_OUTPUT_JSON_GUEST_PATH.to_owned(),
@@ -1122,6 +1433,23 @@ impl CapsuleDriver for FirecrackerStageDriver {
         } else {
             Vec::new()
         };
+        if let Some(policy) = request.capsule.build_cache() {
+            let guest_plumbing =
+                match BuildCachePlumbing::loopback(BUILD_CACHE_GUEST_PORT, policy.mode()) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = build_cache_bridge.shutdown().await;
+                        if let Some(ref dir) = vm_cgroup {
+                            let _ = fs::remove_dir(dir);
+                        }
+                        attempt_root.remove(attempt_tag, "plan_refused");
+                        return Err(OciDriveRefusal::PlanRefused(err));
+                    }
+                };
+            for (k, v) in guest_plumbing.guest_env_pairs() {
+                shell_env.push((k.to_owned(), v));
+            }
+        }
         let mut plan = self.build_plan(
             attempt_tag,
             request,
@@ -1136,17 +1464,12 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 cwd: "/work".to_owned(),
             },
         );
+        if build_cache_bridge.is_active() {
+            plan.build_cache_socket = Some(build_cache_sock_path.to_string_lossy().into_owned());
+        }
         let (snapshot_pin, snapshot_captured) = if self.warm_snapshots.is_some() {
-            let driver_clone = self.clone();
-            let plan_clone = plan.clone();
             let cap_spool = state_root.join("snap-capture-spool");
-            match tokio::task::spawn_blocking(move || {
-                driver_clone.resolve_warm_snapshot_for_plan(&plan_clone, &cap_spool)
-            })
-            .await
-            .ok()
-            .flatten()
-            {
+            match self.resolve_warm_snapshot_for_plan(&plan, &cap_spool).await {
                 Some((pin, captured)) => (Some(pin), captured),
                 None => (None, false),
             }
@@ -1179,6 +1502,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let (lease_ns, lease_rx) = match gate {
             Ok(gate) => gate,
             Err(refusal) => {
+                let _ = build_cache_bridge.shutdown().await;
                 if let Some(ref dir) = vm_cgroup {
                     let _ = fs::remove_dir(dir);
                 }
@@ -1210,6 +1534,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let launched = match launched_join {
             Ok(res) => res,
             Err(e) => {
+                let _ = build_cache_bridge.shutdown().await;
                 if let Some(ref dir) = vm_cgroup {
                     let _ = fs::remove_dir(dir);
                 }
@@ -1223,6 +1548,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let (handle, vmm_pid, _snapshot_pin) = match launched {
             Ok(triple) => triple,
             Err(err) => {
+                let _ = build_cache_bridge.shutdown().await;
                 if let Some(ref dir) = vm_cgroup {
                     let _ = fs::remove_dir(dir);
                 }
@@ -1246,6 +1572,10 @@ impl CapsuleDriver for FirecrackerStageDriver {
 
         tokio::select! {
             res = &mut wait_task => {
+                let bc_metrics = build_cache_bridge.shutdown().await;
+                if let Ok(mut slot) = self.last_build_cache_metrics.lock() {
+                    *slot = bc_metrics;
+                }
                 let outcome = match res {
                     Ok(Ok(o)) => o,
                     Ok(Err(err)) => {
@@ -1261,6 +1591,15 @@ impl CapsuleDriver for FirecrackerStageDriver {
                         )));
                     }
                 };
+                if let Ok(mut guard) = self.last_stage_telemetry.lock() {
+                    *guard = Some(FirecrackerStageTelemetry {
+                        restored_from_snapshot: outcome.restored_from_snapshot,
+                        snapshot_captured,
+                        snapshot_key: snapshot_key_hex.clone(),
+                        snapshot_load_us: outcome.snapshot_load_us,
+                        vmm_ready_us: outcome.vmm_ready_us,
+                    });
+                }
                 tracing::info!(
                     attempt_tag,
                     restored_from_snapshot = outcome.restored_from_snapshot,
@@ -1268,6 +1607,9 @@ impl CapsuleDriver for FirecrackerStageDriver {
                     snapshot_key = snapshot_key_hex.as_deref().unwrap_or("none"),
                     snapshot_load_us = outcome.snapshot_load_us,
                     vmm_ready_us = outcome.vmm_ready_us,
+                    build_cache_hits = bc_metrics.as_ref().map(|m| m.hits),
+                    build_cache_puts = bc_metrics.as_ref().map(|m| m.puts),
+                    build_cache_refused_writes = bc_metrics.as_ref().map(|m| m.refused_writes),
                     exit_code = outcome.exit_code,
                     "firecracker stage completed"
                 );
@@ -1321,6 +1663,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 }
                 let teardown = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
                 let _ = wait_task.await;
+                let _ = build_cache_bridge.shutdown().await;
                 if teardown.is_confirmed() {
                     attempt_root.remove(attempt_tag, "stopped");
                 } else {
@@ -1337,27 +1680,6 @@ impl CapsuleDriver for FirecrackerStageDriver {
         }
     }
 
-    async fn drive_capsule_with_build_cache(
-        &self,
-        attempt_tag: &str,
-        request: &OciStageRequest<'_>,
-        assign_by: Instant,
-        cancel: tokio::sync::oneshot::Receiver<String>,
-        _build_cache_store: Option<
-            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
-        >,
-    ) -> Result<OciStageOutput, OciDriveRefusal> {
-        if request.capsule.build_cache().is_some() {
-            return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
-                "build_cache_microvm_unsupported: Firecracker microVM isolation does not support \
-                 capsule build_cache proxies; omit build_cache or run on an OCI worker (ADR 0007)"
-                    .to_owned(),
-            )));
-        }
-        self.drive_capsule(attempt_tag, request, assign_by, cancel)
-            .await
-    }
-
     async fn launch_interactive(
         &self,
         attempt_tag: &str,
@@ -1366,8 +1688,8 @@ impl CapsuleDriver for FirecrackerStageDriver {
         if request.capsule.build_cache().is_some() {
             return Err(InteractiveLaunchRefusal::Placement(
                 OciDriveRefusal::PlanRefused(KataError::Validation(
-                    "build_cache_microvm_unsupported: Firecracker microVM isolation does not \
-                     support capsule build_cache proxies (ADR 0007)"
+                    "build_cache_requires_shell: capsule build_cache is supported only on shell \
+                     stages, not interactive agent turns (ADR 0007)"
                         .to_owned(),
                 )),
             ));
@@ -1544,16 +1866,10 @@ impl CapsuleDriver for FirecrackerStageDriver {
             },
         );
         let snapshot_pin = if self.warm_snapshots.is_some() {
-            let driver_clone = self.clone();
-            let plan_clone = plan.clone();
             let cap_spool = state_root.join("snap-capture-spool");
-            tokio::task::spawn_blocking(move || {
-                driver_clone.resolve_warm_snapshot_for_plan(&plan_clone, &cap_spool)
-            })
-            .await
-            .ok()
-            .flatten()
-            .map(|(pin, _)| pin)
+            self.resolve_warm_snapshot_for_plan(&plan, &cap_spool)
+                .await
+                .map(|(pin, _)| pin)
         } else {
             None
         };
@@ -2035,6 +2351,12 @@ mod tests {
             env_erofs: None,
             jailer: None,
             warm_snapshots: None,
+            build_cache_store: None,
+            r2_snapshot_sync: None,
+            r2_erofs_index: None,
+            pending_r2_publishes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            last_build_cache_metrics: Arc::new(std::sync::Mutex::new(None)),
+            last_stage_telemetry: Arc::new(std::sync::Mutex::new(None)),
             lease_deadlines: Arc::default(),
         };
 
@@ -2114,42 +2436,107 @@ mod tests {
         };
         let assign_by = Instant::now() + std::time::Duration::from_secs(30);
 
-        // 1. Direct `drive_capsule` must refuse fail-closed BEFORE creating attempt root or spawning.
+        // 1. Direct `drive_capsule` without a configured store must refuse fail-closed
+        //    with `build_cache_store_unconfigured` BEFORE creating attempt root or spawning.
         let (_tx1, rx1) = tokio::sync::oneshot::channel();
         let err1 = driver
-            .drive_capsule("fc-bc-direct", &req, assign_by, rx1)
+            .drive_capsule("fc-bc-no-store", &req, assign_by, rx1)
             .await
             .err()
-            .expect("FirecrackerStageDriver::drive_capsule must refuse build_cache");
+            .expect("FirecrackerStageDriver::drive_capsule without store must refuse build_cache");
         match &err1 {
             OciDriveRefusal::PlanRefused(KataError::Validation(msg)) => {
                 assert!(
-                    msg.contains("build_cache_microvm_unsupported"),
-                    "expected build_cache_microvm_unsupported, got: {msg}"
+                    msg.contains("build_cache_store_unconfigured"),
+                    "expected build_cache_store_unconfigured, got: {msg}"
                 );
             }
             other => panic!("expected PlanRefused(Validation), got: {other:?}"),
         }
 
-        // 2. `drive_capsule_with_build_cache` (even with a real store attached) must also refuse fail-closed.
+        // 2. Combining `CapsuleNetwork::Egress` + `build_cache` (even with a real store)
+        //    must refuse fail-closed with `build_cache_egress_unsupported`.
         let store = Arc::new(LocalBuildCacheStore::new(dir.path().join("bc-store")).unwrap());
+        let egress_capsule = Capsule::new(
+            OccurrenceId(ContentHash::new([1; 32])),
+            PreparedActionId(ContentHash::new([2; 32])),
+            EnvironmentId(ContentHash::new([3; 32])),
+            platform.id(),
+            vec![map("/work", 20), map("/out", 21), map("/tmp", 22)],
+            CapsuleProcess::Command {
+                argv: vec!["/bin/true".into()],
+            },
+            CapsuleNetwork::Egress {
+                allowlist: std::collections::BTreeSet::from([
+                    kata_types::execution_contract::EgressAuthority::new("example.com", 443)
+                        .unwrap(),
+                ]),
+            },
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 5_000,
+                output_bytes: 1024 * 1024,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: kata_types::execution_contract::CAPSULE_RESULT_BYTES,
+                result_entries: kata_types::execution_contract::CAPSULE_RESULT_ENTRIES,
+                work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .expect("valid egress capsule")
+        .with_build_cache(BuildCachePolicy::read_only("rust-deps").unwrap());
+        let egress_req = OciStageRequest {
+            capsule: &egress_capsule,
+            environment: &env,
+            network: NetPolicy::Host,
+            trees: &PanicTrees,
+            source: &PanicBlobs,
+            probe: &PanicProbe,
+            execution_id: ulid::Ulid::new(),
+            intake: None,
+        };
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
         let err2 = driver
-            .drive_capsule_with_build_cache("fc-bc-store", &req, assign_by, rx2, Some(store))
+            .drive_capsule_with_build_cache(
+                "fc-bc-egress",
+                &egress_req,
+                assign_by,
+                rx2,
+                Some(store),
+            )
             .await
             .err()
-            .expect(
-                "FirecrackerStageDriver::drive_capsule_with_build_cache must refuse build_cache",
-            );
+            .expect("FirecrackerStageDriver must refuse egress + build_cache");
         match &err2 {
             OciDriveRefusal::PlanRefused(KataError::Validation(msg)) => {
                 assert!(
-                    msg.contains("build_cache_microvm_unsupported"),
-                    "expected build_cache_microvm_unsupported, got: {msg}"
+                    msg.contains("build_cache_egress_unsupported"),
+                    "expected build_cache_egress_unsupported, got: {msg}"
                 );
             }
             other => panic!("expected PlanRefused(Validation), got: {other:?}"),
         }
+
+        // 3. `launch_interactive` must refuse `build_cache` with `build_cache_requires_shell`.
+        let err3 = driver
+            .launch_interactive("fc-bc-interactive", &req)
+            .await
+            .err()
+            .expect("FirecrackerStageDriver::launch_interactive must refuse build_cache");
+        match &err3 {
+            InteractiveLaunchRefusal::Placement(OciDriveRefusal::PlanRefused(
+                KataError::Validation(msg),
+            )) => {
+                assert!(
+                    msg.contains("build_cache_requires_shell"),
+                    "expected build_cache_requires_shell, got: {msg}"
+                );
+            }
+            other => panic!("expected build_cache_requires_shell refusal, got: {other:?}"),
+        }
+
         assert!(
             !worker_state.exists(),
             "no attempt root or worker state should be created on early build_cache refusal"

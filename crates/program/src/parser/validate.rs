@@ -930,9 +930,6 @@ fn validate_sandbox(def: &WorkflowDefinition) -> KataResult<()> {
 ///   posture is not [`NetPolicy::Offline`] (whether via inline
 ///   `sandbox_profile(net = "host")`, a named workflow profile with
 ///   `net = "host"`, or `sandbox = "host"`).
-/// * Any stage carrying `build_cache: Some(_)` whose resolved sandbox isolation
-///   class is [`kata_types::sandbox::IsolationClass::MicroVm`] (inline or named
-///   profile).
 fn validate_build_cache(def: &WorkflowDefinition) -> KataResult<()> {
     use kata_types::agent::BackendType;
     use kata_types::workflow::AgentSelector;
@@ -957,32 +954,19 @@ fn validate_build_cache(def: &WorkflowDefinition) -> KataResult<()> {
                 stage_id.0
             )));
         }
-        let (resolved_net, resolved_isolation) = match stage.sandbox.as_ref() {
-            None => (NetPolicy::Offline, None),
-            Some(SandboxRef::Inline(profile)) => (profile.net.clone(), profile.isolation),
+        let resolved_net = match stage.sandbox.as_ref() {
+            None => NetPolicy::Offline,
+            Some(SandboxRef::Inline(profile)) => profile.net.clone(),
             Some(SandboxRef::Named(name)) => def
                 .sandbox_profiles
                 .get(name)
-                .map_or((NetPolicy::Offline, None), |profile| {
-                    (profile.net.clone(), profile.isolation)
-                }),
+                .map_or(NetPolicy::Offline, |profile| profile.net.clone()),
         };
         if !matches!(resolved_net, NetPolicy::Offline) {
             return Err(KataError::Validation(format!(
                 "build_cache_egress_unsupported: stage \"{}\" declares `build_cache` alongside \
                  `net = \"host\"` (egress); scoped build_cache is supported on `net = \"offline\"` \
-                 stages only because rootless OCI authorizes at most one guest `hand-listener` hook",
-                stage_id.0
-            )));
-        }
-        if matches!(
-            resolved_isolation,
-            Some(kata_types::sandbox::IsolationClass::MicroVm)
-        ) {
-            return Err(KataError::Validation(format!(
-                "build_cache_microvm_unsupported: stage \"{}\" declares `build_cache` alongside \
-                 `isolation = \"microvm\"`; scoped build_cache is currently supported on rootless \
-                 OCI (`isolation = \"oci\"`) capsules only",
+                 stages only (ADR 0007)",
                 stage_id.0
             )));
         }

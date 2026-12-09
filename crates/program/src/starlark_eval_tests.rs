@@ -2160,22 +2160,6 @@ workflow("bad", root = [s])
             "build_cache_egress_unsupported",
         ),
         (
-            "inline microvm sandbox",
-            r#"
-s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(isolation = "microvm"), build_cache = build_cache("proj"))
-workflow("bad", root = [s])
-"#,
-            "build_cache_microvm_unsupported",
-        ),
-        (
-            "named microvm sandbox",
-            r#"
-s = stage(id = "s", agent = "shell", run = "true", sandbox = "vm_only", build_cache = build_cache("proj"))
-workflow("bad", root = [s], sandbox_profiles = {"vm_only": sandbox_profile(isolation = "microvm")})
-"#,
-            "build_cache_microvm_unsupported",
-        ),
-        (
             "scope traversal",
             r#"
 s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("a..b"))
@@ -2288,6 +2272,50 @@ workflow("bad", root = [s])
         assert!(
             err.contains(needle),
             "{label}: expected error containing {needle:?}, got: {err}"
+        );
+    }
+
+    // Offline Firecracker microVM sandboxes (inline and named profiles) allow build_cache
+    // over virtio-vsock (ADR 0006 + ADR 0007).
+    for (label, pack) in [
+        (
+            "inline microvm sandbox with build_cache",
+            r#"
+s = stage(
+    id = "s",
+    agent = "shell",
+    run = "true",
+    sandbox = sandbox_profile(isolation = "microvm"),
+    build_cache = build_cache("proj", mode = "read_write"),
+)
+workflow("ok", root = [s])
+"#,
+        ),
+        (
+            "named microvm sandbox with build_cache",
+            r#"
+s = stage(
+    id = "s",
+    agent = "shell",
+    run = "true",
+    sandbox = "vm_only",
+    build_cache = build_cache("proj", mode = "read_only"),
+)
+workflow("ok", root = [s], sandbox_profiles = {"vm_only": sandbox_profile(isolation = "microvm")})
+"#,
+        ),
+    ] {
+        let compiled =
+            crate::execution_program::compile_starlark_execution_program(pack, "ok.star", &[])
+                .unwrap_or_else(|e| panic!("{label}: must compile cleanly: {e}"));
+        let stage = compiled
+            .stages
+            .values()
+            .next()
+            .expect("compiled stage present");
+        assert!(
+            stage.policies.build_cache.is_some(),
+            "{label}: compiled stage must preserve build_cache policy"
         );
     }
 

@@ -43,9 +43,10 @@ Workflows opt in per deterministic shell stage in Starlark via the native
 `build_cache(scope, mode="read_only", max_object_bytes=None, max_write_bytes=None)`
 helper passed to `stage(..., build_cache=...)` (and forwarded by
 `workflows/std/kata/std.star` shell helpers). `kata check` (`validate_build_cache`)
-and capsule assembly (`assemble_capsule`) refuse non-shell stages, egress or
-host-sandbox stages, invalid scopes/modes/limits, and `isolation = "microvm"`
-fail-closed (`build_cache_microvm_unsupported`).
+and capsule assembly (`assemble_capsule`) allow both `isolation = "oci"` and
+`isolation = "microvm"` offline shell stages, and refuse non-shell stages
+(`build_cache_requires_shell`), egress or host-sandbox stages
+(`build_cache_egress_unsupported`), and invalid scopes/modes/limits fail-closed.
 
 `Capsule` carries an optional `build_cache: Option<BuildCachePolicy>` field
 serialized with `#[serde(default, skip_serializing_if = "Option::is_none")]`:
@@ -150,26 +151,47 @@ beside `egress_handoff` and `oci_bundle`:
     closed if a capsule attempts to combine `CapsuleNetwork::Egress` with
     `build_cache: Some(_)` (which would require two `hand-listener` hooks).
 
-- **Operator CLI & NixOS opt-in (`kata-worker connect`, disabled by default):**
+  - **Firecracker microVM `virtio-vsock` path (`FirecrackerStageDriver`):**
+    `FirecrackerStageDriver::drive_capsule_with_build_cache` refuses
+    `CapsuleNetwork::Egress` (`build_cache_egress_unsupported`) and
+    interactive agent turns (`build_cache_requires_shell`), spawns
+    `BuildCacheBridge::for_capsule_unix` inside `kata-worker` at
+    `<state_root>/build-cache.sock` (`O_PATH`-safe against `SUN_LEN`), injects
+    `BuildCachePlumbing::loopback(19201, mode)?.guest_env_pairs()` into
+    `shell_env`, sets `FirecrackerVmPlan::build_cache_socket`, and shuts down
+    the bridge on every completion, refusal, and cancel path.
+    `kata-provider-firecracker` binds `<vsock_base>_5003`
+    (`VSOCK_PORT_BUILD_CACHE = 5003`) on both cold boot and warm restore,
+    relaying bytes to the worker UDS with zero R2 credentials or cache storage
+    in the provider or guest; `kata-vm-init` binds guest `127.0.0.1:19201`
+    only when `HostVsockFrame::Configure { build_cache_enabled: true, .. }`
+    arrives (post-restore too, keeping warm snapshots zero-leakage).
+
+- **Operator CLI, Node Capabilities & NixOS opt-in (`kata-worker connect`, disabled by default):**
   - `--build-cache-dir <path>` (`KATA_BUILD_CACHE_DIR`): attaches a
-    `LocalBuildCacheStore` to `OciStageDriver::with_build_cache_store` on
-    `--isolation oci` nodes.
+    `LocalBuildCacheStore` to either `OciStageDriver::with_build_cache_store`
+    (`--isolation oci`) or `FirecrackerStageDriver::with_build_cache_store`
+    (`--isolation microvm`).
   - `--build-cache-r2` (`KATA_BUILD_CACHE_R2=1`): attaches an
     `R2BuildCacheStore` reusing `--r2-endpoint` (`R2_ENDPOINT`), `--r2-bucket`
     (`R2_BUCKET`), `--r2-region` (`R2_REGION`), and
-    `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`.
-  - **MicroVM fail-closed boundary:** `build_cache` is supported strictly on
-    `Offline` OCI capsules (`--isolation oci`). `isolation = "microvm"` fails
-    closed across `kata check` (`validate_build_cache`), capsule assembly
-    (`assemble_capsule`), placement/dispatch (never routes `build_cache` capsules
-    to `isolation:microvm` workers), and `FirecrackerStageDriver`
-    (`build_cache_microvm_unsupported` in `drive_capsule`,
-    `drive_capsule_with_build_cache`, and `launch_interactive`).
-  - Both flags are mutually exclusive and fail closed under `--isolation microvm`
-    or when R2 configuration/region/credentials are incomplete.
+    `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` on either `--isolation oci` or
+    `--isolation microvm` nodes.
+  - **Signed capability advertisement & placement:** Execution nodes with
+    `--build-cache-dir` or `--build-cache-r2` set
+    `NodeHelloPayload::build_cache_available = true` inside their signed
+    `NodeHello` (mapped to `BUILD_CACHE_CAPABILITY = "build_cache"` on the
+    enrolled worker registry). `Dispatcher::select_capsule_worker_for_policy`
+    routes `isolation = "microvm"` + `build_cache(...)` stages to
+    `isolation:microvm` workers honoring `"build_cache"` capability gating
+    (refusing `build_cache_worker_unavailable` when remote workers exist for
+    the required isolation class but none advertises `"build_cache"`).
+  - Both flags are mutually exclusive and fail closed when R2
+    configuration/region/credentials are incomplete.
   - On NixOS, configure declaratively via
     `services.kata.node.buildCache.{enable,backend,dir,r2.{endpoint,bucket,region}}`
-    in `nix/modules/kata-node.nix` (disabled by default; R2 keys are supplied
+    in `nix/modules/kata-node.nix` for both `isolationClass = "oci"` and
+    `isolationClass = "microvm"` (disabled by default; R2 keys are supplied
     strictly via `services.kata.node.environmentFile`).
 
 ## Verification
@@ -191,3 +213,9 @@ Pinned by unit and integration tests across `kata-types`, `kata-content-plane`,
   (`/webdav`) and REAPI (`/cas` + `/ac`) verifying 100% cache hit rate on
   `ReadOnly` clean rebuilds, zero misses, byte-identical `.rlib` outputs, and
   measured wall-clock speedup.
+- Live Firecracker KVM microVM `virtio-vsock` proof
+  (`crates/worker/tests/firecracker_provider_live.rs::firecracker_build_cache_vsock_live`)
+  and `crates/workflow/tests/build_cache_placement.rs` verifying Starlark
+  `isolation = "microvm"` + `build_cache(...)` placement, `read_write` /
+  `read_only` enforcement, warm-snapshot post-restore relay, and `build_cache = None`
+  refusal of guest port `19201` inside zero-NIC microVMs.

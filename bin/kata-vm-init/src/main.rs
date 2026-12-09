@@ -58,8 +58,8 @@ mod linux_vm_init {
     use std::time::{Duration, Instant};
 
     use kata_firecracker_protocol::{
-        GuestVsockFrame, HostVsockFrame, MAX_WORK_CHUNK_BYTES, VSOCK_PORT_CONTROL,
-        VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST, read_frame, write_frame,
+        GuestVsockFrame, HostVsockFrame, MAX_WORK_CHUNK_BYTES, VSOCK_PORT_BUILD_CACHE,
+        VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST, read_frame, write_frame,
     };
     use rustix::mount::{MountFlags, mount};
     use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
@@ -72,6 +72,7 @@ mod linux_vm_init {
     use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStream};
 
     const GUEST_EGRESS_LISTEN: &str = "127.0.0.1:18080";
+    const GUEST_BUILD_CACHE_LISTEN: &str = "127.0.0.1:19201";
     const GUEST_TOOLHOST_PATH: &str = "/.kata/kata-toolhost";
     /// Linux `uapi/linux/random.h` `_IO('R', 0x07)` — forces immediate kernel CRNG reseed.
     const RNDRESEEDCRNG: rustix::ioctl::Opcode = 0x5207;
@@ -103,6 +104,7 @@ mod linux_vm_init {
         let (
             work_tmpfs_mib,
             egress_enabled,
+            build_cache_enabled,
             ssl_cert_file,
             entropy_seed_hex,
             host_realtime_unix_ns,
@@ -111,6 +113,7 @@ mod linux_vm_init {
             HostVsockFrame::Configure {
                 work_tmpfs_mib,
                 egress_enabled,
+                build_cache_enabled,
                 mount_nix_store_vdb,
                 sh_path,
                 busybox_path,
@@ -131,6 +134,7 @@ mod linux_vm_init {
                 (
                     work_tmpfs_mib.max(16),
                     egress_enabled,
+                    build_cache_enabled,
                     ssl_cert_file,
                     entropy_seed_hex,
                     host_realtime_unix_ns,
@@ -180,6 +184,7 @@ mod linux_vm_init {
                     HostVsockFrame::Configure {
                         work_tmpfs_mib,
                         egress_enabled,
+                        build_cache_enabled,
                         ssl_cert_file,
                         entropy_seed_hex,
                         host_realtime_unix_ns,
@@ -187,6 +192,7 @@ mod linux_vm_init {
                     } => (
                         work_tmpfs_mib.max(16),
                         egress_enabled,
+                        build_cache_enabled,
                         ssl_cert_file.or(snap_ssl_cert_file),
                         entropy_seed_hex,
                         host_realtime_unix_ns,
@@ -262,6 +268,9 @@ mod linux_vm_init {
         mount_work_tmpfs(work_tmpfs_mib)?;
         if egress_enabled {
             start_loopback_egress_relay()?;
+        }
+        if build_cache_enabled {
+            start_loopback_build_cache_relay()?;
         }
         send_guest(&writer, &GuestVsockFrame::Configured)?;
 
@@ -633,14 +642,31 @@ mod linux_vm_init {
     }
 
     fn start_loopback_egress_relay() -> Result<(), String> {
-        let listener = TcpListener::bind(GUEST_EGRESS_LISTEN)
-            .map_err(|e| format!("bind guest egress loopback {GUEST_EGRESS_LISTEN}: {e}"))?;
+        start_loopback_vsock_relay(GUEST_EGRESS_LISTEN, VSOCK_PORT_EGRESS, "egress")
+    }
+
+    fn start_loopback_build_cache_relay() -> Result<(), String> {
+        start_loopback_vsock_relay(
+            GUEST_BUILD_CACHE_LISTEN,
+            VSOCK_PORT_BUILD_CACHE,
+            "build cache",
+        )
+    }
+
+    fn start_loopback_vsock_relay(
+        listen_addr: &str,
+        host_vsock_port: u32,
+        label: &str,
+    ) -> Result<(), String> {
+        let listener = TcpListener::bind(listen_addr)
+            .map_err(|e| format!("bind guest {label} loopback {listen_addr}: {e}"))?;
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(tcp) = incoming else { continue };
+                let _ = tcp.set_nodelay(true);
                 thread::spawn(move || {
                     let Ok(vsock) =
-                        VsockStream::connect(&VsockAddr::new(VMADDR_CID_HOST, VSOCK_PORT_EGRESS))
+                        VsockStream::connect(&VsockAddr::new(VMADDR_CID_HOST, host_vsock_port))
                     else {
                         return;
                     };

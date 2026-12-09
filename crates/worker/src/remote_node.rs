@@ -88,8 +88,15 @@ pub struct RemoteNodeConnectConfig {
     pub firecracker_jailer: Option<kata_types::config::FirecrackerJailerConfig>,
     /// Optional digest-pinned Firecracker warm snapshot store configuration (ADR 0006 §7).
     pub firecracker_warm_snapshots: Option<crate::capsule_route::FirecrackerWarmSnapshotsOptions>,
+    /// Optional cross-node Cloudflare R2 warm snapshot synchronizer (ADR 0006 §7).
+    pub firecracker_r2_snapshot_sync:
+        Option<Arc<kata_content_plane::firecracker_r2::R2WarmSnapshotSync>>,
+    /// Optional cross-node Cloudflare R2 EROFS environment index (ADR 0006 §7).
+    pub firecracker_r2_erofs_index:
+        Option<Arc<kata_content_plane::firecracker_r2::R2ErofsEnvIndex>>,
     /// Optional Content-Plane build-cache store (`LocalBuildCacheStore` or `R2BuildCacheStore`)
-    /// wired into `OciStageDriver::with_build_cache_store` (ADR 0007).
+    /// wired into `OciStageDriver::with_build_cache_store` and
+    /// `FirecrackerStageDriver::with_build_cache_store` (ADR 0007).
     pub build_cache_store: Option<Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
     /// Optional strict Model Gateway URL (`--gateway-url` / `KATA_GATEWAY_URL`).
     /// Enforces zero-credential gateway mode on this node's [`AgentCredentialSource`].
@@ -111,6 +118,10 @@ impl std::fmt::Debug for RemoteNodeConnectConfig {
             .field(
                 "firecracker_warm_snapshots",
                 &self.firecracker_warm_snapshots,
+            )
+            .field(
+                "firecracker_r2_sync",
+                &self.firecracker_r2_snapshot_sync.is_some(),
             )
             .field(
                 "build_cache_backend",
@@ -514,6 +525,7 @@ impl kata_login_store::SliceRefillRequester for ResumableSliceRefiller {
 struct ResumableSupervisorArgs {
     initial_client: RemoteNodeClient,
     base_client_cfg: NodeSessionClientConfig,
+    build_cache_available: bool,
     intake_journal: Arc<NodeIntakeJournal>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     refiller: Arc<ResumableSliceRefiller>,
@@ -575,6 +587,7 @@ impl ResumableNodeTransport {
         let ResumableSupervisorArgs {
             initial_client,
             base_client_cfg,
+            build_cache_available,
             intake_journal,
             gateway_slices,
             refiller,
@@ -854,6 +867,7 @@ impl ResumableNodeTransport {
                 let connect_fut = RemoteNodeClient::connect_with_shared_slices(
                     resume_cfg,
                     Arc::clone(&gateway_slices),
+                    build_cache_available,
                 );
                 tokio::pin!(connect_fut);
                 let connect_outcome = loop {
@@ -1094,6 +1108,9 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 erofs_cache_dir: cfg.firecracker_cache_dir,
                 jailer: cfg.firecracker_jailer,
                 warm_snapshots: cfg.firecracker_warm_snapshots,
+                build_cache_store: cfg.build_cache_store.clone(),
+                r2_snapshot_sync: cfg.firecracker_r2_snapshot_sync,
+                r2_erofs_index: cfg.firecracker_r2_erofs_index,
                 gateway_url: gateway_url.clone(),
             };
             match &cfg.planes {
@@ -1240,10 +1257,12 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             mode: HelloMode::Hello,
         };
 
+        let build_cache_available = cfg.build_cache_store.is_some();
         let client = loop {
             match RemoteNodeClient::connect_with_shared_slices(
                 base_client_cfg.clone(),
                 Arc::clone(&gateway_slices),
+                build_cache_available,
             )
             .await
             {
@@ -1331,6 +1350,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             ResumableNodeTransport::spawn(ResumableSupervisorArgs {
                 initial_client: client,
                 base_client_cfg,
+                build_cache_available,
                 intake_journal: Arc::clone(&intake_journal),
                 gateway_slices: Arc::clone(&gateway_slices),
                 refiller: Arc::clone(&slice_refiller),

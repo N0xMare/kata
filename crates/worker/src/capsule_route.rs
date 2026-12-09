@@ -117,13 +117,36 @@ pub struct FirecrackerWarmSnapshotsOptions {
 }
 
 /// Optional features wired onto an admitted Firecracker microVM [`CapsuleRoute`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct FirecrackerRouteOptions {
     pub env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
     pub erofs_cache_dir: Option<PathBuf>,
     pub jailer: Option<kata_types::config::FirecrackerJailerConfig>,
     pub warm_snapshots: Option<FirecrackerWarmSnapshotsOptions>,
+    pub build_cache_store:
+        Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+    pub r2_snapshot_sync:
+        Option<std::sync::Arc<kata_content_plane::firecracker_r2::R2WarmSnapshotSync>>,
+    pub r2_erofs_index: Option<std::sync::Arc<kata_content_plane::firecracker_r2::R2ErofsEnvIndex>>,
     pub gateway_url: Option<String>,
+}
+
+impl std::fmt::Debug for FirecrackerRouteOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirecrackerRouteOptions")
+            .field("env_erofs", &self.env_erofs)
+            .field("erofs_cache_dir", &self.erofs_cache_dir)
+            .field("jailer", &self.jailer)
+            .field("warm_snapshots", &self.warm_snapshots)
+            .field(
+                "build_cache_backend",
+                &self.build_cache_store.as_ref().map(|s| s.backend_name()),
+            )
+            .field("r2_snapshot_sync", &self.r2_snapshot_sync.is_some())
+            .field("r2_erofs_index", &self.r2_erofs_index.is_some())
+            .field("gateway_url", &self.gateway_url)
+            .finish()
+    }
 }
 
 /// The facts a worker needs to run a capsule, admitted once.
@@ -433,6 +456,15 @@ impl CapsuleRoute {
                 None => driver.with_default_warm_snapshots(ws.config)?,
             };
         }
+        if let Some(bc_store) = options.build_cache_store {
+            driver = driver.with_build_cache_store(bc_store);
+        }
+        if let Some(r2_sync) = options.r2_snapshot_sync {
+            driver = driver.with_r2_snapshot_sync(r2_sync);
+        }
+        if let Some(r2_erofs) = options.r2_erofs_index {
+            driver = driver.with_r2_erofs_index(r2_erofs);
+        }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
@@ -486,6 +518,15 @@ impl CapsuleRoute {
                 }
                 None => driver.with_default_warm_snapshots(ws.config)?,
             };
+        }
+        if let Some(bc_store) = options.build_cache_store {
+            driver = driver.with_build_cache_store(bc_store);
+        }
+        if let Some(r2_sync) = options.r2_snapshot_sync {
+            driver = driver.with_r2_snapshot_sync(r2_sync);
+        }
+        if let Some(r2_erofs) = options.r2_erofs_index {
+            driver = driver.with_r2_erofs_index(r2_erofs);
         }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),

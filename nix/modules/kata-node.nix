@@ -230,6 +230,28 @@ in
           description = "Maximum warm snapshot entries retained in the bounded LRU store.";
         };
       };
+
+      r2Sync = {
+        enable = lib.mkEnableOption "cross-node Cloudflare R2 sync for portable Firecracker warm snapshots (`fc-snapshots/v1/`) and EROFS environments (`fc-envs/v1/`, ADR 0006 §7; disabled by default)";
+
+        endpoint = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Cloudflare R2 S3-compatible endpoint (`https://<account>.r2.cloudflarestorage.com`) for Firecracker warm snapshot / EROFS sync.";
+        };
+
+        bucket = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Cloudflare R2 bucket name storing `fc-snapshots/v1/` and `fc-envs/v1/`.";
+        };
+
+        region = lib.mkOption {
+          type = lib.types.str;
+          default = "auto";
+          description = "Cloudflare R2 signing region (`auto`).";
+        };
+      };
     };
 
     buildCache = {
@@ -352,8 +374,18 @@ in
         message = "services.kata.node.firecracker.warmSnapshots.enable cannot be combined with services.kata.node.firecracker.jailer.enable (ADR 0006 §7).";
       }
       {
-        assertion = !cfg.buildCache.enable || cfg.isolationClass == "oci";
-        message = "services.kata.node.buildCache.enable currently requires services.kata.node.isolationClass = \"oci\" (ADR 0007).";
+        assertion = !cfg.firecracker.r2Sync.enable || cfg.isolationClass == "microvm";
+        message = "services.kata.node.firecracker.r2Sync.enable requires services.kata.node.isolationClass = \"microvm\" (ADR 0006 §7).";
+      }
+      {
+        assertion =
+          !cfg.firecracker.r2Sync.enable
+          || (
+            cfg.firecracker.r2Sync.endpoint != null
+            && cfg.firecracker.r2Sync.bucket != null
+            && cfg.environmentFile != null
+          );
+        message = "services.kata.node.firecracker.r2Sync.{endpoint,bucket} and services.kata.node.environmentFile (supplying R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) must be set when firecracker.r2Sync.enable = true.";
       }
       {
         assertion =
@@ -364,6 +396,16 @@ in
             && cfg.environmentFile != null
           );
         message = "services.kata.node.buildCache.r2.{endpoint,bucket} and services.kata.node.environmentFile (supplying R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) must be set when buildCache.backend = \"r2\".";
+      }
+      {
+        assertion =
+          !(cfg.firecracker.r2Sync.enable && cfg.buildCache.enable && cfg.buildCache.backend == "r2")
+          || (
+            cfg.firecracker.r2Sync.endpoint == cfg.buildCache.r2.endpoint
+            && cfg.firecracker.r2Sync.bucket == cfg.buildCache.r2.bucket
+            && cfg.firecracker.r2Sync.region == cfg.buildCache.r2.region
+          );
+        message = "services.kata.node.firecracker.r2Sync and services.kata.node.buildCache.r2 must use the same R2 endpoint, bucket, and region when both are enabled.";
       }
     ];
 
@@ -553,15 +595,37 @@ in
               cfg.firecracker.warmSnapshots.dir != null
             ) "KATA_FIRECRACKER_SNAPSHOT_DIR=${cfg.firecracker.warmSnapshots.dir}"
           )
+          ++ lib.optional cfg.firecracker.r2Sync.enable "KATA_FIRECRACKER_R2_SYNC=1"
           ++ lib.optionals (cfg.buildCache.enable && cfg.buildCache.backend == "local") [
             "KATA_BUILD_CACHE_DIR=${cfg.buildCache.dir}"
           ]
-          ++ lib.optionals (cfg.buildCache.enable && cfg.buildCache.backend == "r2") [
-            "KATA_BUILD_CACHE_R2=1"
-            "R2_ENDPOINT=${cfg.buildCache.r2.endpoint}"
-            "R2_BUCKET=${cfg.buildCache.r2.bucket}"
-            "R2_REGION=${cfg.buildCache.r2.region}"
-          ]
+          ++ lib.optional (cfg.buildCache.enable && cfg.buildCache.backend == "r2") "KATA_BUILD_CACHE_R2=1"
+          ++ lib.optionals (
+            (cfg.buildCache.enable && cfg.buildCache.backend == "r2") || cfg.firecracker.r2Sync.enable
+          ) (
+            let
+              r2Endpoint =
+                if cfg.firecracker.r2Sync.enable then
+                  cfg.firecracker.r2Sync.endpoint
+                else
+                  cfg.buildCache.r2.endpoint;
+              r2Bucket =
+                if cfg.firecracker.r2Sync.enable then
+                  cfg.firecracker.r2Sync.bucket
+                else
+                  cfg.buildCache.r2.bucket;
+              r2Region =
+                if cfg.firecracker.r2Sync.enable then
+                  cfg.firecracker.r2Sync.region
+                else
+                  cfg.buildCache.r2.region;
+            in
+            [
+              "R2_ENDPOINT=${r2Endpoint}"
+              "R2_BUCKET=${r2Bucket}"
+              "R2_REGION=${r2Region}"
+            ]
+          )
           ++ lib.optional (
             cfg.gatewayCfAccessClientId != null
           ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"

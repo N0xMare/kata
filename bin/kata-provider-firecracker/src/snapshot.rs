@@ -17,7 +17,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,55 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+/// Host-path-independent CWD-relative drive names embedded inside Firecracker
+/// `vmstate.bin` on capture and resolved via `<state_root>/drives/` on restore
+/// (ADR 0006 §7).
+pub const PORTABLE_ROOTFS_DRIVE_NAME: &str = "rootfs.erofs";
+pub const PORTABLE_ENV_DRIVE_NAME: &str = "env.erofs";
+
+/// Stage CWD-relative drive entries (`rootfs.erofs`, `env.erofs`) inside
+/// `<state_root>/drives/` via hard-link (falling back to read-only symlink
+/// across mount or hardlink boundaries) so Firecracker launched with
+/// `.current_dir(&drives_dir)` opens host-path-independent drives on both
+/// snapshot capture and cross-node snapshot restore with zero root or mount-ns.
+pub fn prepare_portable_drives_dir(
+    state_root: &Path,
+    rootfs_erofs: &Path,
+    env_erofs: &Path,
+) -> Result<PathBuf, (String, String)> {
+    let drives_dir = state_root.join("drives");
+    fs::create_dir_all(&drives_dir).map_err(|e| {
+        (
+            "snapshot_drives_io".to_owned(),
+            format!("create portable drives dir `{}`: {e}", drives_dir.display()),
+        )
+    })?;
+    for (name, src) in [
+        (PORTABLE_ROOTFS_DRIVE_NAME, rootfs_erofs),
+        (PORTABLE_ENV_DRIVE_NAME, env_erofs),
+    ] {
+        let dst = drives_dir.join(name);
+        let _ = fs::remove_file(&dst);
+        let link_res = match fs::symlink_metadata(src) {
+            Ok(meta) if meta.file_type().is_file() => {
+                fs::hard_link(src, &dst).or_else(|_| symlink(src, &dst))
+            }
+            _ => symlink(src, &dst),
+        };
+        link_res.map_err(|e| {
+            (
+                "snapshot_drives_io".to_owned(),
+                format!(
+                    "stage portable drive `{name}` (`{}` -> `{}`): {e}",
+                    dst.display(),
+                    src.display()
+                ),
+            )
+        })?;
+    }
+    Ok(drives_dir)
+}
 
 /// Metadata emitted by `kata-provider-firecracker` into the capture staging
 /// directory beside `vmstate.bin` and `mem.bin` so `kata-worker`'s
@@ -634,5 +683,28 @@ mod tests {
         let (status, body) = read_http_response(&mut std::io::Cursor::new(err_resp)).unwrap();
         assert_eq!(status, 400);
         assert_eq!(body, "{\"fault_message\":\"bad\"}");
+    }
+
+    #[test]
+    fn prepare_portable_drives_dir_stages_cwd_relative_rootfs_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("cache-node-b");
+        let state_root = dir.path().join("attempt-state");
+        fs::create_dir_all(&src_dir).unwrap();
+        let rootfs = src_dir.join("runtime-abc.erofs");
+        let env = src_dir.join("env-def.erofs");
+        fs::write(&rootfs, b"rootfs-bytes").unwrap();
+        fs::write(&env, b"env-bytes").unwrap();
+
+        let drives_dir =
+            prepare_portable_drives_dir(&state_root, &rootfs, &env).expect("stage portable drives");
+        assert_eq!(
+            fs::read(drives_dir.join(PORTABLE_ROOTFS_DRIVE_NAME)).unwrap(),
+            b"rootfs-bytes"
+        );
+        assert_eq!(
+            fs::read(drives_dir.join(PORTABLE_ENV_DRIVE_NAME)).unwrap(),
+            b"env-bytes"
+        );
     }
 }

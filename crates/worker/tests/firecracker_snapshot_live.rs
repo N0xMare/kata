@@ -76,6 +76,7 @@ fn sample_inputs_with_drives(tag: &str, rootfs_sha: &str, env_sha: &str) -> Warm
         mem_size_mib: 128,
         host_arch: "x86_64".to_owned(),
         cpu_template: None,
+        host_cpu_compat: "GenuineIntel:host:aaaa1111".to_owned(),
         kvm_api_version: 12,
         sh_path: Some("/nix/store/aaa-busybox/bin/sh".to_owned()),
         busybox_path: Some("/nix/store/aaa-busybox/bin/busybox".to_owned()),
@@ -181,6 +182,11 @@ fn warm_snapshot_key_is_deterministic_and_sensitive_to_every_input_axis() {
         ("cpu_template", {
             let mut m = base.clone();
             m.cpu_template = Some("T2".into());
+            m
+        }),
+        ("host_cpu_compat", {
+            let mut m = base.clone();
+            m.host_cpu_compat = "AuthenticAMD:host:bbbb2222".into();
             m
         }),
         ("kvm_api_version", {
@@ -479,7 +485,8 @@ fn warm_snapshot_store_atomic_commit_permissions_and_tamper_refusal() {
     );
     fs::write(&rootfs, &orig_rootfs_bytes).unwrap();
 
-    // 9. Expected drive path mismatch in `acquire_verified_for_drives` -> DrivePathMismatch!
+    // 9. Cross-state-dir portable drive path succeeds when SHA-256 matches,
+    //    and refuses DigestMismatch fail-closed when tampered!
     let pinned = commit_synthetic_snapshot(
         &store,
         inputs.clone(),
@@ -489,15 +496,32 @@ fn warm_snapshot_store_atomic_commit_permissions_and_tamper_refusal() {
         b"mem-golden-v9",
     );
     drop(pinned);
-    let other_env_path = dir.path().join("other-env.erofs");
+    let other_env_path = dir.path().join("other-node-state/other-env.erofs");
+    fs::create_dir_all(other_env_path.parent().unwrap()).unwrap();
     fs::write(&other_env_path, &orig_env_bytes).unwrap();
+    let portable_hit = store
+        .acquire_verified_for_drives(&inputs, &rootfs, &other_env_path)
+        .expect("different host drive path with identical SHA-256 MUST succeed")
+        .expect("portable snapshot hit");
+    match portable_hit.to_restore_plan() {
+        VmSnapshotPlan::Restore {
+            env_erofs_path: restore_env,
+            ..
+        } => assert_eq!(restore_env, other_env_path.to_string_lossy()),
+        other @ VmSnapshotPlan::Capture { .. } => panic!("expected Restore plan, got {other:?}"),
+    }
+    drop(portable_hit);
+
+    let mut bad_other_env = orig_env_bytes.clone();
+    bad_other_env[0] ^= 0x33;
+    fs::write(&other_env_path, &bad_other_env).unwrap();
     let refusal = store
         .acquire_verified_for_drives(&inputs, &rootfs, &other_env_path)
-        .expect_err("mismatched expected env.erofs path MUST refuse fail-closed");
+        .expect_err("tampered cross-node env.erofs MUST refuse fail-closed");
     assert!(
         matches!(
             refusal,
-            WarmSnapshotRefusal::DrivePathMismatch {
+            WarmSnapshotRefusal::DigestMismatch {
                 artifact: "env.erofs",
                 ..
             }
@@ -581,6 +605,7 @@ fn warm_snapshot_driver_lookup_key_matches_committed_key() {
         cgroup_parent: None,
         boot_args: "console=ttyS0".into(),
         egress_allow: vec![],
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::Shell {
@@ -1174,6 +1199,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             cgroup_parent: None,
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: Vec::new(),
+            build_cache_socket: None,
             measured_basis: basis.clone(),
             snapshot,
             mode: VmStageMode::Shell {
@@ -1259,7 +1285,13 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
 
     let key_inputs = pinned_cap.manifest().inputs.clone();
     let snap_key = pinned_cap.key();
-    let rootfs_erofs_path = PathBuf::from(&pinned_cap.manifest().rootfs_erofs_path);
+    let rootfs_erofs_path = PathBuf::from(
+        pinned_cap
+            .manifest()
+            .rootfs_erofs_path
+            .as_deref()
+            .expect("captured manifest records local rootfs_erofs_path"),
+    );
     let mem_path = pinned_cap.mem_path().to_path_buf();
     let vmstate_path = pinned_cap.vmstate_path().to_path_buf();
     let manifest_path = pinned_cap.manifest_path().to_path_buf();
@@ -1648,9 +1680,9 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             vmstate_sha256: seq_pin.manifest().vmstate_sha256.clone(),
             mem_path: mem_path.to_string_lossy().into_owned(),
             mem_sha256: seq_pin.manifest().mem_sha256.clone(),
-            rootfs_erofs_path: seq_pin.manifest().rootfs_erofs_path.clone(),
+            rootfs_erofs_path: rootfs_erofs_path.to_string_lossy().into_owned(),
             rootfs_erofs_sha256: seq_pin.manifest().inputs.rootfs_erofs_sha256.clone(),
-            env_erofs_path: seq_pin.manifest().env_erofs_path.clone(),
+            env_erofs_path: env_erofs_path.to_string_lossy().into_owned(),
             env_erofs_sha256: seq_pin.manifest().inputs.env_erofs_sha256.clone(),
             snapshot_key: snap_key.as_hex(),
         }),
@@ -1689,7 +1721,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             vmstate_sha256: seq_pin.manifest().vmstate_sha256.clone(),
             mem_path: mem_path.to_string_lossy().into_owned(),
             mem_sha256: seq_pin.manifest().mem_sha256.clone(),
-            rootfs_erofs_path: seq_pin.manifest().rootfs_erofs_path.clone(),
+            rootfs_erofs_path: rootfs_erofs_path.to_string_lossy().into_owned(),
             rootfs_erofs_sha256: seq_pin.manifest().inputs.rootfs_erofs_sha256.clone(),
             env_erofs_path: bad_env_erofs.to_string_lossy().into_owned(),
             env_erofs_sha256: seq_pin.manifest().inputs.env_erofs_sha256.clone(),
@@ -1857,8 +1889,18 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     let poison_pin = commit_synthetic_snapshot(
         &poison_store,
         manifest_before.inputs.clone(),
-        Path::new(&manifest_before.rootfs_erofs_path),
-        Path::new(&manifest_before.env_erofs_path),
+        Path::new(
+            manifest_before
+                .rootfs_erofs_path
+                .as_deref()
+                .expect("manifest_before rootfs_erofs_path"),
+        ),
+        Path::new(
+            manifest_before
+                .env_erofs_path
+                .as_deref()
+                .expect("manifest_before env_erofs_path"),
+        ),
         b"NOT_A_VALID_FIRECRACKER_VMSTATE_HEADER",
         b"NOT_A_VALID_FIRECRACKER_MEM_FILE",
     );
@@ -1893,5 +1935,306 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     assert!(
         !poison_entry_dir.exists(),
         "failed warm snapshot directory MUST be removed from disk so it never poisons later stages"
+    );
+}
+
+/// Silently read a key from process env or repo-root `.env` without ever printing values.
+fn load_r2_env_config() -> Option<kata_content_plane::r2::R2Config> {
+    let mut file_vars = std::collections::BTreeMap::<String, String>::new();
+    let root = workspace_root();
+    let mut candidates = vec![root.join(".env")];
+    if let Some(parent) = root.parent().and_then(Path::parent) {
+        candidates.push(parent.join(".env"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+                if let Some((k, v)) = stripped.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    let unquoted = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(val);
+                    file_vars
+                        .entry(key.to_owned())
+                        .or_insert_with(|| unquoted.to_owned());
+                }
+            }
+            break;
+        }
+    }
+    let get = |name: &str| -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                file_vars
+                    .get(name)
+                    .cloned()
+                    .filter(|v| !v.trim().is_empty())
+            })
+    };
+    let endpoint = get("R2_ENDPOINT").or_else(|| {
+        get("CLOUDFLARE_ACCOUNT_ID").map(|acct| format!("https://{acct}.r2.cloudflarestorage.com"))
+    })?;
+    let bucket = get("R2_BUCKET").unwrap_or_else(|| "kata-e2e-cas".to_owned());
+    let region = get("R2_REGION").unwrap_or_else(|| "auto".to_owned());
+    let access_key_id = get("R2_ACCESS_KEY_ID")?;
+    let secret_access_key = get("R2_SECRET_ACCESS_KEY")?;
+    Some(kata_content_plane::r2::R2Config {
+        endpoint,
+        bucket,
+        region,
+        access_key_id,
+        secret_access_key,
+        presign_ttl_secs: 300,
+    })
+}
+
+#[test]
+#[ignore = "live KVM + real Cloudflare R2 cross-node portable warm snapshot proof"]
+fn firecracker_cross_node_r2_warm_snapshot_live() {
+    use std::sync::Arc;
+
+    use kata_content_plane::firecracker_r2::{R2ErofsEnvIndex, R2WarmSnapshotSync};
+
+    assert!(
+        Path::new(BUSYBOX_CLOSURE).is_dir(),
+        "missing pinned busybox closure {BUSYBOX_CLOSURE}"
+    );
+    let r2_cfg = load_r2_env_config().expect(
+        "R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY must be set in env or .env",
+    );
+    let prefix = format!("ci-live-fc-snap-{}", ulid::Ulid::new());
+    let r2_sync = Arc::new(
+        R2WarmSnapshotSync::with_prefix(r2_cfg.clone(), &prefix).expect("build R2WarmSnapshotSync"),
+    );
+    let r2_erofs =
+        Arc::new(R2ErofsEnvIndex::with_prefix(r2_cfg, &prefix).expect("build R2ErofsEnvIndex"));
+
+    let init_bin = static_musl_bin("kata-vm-init");
+    let driver_bins =
+        FirecrackerBinaries::resolve(Some(provider_bin()), Some(init_bin), None, None)
+            .expect("resolve firecracker binaries");
+    let env_manifest = live_busybox_environment();
+
+    // Two completely separate host directories with distinct paths & lengths to
+    // prove CWD-relative portable `vmstate.bin` across independent nodes.
+    let publisher_dir = tempfile::tempdir().expect("tempdir node A");
+    let consumer_dir = tempfile::tempdir().expect("tempdir node B");
+    let publisher_state = publisher_dir.path().join("nodeA");
+    let consumer_state = consumer_dir.path().join("different-host-prefix/nodeB");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (test_result, deleted_count, remaining_objects) = rt.block_on(async {
+        let body_res: Result<(String, f64, f64), String> = async {
+            // --- Node A: capture portable warm snapshot & publish to real R2 ---
+            let publisher_driver =
+                FirecrackerStageDriver::certify_and_new(publisher_state, driver_bins.clone())
+                    .map_err(|e| format!("certify node A: {e}"))?
+                    .with_default_warm_snapshots(WarmSnapshotConfig {
+                        max_entries: 4,
+                        max_total_bytes: 2 * 1024 * 1024 * 1024,
+                        capture_on_miss: true,
+                    })
+                    .map_err(|e| format!("attach node A warm store: {e}"))?
+                    .with_r2_snapshot_sync(Arc::clone(&r2_sync))
+                    .with_r2_erofs_index(Arc::clone(&r2_erofs));
+
+            let publisher_cap =
+                live_shell_capsule("printf 'NODE_A_STAGE=1 KERNEL=%s\\n' \"$(uname -r)\"");
+            let publisher_req = OciStageRequest {
+                capsule: &publisher_cap,
+                environment: &env_manifest,
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: None,
+            };
+            let (_cancel_pub_tx, cancel_pub_rx) = tokio::sync::oneshot::channel();
+            let publisher_out = publisher_driver
+                .drive_capsule(
+                    "r2-node-a-1",
+                    &publisher_req,
+                    Instant::now() + Duration::from_secs(60),
+                    cancel_pub_rx,
+                )
+                .await
+                .map_err(|e| format!("node A drive_capsule failed: {e:?}"))?;
+            if publisher_out.exit_code != Some(0) {
+                return Err(format!("node A exit_code={:?}", publisher_out.exit_code));
+            }
+            let publisher_stdout =
+                fs::read_to_string(publisher_out.attempt_root.path().join("capture/stdout"))
+                    .map_err(|e| format!("read node A stdout: {e}"))?;
+            if !publisher_stdout.contains("NODE_A_STAGE=1 KERNEL=6.18.53") {
+                return Err(format!("unexpected node A stdout: {publisher_stdout:?}"));
+            }
+
+            // Flush background R2 upload (vmstate.bin -> mem.bin -> manifest.json last, plus env.erofs).
+            publisher_driver.flush_r2_publishes().await;
+
+            // Independently verify R2 objects exist under the ephemeral prefix!
+            let uploaded = r2_sync
+                .list_objects_with_prefix(&prefix)
+                .await
+                .map_err(|e| format!("list R2 objects after node A publish: {e}"))?;
+            let has_vmstate = uploaded.iter().any(|k| k.ends_with("/vmstate.bin"));
+            let has_mem = uploaded.iter().any(|k| k.ends_with("/mem.bin"));
+            let has_manifest = uploaded.iter().any(|k| k.ends_with("/manifest.json"));
+            let has_env_idx = uploaded.iter().any(|k| {
+                k.contains("/fc-envs/v1/")
+                    && Path::new(k)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            });
+            if !(has_vmstate && has_mem && has_manifest && has_env_idx) {
+                return Err(format!(
+                    "expected vmstate.bin, mem.bin, manifest.json, and fc-envs index in R2, got: {uploaded:?}"
+                ));
+            }
+            let publisher_telem = publisher_driver
+                .last_stage_telemetry()
+                .ok_or_else(|| "missing node A stage telemetry".to_owned())?;
+            let publisher_key = publisher_telem
+                .snapshot_key
+                .ok_or_else(|| "missing node A snapshot_key".to_owned())?;
+
+            // --- Node B: completely different host path, EMPTY local snapshot & EROFS cache,
+            //     capture_on_miss=false (cannot cold-capture!) -> MUST restore from R2 on turn 1! ---
+            let consumer_driver =
+                FirecrackerStageDriver::certify_and_new(consumer_state, driver_bins)
+                    .map_err(|e| format!("certify node B: {e}"))?
+                    .with_default_warm_snapshots(WarmSnapshotConfig {
+                        max_entries: 4,
+                        max_total_bytes: 2 * 1024 * 1024 * 1024,
+                        capture_on_miss: false,
+                    })
+                    .map_err(|e| format!("attach node B warm store: {e}"))?
+                    .with_r2_snapshot_sync(Arc::clone(&r2_sync))
+                    .with_r2_erofs_index(Arc::clone(&r2_erofs));
+
+            let consumer_store = consumer_driver
+                .warm_snapshots()
+                .ok_or_else(|| "missing node B warm store".to_owned())?
+                .clone();
+            if consumer_store.stats().entry_count != 0 {
+                return Err(format!(
+                    "node B snapshot store must start empty, got {}",
+                    consumer_store.stats().entry_count
+                ));
+            }
+
+            let consumer_cap =
+                live_shell_capsule("printf 'NODE_B_STAGE=2 KERNEL=%s\\n' \"$(uname -r)\"");
+            let consumer_req = OciStageRequest {
+                capsule: &consumer_cap,
+                environment: &env_manifest,
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: None,
+            };
+            let (_cancel_cons_tx, cancel_cons_rx) = tokio::sync::oneshot::channel();
+            let consumer_out = consumer_driver
+                .drive_capsule(
+                    "r2-node-b-2",
+                    &consumer_req,
+                    Instant::now() + Duration::from_secs(60),
+                    cancel_cons_rx,
+                )
+                .await
+                .map_err(|e| format!("node B drive_capsule failed: {e:?}"))?;
+            if consumer_out.exit_code != Some(0) {
+                return Err(format!("node B exit_code={:?}", consumer_out.exit_code));
+            }
+            let consumer_stdout =
+                fs::read_to_string(consumer_out.attempt_root.path().join("capture/stdout"))
+                    .map_err(|e| format!("read node B stdout: {e}"))?;
+            if !consumer_stdout.contains("NODE_B_STAGE=2 KERNEL=6.18.53") {
+                return Err(format!("unexpected node B stdout: {consumer_stdout:?}"));
+            }
+            if consumer_store.stats().entry_count != 1 {
+                return Err(format!(
+                    "node B must commit 1 hydrated R2 snapshot locally, got {}",
+                    consumer_store.stats().entry_count
+                ));
+            }
+
+            let consumer_telem = consumer_driver
+                .last_stage_telemetry()
+                .ok_or_else(|| "missing node B stage telemetry".to_owned())?;
+            if !consumer_telem.restored_from_snapshot {
+                return Err(format!(
+                    "node B MUST restore from R2 warm snapshot on turn 1 (got {consumer_telem:?})"
+                ));
+            }
+            if consumer_telem.snapshot_captured {
+                return Err("node B must NOT cold-capture when capture_on_miss=false".to_owned());
+            }
+            if consumer_telem.snapshot_key.as_deref() != Some(publisher_key.as_str()) {
+                return Err(format!(
+                    "node B snapshot key {:?} != node A key {publisher_key}",
+                    consumer_telem.snapshot_key
+                ));
+            }
+            let vmm_ready_ms = us_to_ms(
+                consumer_telem
+                    .vmm_ready_us
+                    .ok_or_else(|| "missing node B vmm_ready_us".to_owned())?,
+            );
+            let snap_load_ms = us_to_ms(
+                consumer_telem
+                    .snapshot_load_us
+                    .ok_or_else(|| "missing node B snapshot_load_us".to_owned())?,
+            );
+            if vmm_ready_ms >= 30.0 {
+                return Err(format!(
+                    "node B cross-node R2 warm restore VMM ready ({vmm_ready_ms:.2} ms) exceeded 30 ms budget"
+                ));
+            }
+
+            Ok((publisher_key, snap_load_ms, vmm_ready_ms))
+        }
+        .await;
+
+        // Guaranteed teardown: delete every ephemeral object under `prefix` and
+        // assert 0 leaked objects remain in R2!
+        let deleted = r2_sync
+            .delete_all_under_prefix(&prefix)
+            .await
+            .expect("cleanup R2 ephemeral test prefix");
+        let remaining = r2_sync
+            .list_objects_with_prefix(&prefix)
+            .await
+            .expect("verify R2 cleanup leaves 0 leaked objects");
+        (body_res, deleted, remaining)
+    });
+
+    assert!(
+        remaining_objects.is_empty(),
+        "R2 prefix `{prefix}` MUST have 0 leaked objects after teardown, found: {remaining_objects:?}"
+    );
+    let (key_hex, snap_load_ms, vmm_ready_ms) =
+        test_result.expect("cross-node R2 warm snapshot live proof failed");
+    eprintln!(
+        "FC-R2-CROSS-NODE-PROOF key={}.. snapshot_load_ms={snap_load_ms:.2} vmm_ready_ms={vmm_ready_ms:.2} cleaned_r2_objects={deleted_count} leaked_r2_objects=0",
+        &key_hex[..16],
     );
 }

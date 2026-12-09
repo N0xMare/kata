@@ -22,6 +22,7 @@
 
 pub mod backup_ship;
 pub mod build_cache;
+pub mod firecracker_r2;
 pub mod local;
 pub mod node_cache;
 pub mod r2;

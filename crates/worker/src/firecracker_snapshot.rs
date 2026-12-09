@@ -26,16 +26,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kata_content_plane::firecracker_r2::R2WarmSnapshotSync;
 use kata_firecracker_protocol::{
     FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmSnapshotPlan,
     resolve_canonical_guest_shims,
@@ -48,10 +50,11 @@ use sha2::{Digest as _, Sha256};
 use crate::firecracker_runtime::{FirecrackerProviderHandle, FirecrackerStageOutcome};
 
 /// Domain separator for [`WarmSnapshotKey`] BLAKE3 derivation.
-const WARM_SNAPSHOT_KEY_DOMAIN: &[u8] = b"kata.firecracker.warm-snapshot-key.v1\0";
+const WARM_SNAPSHOT_KEY_DOMAIN: &[u8] = b"kata.firecracker.warm-snapshot-key.v2\0";
 
-/// Current on-disk `manifest.json` schema version.
-pub const WARM_SNAPSHOT_MANIFEST_SCHEMA: u16 = 1;
+/// Current on-disk `manifest.json` schema version (v2 adds `host_cpu_compat`
+/// and host-path-independent CWD-relative snapshot drives).
+pub const WARM_SNAPSHOT_MANIFEST_SCHEMA: u16 = 2;
 
 /// Default maximum warm snapshot entries retained per worker.
 pub const DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES: usize = 8;
@@ -90,6 +93,11 @@ pub struct WarmSnapshotKeyInputs {
     /// Optional Firecracker CPU template (`"T2"`, `"C3"`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_template: Option<String>,
+    /// Deterministic host CPU compatibility tag preventing cross-CPU snapshot
+    /// corruption (`<vendor>:template:<tmpl>` when a CPU template is pinned, or
+    /// `<vendor>:host:<blake3_hex>` over `/proc/cpuinfo` vendor/family/model/
+    /// stepping/sorted-flags when untemplated).
+    pub host_cpu_compat: String,
     /// Verified KVM API version (`12`).
     pub kvm_api_version: u32,
     /// Optional guest `/bin/sh` symlink target installed before snapshot capture.
@@ -137,6 +145,7 @@ impl WarmSnapshotKeyInputs {
             mem_size_mib,
             host_arch: std::env::consts::ARCH.to_owned(),
             cpu_template: basis.cpu_template.clone(),
+            host_cpu_compat: derive_host_cpu_compat(basis.cpu_template.as_deref()),
             kvm_api_version: basis.kvm_api_version,
             sh_path,
             busybox_path,
@@ -178,6 +187,7 @@ impl WarmSnapshotKeyInputs {
         check_field!(mem_size_mib);
         check_field!(host_arch);
         check_field!(cpu_template);
+        check_field!(host_cpu_compat);
         check_field!(kvm_api_version);
         check_field!(sh_path);
         check_field!(busybox_path);
@@ -234,6 +244,7 @@ impl WarmSnapshotKey {
         update_field(&mut h, "mem_size_mib", &inputs.mem_size_mib.to_le_bytes());
         update_field(&mut h, "host_arch", inputs.host_arch.as_bytes());
         update_opt_field(&mut h, "cpu_template", inputs.cpu_template.as_deref());
+        update_field(&mut h, "host_cpu_compat", inputs.host_cpu_compat.as_bytes());
         update_field(
             &mut h,
             "kvm_api_version",
@@ -292,6 +303,78 @@ fn update_opt_field(hasher: &mut blake3::Hasher, label: &str, value: Option<&str
     }
 }
 
+/// Derive a deterministic host CPU compatibility tag for Firecracker warm
+/// snapshots (ADR 0006 §7).
+///
+/// - When `cpu_template` is `Some(tmpl)` (e.g. `"T2"`, `"C3"`): returns
+///   `"<vendor>:template:<tmpl>"`, portable across KVM hosts sharing the same
+///   CPU vendor and Firecracker CPU template.
+/// - When `cpu_template` is `None`: returns `"<vendor>:host:<blake3_hex>"`
+///   over `(vendor_id, cpu family, model, stepping, sorted deduplicated flags)`
+///   from `/proc/cpuinfo`, failing closed across incompatible bare-metal CPUs
+///   so Firecracker never loads an incompatible `vmstate.bin`.
+#[must_use]
+pub fn derive_host_cpu_compat(cpu_template: Option<&str>) -> String {
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    derive_host_cpu_compat_from_cpuinfo(&cpuinfo, cpu_template)
+}
+
+/// Pure parser helper for [`derive_host_cpu_compat`], testable host-free with
+/// synthetic `/proc/cpuinfo` fixtures.
+#[must_use]
+pub fn derive_host_cpu_compat_from_cpuinfo(cpuinfo: &str, cpu_template: Option<&str>) -> String {
+    let mut vendor = String::new();
+    let mut family = String::new();
+    let mut model = String::new();
+    let mut stepping = String::new();
+    let mut flags: BTreeSet<String> = BTreeSet::new();
+    let mut seen_any = false;
+
+    for line in cpuinfo.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if seen_any {
+                break;
+            }
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        seen_any = true;
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "vendor_id" | "CPU implementer" => val.clone_into(&mut vendor),
+            "cpu family" | "CPU architecture" => val.clone_into(&mut family),
+            "model" | "CPU part" => val.clone_into(&mut model),
+            "stepping" | "CPU revision" => val.clone_into(&mut stepping),
+            "flags" | "Features" => {
+                for flag in val.split_whitespace() {
+                    flags.insert(flag.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if vendor.is_empty() {
+        std::env::consts::ARCH.clone_into(&mut vendor);
+    }
+    if let Some(tmpl) = cpu_template.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{vendor}:template:{tmpl}");
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"kata.firecracker.host-cpu-compat.v1\0");
+    update_field(&mut h, "vendor", vendor.as_bytes());
+    update_field(&mut h, "family", family.as_bytes());
+    update_field(&mut h, "model", model.as_bytes());
+    update_field(&mut h, "stepping", stepping.as_bytes());
+    for flag in &flags {
+        update_field(&mut h, "flag", flag.as_bytes());
+    }
+    format!("{vendor}:host:{}", hex::encode(h.finalize().as_bytes()))
+}
+
 /// On-disk `manifest.json` written LAST in `<worker_state>/fc-snapshots/<key_hex>/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -303,8 +386,15 @@ pub struct WarmSnapshotManifest {
     pub vmstate_size_bytes: u64,
     pub mem_sha256: String,
     pub mem_size_bytes: u64,
-    pub rootfs_erofs_path: String,
-    pub env_erofs_path: String,
+    /// Node-local path recorded at capture/hydration time; advisory only
+    /// because portable snapshots resolve drives via CWD-relative names and
+    /// verify both EROFS images strictly by SHA-256 against `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_erofs_path: Option<String>,
+    /// Node-local path recorded at capture/hydration time (advisory only;
+    /// verified strictly by SHA-256 against `inputs.env_erofs_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_erofs_path: Option<String>,
     pub created_at_unix_ms: u64,
 }
 
@@ -367,11 +457,6 @@ pub enum WarmSnapshotRefusal {
     MissingArtifact {
         artifact: &'static str,
         path: PathBuf,
-    },
-    DrivePathMismatch {
-        artifact: &'static str,
-        expected: PathBuf,
-        actual: PathBuf,
     },
     Io(String),
 }
@@ -437,18 +522,6 @@ impl fmt::Display for WarmSnapshotRefusal {
                     f,
                     "warm snapshot missing `{artifact}` at `{}`",
                     path.display()
-                )
-            }
-            Self::DrivePathMismatch {
-                artifact,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "warm snapshot `{artifact}` path mismatch: expected `{}`, manifest recorded `{}`",
-                    expected.display(),
-                    actual.display()
                 )
             }
             Self::Io(msg) => write!(f, "warm snapshot I/O error: {msg}"),
@@ -558,6 +631,8 @@ pub struct PinnedWarmSnapshot {
     vmstate_path: PathBuf,
     mem_path: PathBuf,
     manifest_path: PathBuf,
+    rootfs_erofs_path: PathBuf,
+    env_erofs_path: PathBuf,
     store: Arc<Mutex<StoreInner>>,
 }
 
@@ -587,7 +662,30 @@ impl PinnedWarmSnapshot {
         &self.manifest_path
     }
 
-    /// Build the [`VmSnapshotPlan::Restore`] payload for `kata-provider-firecracker`.
+    /// Directory containing this pinned snapshot's `vmstate.bin`, `mem.bin`,
+    /// and `manifest.json`.
+    #[must_use]
+    pub fn snapshot_dir(&self) -> PathBuf {
+        self.manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+
+    /// Verified node-local path to `/dev/vda` runtime `rootfs.erofs`.
+    #[must_use]
+    pub fn rootfs_erofs_path(&self) -> &Path {
+        &self.rootfs_erofs_path
+    }
+
+    /// Verified node-local path to `/dev/vdb` `/nix/store` `env.erofs`.
+    #[must_use]
+    pub fn env_erofs_path(&self) -> &Path {
+        &self.env_erofs_path
+    }
+
+    /// Build the [`VmSnapshotPlan::Restore`] payload for `kata-provider-firecracker`,
+    /// pointing at this node's verified local EROFS drive paths.
     #[must_use]
     pub fn to_restore_plan(&self) -> VmSnapshotPlan {
         VmSnapshotPlan::Restore {
@@ -595,9 +693,9 @@ impl PinnedWarmSnapshot {
             vmstate_sha256: self.manifest.vmstate_sha256.clone(),
             mem_path: self.mem_path.to_string_lossy().into_owned(),
             mem_sha256: self.manifest.mem_sha256.clone(),
-            rootfs_erofs_path: self.manifest.rootfs_erofs_path.clone(),
+            rootfs_erofs_path: self.rootfs_erofs_path.to_string_lossy().into_owned(),
             rootfs_erofs_sha256: self.manifest.inputs.rootfs_erofs_sha256.clone(),
-            env_erofs_path: self.manifest.env_erofs_path.clone(),
+            env_erofs_path: self.env_erofs_path.to_string_lossy().into_owned(),
             env_erofs_sha256: self.manifest.inputs.env_erofs_sha256.clone(),
             snapshot_key: self.key.as_hex(),
         }
@@ -986,8 +1084,8 @@ impl WarmSnapshotStore {
             vmstate_size_bytes,
             mem_sha256,
             mem_size_bytes,
-            rootfs_erofs_path: rootfs_erofs_path.to_string_lossy().into_owned(),
-            env_erofs_path: env_erofs_path.to_string_lossy().into_owned(),
+            rootfs_erofs_path: Some(rootfs_erofs_path.to_string_lossy().into_owned()),
+            env_erofs_path: Some(env_erofs_path.to_string_lossy().into_owned()),
             created_at_unix_ms,
         };
 
@@ -1031,7 +1129,14 @@ impl WarmSnapshotStore {
                         &manifest.inputs,
                         Some((rootfs_erofs_path, env_erofs_path)),
                     ) {
-                        Ok((live_manifest, vmstate_path, mem_path, manifest_path)) => {
+                        Ok((
+                            live_manifest,
+                            vmstate_path,
+                            mem_path,
+                            manifest_path,
+                            resolved_rootfs,
+                            resolved_env,
+                        )) => {
                             drop(staged);
                             let seq = inner.bump_lru();
                             if let Some(entry) = inner.entries.get_mut(&key_hex) {
@@ -1047,6 +1152,8 @@ impl WarmSnapshotStore {
                                 vmstate_path,
                                 mem_path,
                                 manifest_path,
+                                rootfs_erofs_path: resolved_rootfs,
+                                env_erofs_path: resolved_env,
                                 store: Arc::clone(&self.inner),
                             });
                         }
@@ -1094,8 +1201,97 @@ impl WarmSnapshotStore {
             vmstate_path: final_dir.join("vmstate.bin"),
             mem_path: final_dir.join("mem.bin"),
             manifest_path: final_dir.join("manifest.json"),
+            rootfs_erofs_path: rootfs_erofs_path.to_path_buf(),
+            env_erofs_path: env_erofs_path.to_path_buf(),
             store: Arc::clone(&self.inner),
         })
+    }
+
+    /// Fetch a portable warm snapshot from Cloudflare R2 (`fc-snapshots/v1/<key_hex>/`),
+    /// fail-closed verifying `schema == 2`, `key_hex`, and `inputs` (including
+    /// `host_cpu_compat` and drive digests) BEFORE streaming `vmstate.bin` and
+    /// `mem.bin` into a private [`StagedSnapshotDir`], sealing `0444`/`0600`,
+    /// and committing atomically into this local store.
+    ///
+    /// Returns `Ok(None)` when the snapshot does not exist in R2.
+    pub async fn fetch_from_r2(
+        &self,
+        r2: &R2WarmSnapshotSync,
+        expected_inputs: &WarmSnapshotKeyInputs,
+        local_rootfs_path: &Path,
+        local_env_path: &Path,
+    ) -> Result<Option<PinnedWarmSnapshot>, WarmSnapshotRefusal> {
+        let expected_key = WarmSnapshotKey::derive(expected_inputs);
+        let key_hex = expected_key.as_hex();
+
+        let Some(manifest_bytes) = r2
+            .fetch_manifest_bytes(&key_hex)
+            .await
+            .map_err(|e| WarmSnapshotRefusal::Io(format!("R2 fetch manifest `{key_hex}`: {e}")))?
+        else {
+            return Ok(None);
+        };
+
+        // Fail-closed BEFORE streaming multi-hundred-MiB `mem.bin`: verify
+        // schema == 2, exact key_hex, and every field in `inputs` (including
+        // `host_cpu_compat` and both EROFS digests).
+        let remote_manifest = verify_remote_manifest_for_inputs(&manifest_bytes, expected_inputs)?;
+
+        // Verify local node's EROFS drives match the expected SHA-256 digests.
+        verify_drive_digest(
+            "rootfs.erofs",
+            local_rootfs_path,
+            &expected_inputs.rootfs_erofs_sha256,
+        )?;
+        verify_drive_digest(
+            "env.erofs",
+            local_env_path,
+            &expected_inputs.env_erofs_sha256,
+        )?;
+
+        let staged = self
+            .prepare_staging_dir(&expected_key)
+            .map_err(|e| WarmSnapshotRefusal::Io(e.to_string()))?;
+        let blobs_present = r2
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                staged.path(),
+                &remote_manifest.vmstate_sha256,
+                remote_manifest.vmstate_size_bytes,
+                &remote_manifest.mem_sha256,
+                remote_manifest.mem_size_bytes,
+            )
+            .await
+            .map_err(|e| {
+                WarmSnapshotRefusal::Io(format!("R2 fetch snapshot blobs `{key_hex}`: {e}"))
+            })?;
+        if !blobs_present {
+            return Ok(None);
+        }
+
+        let pinned = self
+            .commit_staged(
+                staged,
+                expected_inputs.clone(),
+                local_rootfs_path,
+                local_env_path,
+            )
+            .map_err(|e| WarmSnapshotRefusal::Io(e.to_string()))?;
+        if pinned.manifest().vmstate_sha256 != remote_manifest.vmstate_sha256 {
+            return Err(WarmSnapshotRefusal::DigestMismatch {
+                artifact: "vmstate.bin",
+                expected: remote_manifest.vmstate_sha256,
+                actual: pinned.manifest().vmstate_sha256.clone(),
+            });
+        }
+        if pinned.manifest().mem_sha256 != remote_manifest.mem_sha256 {
+            return Err(WarmSnapshotRefusal::DigestMismatch {
+                artifact: "mem.bin",
+                expected: remote_manifest.mem_sha256,
+                actual: pinned.manifest().mem_sha256.clone(),
+            });
+        }
+        Ok(Some(pinned))
     }
 
     /// Look up and fail-closed verify the warm snapshot for `inputs`, including
@@ -1113,10 +1309,9 @@ impl WarmSnapshotStore {
         self.acquire_verified_inner(inputs, None)
     }
 
-    /// Look up and fail-closed verify the warm snapshot for `inputs`, additionally
-    /// enforcing that the manifest's `rootfs_erofs_path` and `env_erofs_path`
-    /// match the exact drive paths derived for the current plan AND verifying
-    /// their on-disk SHA-256 digests.
+    /// Look up and fail-closed verify the warm snapshot for `inputs`, verifying
+    /// the current node's `expected_rootfs_erofs_path` and `expected_env_erofs_path`
+    /// strictly by SHA-256 (host-path-independent across `--state-dir`s).
     pub fn acquire_verified_for_drives(
         &self,
         inputs: &WarmSnapshotKeyInputs,
@@ -1166,7 +1361,14 @@ impl WarmSnapshotStore {
         // Run full verification outside the mutex so concurrent clones do not
         // serialize behind each other's disk SHA-256 verification.
         match verify_entry_on_disk(&entry_dir, expected_key, inputs, expected_drives) {
-            Ok((manifest, vmstate_path, mem_path, manifest_path)) => {
+            Ok((
+                manifest,
+                vmstate_path,
+                mem_path,
+                manifest_path,
+                rootfs_erofs_path,
+                env_erofs_path,
+            )) => {
                 if let Ok(mut inner) = self.inner.lock()
                     && let Some(entry) = inner.entries.get_mut(&key_hex)
                 {
@@ -1180,6 +1382,8 @@ impl WarmSnapshotStore {
                     vmstate_path,
                     mem_path,
                     manifest_path,
+                    rootfs_erofs_path,
+                    env_erofs_path,
                     store: Arc::clone(&self.inner),
                 }))
             }
@@ -1441,6 +1645,306 @@ pub fn derive_plan_snapshot_lookup(
     Some((inputs, rootfs_path, env_path))
 }
 
+/// Ensure both deterministic EROFS drives (`runtime-*.erofs` and, when
+/// `plan.env_erofs_path` is `None`, `env-*.erofs`) exist on local disk inside
+/// `plan.env_cache_dir` BEFORE snapshot key derivation, so a fresh node can hit
+/// an R2 warm snapshot on turn 1 with zero cold capture.
+///
+/// Mirrors `kata-provider-firecracker::ensure_runtime_rootfs_erofs` and
+/// `ensure_env_store_erofs` byte-for-byte using the pinned `mkfs.erofs`.
+pub fn ensure_local_erofs_for_plan(
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+) -> KataResult<(PathBuf, PathBuf)> {
+    let cache_dir = Path::new(&plan.env_cache_dir);
+    fs::create_dir_all(cache_dir).map_err(|e| {
+        KataError::Internal(format!(
+            "create firecracker EROFS cache dir `{}`: {e}",
+            cache_dir.display()
+        ))
+    })?;
+
+    let toolhost_sha = match plan.toolhost_path.as_deref() {
+        Some(p) => Some(
+            sha256_file(Path::new(p))
+                .map_err(|e| KataError::Internal(format!("hash toolhost `{p}`: {e}")))?,
+        ),
+        None => None,
+    };
+    let harness_sha = match plan.harness_path.as_deref() {
+        Some(p) => Some(
+            sha256_file(Path::new(p))
+                .map_err(|e| KataError::Internal(format!("hash harness `{p}`: {e}")))?,
+        ),
+        None => None,
+    };
+    let rootfs_path = runtime_rootfs_erofs_cache_path(
+        cache_dir,
+        &basis.guest_init_sha256,
+        toolhost_sha.as_deref(),
+        harness_sha.as_deref(),
+    );
+    if !rootfs_path.is_file() {
+        build_runtime_rootfs_erofs_local(basis, plan, cache_dir, &rootfs_path)?;
+    }
+
+    let env_path = if let Some(prebuilt) = plan.env_erofs_path.as_deref() {
+        let p = PathBuf::from(prebuilt);
+        if !p.is_file() {
+            return Err(KataError::Validation(format!(
+                "prebuilt env_erofs_path `{}` does not exist",
+                p.display()
+            )));
+        }
+        p
+    } else {
+        let env_path =
+            local_env_erofs_cache_path(cache_dir, &plan.environment_id, &plan.closure_store_paths);
+        if !env_path.is_file() {
+            build_env_store_erofs_local(basis, plan, cache_dir, &env_path)?;
+        }
+        env_path
+    };
+
+    Ok((rootfs_path, env_path))
+}
+
+fn build_runtime_rootfs_erofs_local(
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+    cache_dir: &Path,
+    final_path: &Path,
+) -> KataResult<()> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = cache_dir.join(format!(".stage-w-rt-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    for sub in [
+        "proc",
+        "sys",
+        "dev/pts",
+        "tmp",
+        "work",
+        "out",
+        "bin",
+        "usr/bin",
+        "etc",
+        ".kata",
+        "nix/store",
+    ] {
+        fs::create_dir_all(stage_dir.join(sub))
+            .map_err(|e| KataError::Internal(format!("mkdir runtime EROFS `{sub}`: {e}")))?;
+    }
+    let dst_init = stage_dir.join(".kata/kata-vm-init");
+    fs::copy(&plan.guest_init_path, &dst_init)
+        .map_err(|e| KataError::Internal(format!("copy kata-vm-init: {e}")))?;
+    fs::set_permissions(&dst_init, fs::Permissions::from_mode(0o755))
+        .map_err(|e| KataError::Internal(format!("chmod kata-vm-init: {e}")))?;
+    if let Some(ref th) = plan.toolhost_path {
+        let dst_th = stage_dir.join(".kata/kata-toolhost");
+        fs::copy(th, &dst_th)
+            .map_err(|e| KataError::Internal(format!("copy kata-toolhost: {e}")))?;
+        fs::set_permissions(&dst_th, fs::Permissions::from_mode(0o755))
+            .map_err(|e| KataError::Internal(format!("chmod kata-toolhost: {e}")))?;
+    }
+    if let Some(ref h) = plan.harness_path {
+        let dst_h = stage_dir.join(".kata/kata-harness");
+        fs::copy(h, &dst_h).map_err(|e| KataError::Internal(format!("copy kata-harness: {e}")))?;
+        fs::set_permissions(&dst_h, fs::Permissions::from_mode(0o755))
+            .map_err(|e| KataError::Internal(format!("chmod kata-harness: {e}")))?;
+    }
+    let _ = fs::write(
+        stage_dir.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n",
+    );
+    let _ = fs::write(stage_dir.join("etc/group"), "root:x:0:\nnogroup:x:65534:\n");
+    let _ = fs::write(
+        stage_dir.join("etc/hosts"),
+        "127.0.0.1 localhost\n::1 localhost\n",
+    );
+    run_pinned_mkfs_erofs(
+        &basis.mkfs_erofs.store_path,
+        &stage_dir,
+        cache_dir,
+        final_path,
+    )
+}
+
+fn build_env_store_erofs_local(
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+    cache_dir: &Path,
+    final_path: &Path,
+) -> KataResult<()> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = cache_dir.join(format!(".stage-w-env-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| KataError::Internal(format!("mkdir env EROFS stage: {e}")))?;
+    for sp in &plan.closure_store_paths {
+        let src = Path::new(sp);
+        let base = src.file_name().ok_or_else(|| {
+            KataError::Validation(format!("closure store path `{sp}` has no basename"))
+        })?;
+        copy_tree_preserving_links(src, &stage_dir.join(base))
+            .map_err(|e| KataError::Internal(format!("copy closure `{sp}`: {e}")))?;
+    }
+    run_pinned_mkfs_erofs(
+        &basis.mkfs_erofs.store_path,
+        &stage_dir,
+        cache_dir,
+        final_path,
+    )
+}
+
+fn run_pinned_mkfs_erofs(
+    mkfs_erofs_bin: &str,
+    stage_dir: &Path,
+    cache_dir: &Path,
+    final_path: &Path,
+) -> KataResult<()> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_img = cache_dir.join(format!(".w-{}-{seq}.erofs.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_img);
+    let out = Command::new(mkfs_erofs_bin)
+        .args([
+            "-T",
+            "0",
+            "--all-time",
+            "--all-root",
+            "-x",
+            "-1",
+            "-U",
+            "00000000-0000-0000-0000-000000000000",
+            "-z",
+            "lz4hc,9",
+            "--quiet",
+        ])
+        .arg(&tmp_img)
+        .arg(stage_dir)
+        .output()
+        .map_err(|e| KataError::Internal(format!("spawn pinned mkfs.erofs: {e}")))?;
+    let _ = fs::remove_dir_all(stage_dir);
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_img);
+        return Err(KataError::Internal(format!(
+            "pinned mkfs.erofs exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    if final_path.is_file() {
+        let _ = fs::remove_file(&tmp_img);
+        return Ok(());
+    }
+    fs::rename(&tmp_img, final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_img);
+        KataError::Internal(format!(
+            "commit EROFS image `{}`: {e}",
+            final_path.display()
+        ))
+    })
+}
+
+fn copy_tree_preserving_links(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let target = fs::read_link(src)?;
+        let _ = fs::remove_file(dst);
+        symlink(target, dst)?;
+        return Ok(());
+    }
+    if meta.file_type().is_file() {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(src, dst)?;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o777));
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree_preserving_links(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed validation of a remote R2 `manifest.json` against local
+/// `expected_inputs` (schema == 2, exact `key_hex`, and identical `inputs`,
+/// including `host_cpu_compat`) BEFORE downloading `vmstate.bin` or `mem.bin`.
+pub fn verify_remote_manifest_for_inputs(
+    manifest_bytes: &[u8],
+    expected_inputs: &WarmSnapshotKeyInputs,
+) -> Result<WarmSnapshotManifest, WarmSnapshotRefusal> {
+    let expected_key = WarmSnapshotKey::derive(expected_inputs);
+    let expected_hex = expected_key.as_hex();
+    let remote_path = PathBuf::from(format!("r2://fc-snapshots/v1/{expected_hex}/manifest.json"));
+    let manifest: WarmSnapshotManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+        WarmSnapshotRefusal::ManifestInvalid {
+            path: remote_path.clone(),
+            reason: format!("parse JSON: {e}"),
+        }
+    })?;
+    if manifest.schema != WARM_SNAPSHOT_MANIFEST_SCHEMA {
+        return Err(WarmSnapshotRefusal::ManifestInvalid {
+            path: remote_path,
+            reason: format!(
+                "unsupported schema {} (expected {WARM_SNAPSHOT_MANIFEST_SCHEMA})",
+                manifest.schema
+            ),
+        });
+    }
+    if manifest.key_hex != expected_hex {
+        return Err(WarmSnapshotRefusal::KeyHashMismatch {
+            expected: expected_hex,
+            actual: manifest.key_hex,
+        });
+    }
+    let recomputed = WarmSnapshotKey::derive(&manifest.inputs);
+    if recomputed != expected_key {
+        return Err(WarmSnapshotRefusal::KeyHashMismatch {
+            expected: expected_hex,
+            actual: recomputed.as_hex(),
+        });
+    }
+    if let Some((field, expected, actual)) = expected_inputs.first_mismatch(&manifest.inputs) {
+        return Err(WarmSnapshotRefusal::KeyInputsMismatch {
+            field,
+            expected,
+            actual,
+        });
+    }
+    Ok(manifest)
+}
+
+fn verify_drive_digest(
+    label: &'static str,
+    path: &Path,
+    expected_sha: &str,
+) -> Result<(), WarmSnapshotRefusal> {
+    if !path.is_file() {
+        return Err(WarmSnapshotRefusal::MissingArtifact {
+            artifact: label,
+            path: path.to_path_buf(),
+        });
+    }
+    let actual_sha = sha256_file(path)
+        .map_err(|e| WarmSnapshotRefusal::Io(format!("hash `{}`: {e}", path.display())))?;
+    if actual_sha != expected_sha {
+        return Err(WarmSnapshotRefusal::DigestMismatch {
+            artifact: label,
+            expected: expected_sha.to_owned(),
+            actual: actual_sha,
+        });
+    }
+    Ok(())
+}
+
 /// Deterministic runtime `/dev/vda` EROFS cache path matching
 /// `kata-provider-firecracker::ensure_runtime_rootfs_erofs`.
 #[must_use]
@@ -1547,7 +2051,17 @@ fn verify_entry_on_disk(
     expected_key: WarmSnapshotKey,
     expected_inputs: &WarmSnapshotKeyInputs,
     expected_drives: Option<(&Path, &Path)>,
-) -> Result<(WarmSnapshotManifest, PathBuf, PathBuf, PathBuf), WarmSnapshotRefusal> {
+) -> Result<
+    (
+        WarmSnapshotManifest,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ),
+    WarmSnapshotRefusal,
+> {
     let dir_meta = fs::symlink_metadata(entry_dir)
         .map_err(|e| WarmSnapshotRefusal::Io(format!("lstat `{}`: {e}", entry_dir.display())))?;
     if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -1628,60 +2142,45 @@ fn verify_entry_on_disk(
         &manifest.mem_sha256,
     )?;
 
-    // Verify the exact read-only EROFS drives recorded inside `vmstate.bin`
-    // (which Firecracker will open directly on `PUT /snapshot/load`): enforce
-    // path identity when expected drive paths are provided AND verify exact
-    // on-disk SHA-256 against the pinned key inputs so tampering with either
-    // `rootfs.erofs` or `env.erofs` is always refused fail-closed.
-    if let Some((expected_rootfs, expected_env)) = expected_drives {
-        let actual_rootfs = Path::new(&manifest.rootfs_erofs_path);
-        if actual_rootfs != expected_rootfs {
-            return Err(WarmSnapshotRefusal::DrivePathMismatch {
+    // Verify both EROFS drives (`rootfs.erofs` and `env.erofs`) strictly by
+    // SHA-256 against `expected_inputs` — host paths are independent across
+    // `--state-dir`s because `vmstate.bin` embeds CWD-relative drive names.
+    let (rootfs_path, env_path) = if let Some((expected_rootfs, expected_env)) = expected_drives {
+        (expected_rootfs.to_path_buf(), expected_env.to_path_buf())
+    } else {
+        let rootfs = manifest
+            .rootfs_erofs_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| WarmSnapshotRefusal::MissingArtifact {
                 artifact: "rootfs.erofs",
-                expected: expected_rootfs.to_path_buf(),
-                actual: actual_rootfs.to_path_buf(),
-            });
-        }
-        let actual_env = Path::new(&manifest.env_erofs_path);
-        if actual_env != expected_env {
-            return Err(WarmSnapshotRefusal::DrivePathMismatch {
+                path: entry_dir.join("rootfs.erofs"),
+            })?;
+        let env = manifest
+            .env_erofs_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| WarmSnapshotRefusal::MissingArtifact {
                 artifact: "env.erofs",
-                expected: expected_env.to_path_buf(),
-                actual: actual_env.to_path_buf(),
-            });
-        }
-    }
-    for (label, raw, expected_sha) in [
-        (
-            "rootfs.erofs",
-            &manifest.rootfs_erofs_path,
-            &expected_inputs.rootfs_erofs_sha256,
-        ),
-        (
-            "env.erofs",
-            &manifest.env_erofs_path,
-            &expected_inputs.env_erofs_sha256,
-        ),
-    ] {
-        let p = Path::new(raw);
-        if !p.is_file() {
-            return Err(WarmSnapshotRefusal::MissingArtifact {
-                artifact: label,
-                path: p.to_path_buf(),
-            });
-        }
-        let actual_sha = sha256_file(p)
-            .map_err(|e| WarmSnapshotRefusal::Io(format!("hash `{}`: {e}", p.display())))?;
-        if &actual_sha != expected_sha {
-            return Err(WarmSnapshotRefusal::DigestMismatch {
-                artifact: label,
-                expected: expected_sha.clone(),
-                actual: actual_sha,
-            });
-        }
-    }
+                path: entry_dir.join("env.erofs"),
+            })?;
+        (rootfs, env)
+    };
+    verify_drive_digest(
+        "rootfs.erofs",
+        &rootfs_path,
+        &expected_inputs.rootfs_erofs_sha256,
+    )?;
+    verify_drive_digest("env.erofs", &env_path, &expected_inputs.env_erofs_sha256)?;
 
-    Ok((manifest, vmstate_path, mem_path, manifest_path))
+    Ok((
+        manifest,
+        vmstate_path,
+        mem_path,
+        manifest_path,
+        rootfs_path,
+        env_path,
+    ))
 }
 
 fn verify_backing_file(
@@ -1899,6 +2398,7 @@ mod tests {
             mem_size_mib: 128,
             host_arch: "x86_64".to_owned(),
             cpu_template: None,
+            host_cpu_compat: "GenuineIntel:host:1111".to_owned(),
             kvm_api_version: 12,
             sh_path: None,
             busybox_path: None,
@@ -1994,8 +2494,8 @@ mod tests {
             vmstate_size_bytes: 1,
             mem_sha256: "0".repeat(64),
             mem_size_bytes: 1,
-            rootfs_erofs_path: rootfs.to_string_lossy().into_owned(),
-            env_erofs_path: env.to_string_lossy().into_owned(),
+            rootfs_erofs_path: Some(rootfs.to_string_lossy().into_owned()),
+            env_erofs_path: Some(env.to_string_lossy().into_owned()),
             created_at_unix_ms: 1,
         };
         write_manifest_atomic(&bad_schema_dir, &bad_schema_manifest).unwrap();
@@ -2148,5 +2648,134 @@ mod tests {
         strict_dot_ensure.expect("0700 CWD '.' ensure must succeed");
         strict_sub_ensure.expect("0700 CWD 'sub/..' ensure must succeed");
         assert!(!strict.join("sub").exists());
+    }
+
+    #[test]
+    fn host_cpu_compat_gates_cross_cpu_snapshots_and_allows_cross_state_dir_drives() {
+        let intel_a = "\
+processor\t: 0
+vendor_id\t: GenuineIntel
+cpu family\t: 6
+model\t\t: 143
+stepping\t: 8
+flags\t\t: avx2 fpu sse2
+
+processor\t: 1
+vendor_id\t: GenuineIntel
+cpu family\t: 6
+model\t\t: 143
+stepping\t: 8
+flags\t\t: sse2 avx2 fpu
+";
+        let intel_a_reordered_flags = "\
+processor\t: 0
+vendor_id\t: GenuineIntel
+cpu family\t: 6
+model\t\t: 143
+stepping\t: 8
+flags\t\t: sse2 fpu avx2 avx2
+";
+        let amd_b = "\
+processor\t: 0
+vendor_id\t: AuthenticAMD
+cpu family\t: 25
+model\t\t: 17
+stepping\t: 1
+flags\t\t: avx2 avx512f fpu sse2
+";
+
+        // 1. Untemplated host CPU compat is flag-order-invariant and differs across distinct CPUs.
+        let compat_a = derive_host_cpu_compat_from_cpuinfo(intel_a, None);
+        let compat_a2 = derive_host_cpu_compat_from_cpuinfo(intel_a_reordered_flags, None);
+        let compat_b = derive_host_cpu_compat_from_cpuinfo(amd_b, None);
+        assert!(compat_a.starts_with("GenuineIntel:host:"));
+        assert_eq!(compat_a, compat_a2);
+        assert!(compat_b.starts_with("AuthenticAMD:host:"));
+        assert_ne!(compat_a, compat_b);
+
+        // 2. Templated CPU compat is portable across same-vendor hosts with identical template.
+        assert_eq!(
+            derive_host_cpu_compat_from_cpuinfo(intel_a, Some("T2")),
+            "GenuineIntel:template:T2"
+        );
+        assert_eq!(
+            derive_host_cpu_compat_from_cpuinfo(amd_b, Some("T2")),
+            "AuthenticAMD:template:T2"
+        );
+
+        // 3. Mismatched `host_cpu_compat` changes the snapshot key AND fails closed in manifest
+        //    verification so incompatible `vmstate.bin` is NEVER loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let first_node_dir = dir.path().join("nodeA");
+        let second_node_dir = dir.path().join("nodeB");
+        fs::create_dir_all(&first_node_dir).unwrap();
+        fs::create_dir_all(&second_node_dir).unwrap();
+        let rootfs_first = first_node_dir.join("runtime.erofs");
+        let env_first = first_node_dir.join("env.erofs");
+        let rootfs_second = second_node_dir.join("runtime-copy.erofs");
+        let env_second = second_node_dir.join("env-copy.erofs");
+        fs::write(&rootfs_first, b"rootfs-portable").unwrap();
+        fs::write(&env_first, b"env-portable").unwrap();
+        fs::write(&rootfs_second, b"rootfs-portable").unwrap();
+        fs::write(&env_second, b"env-portable").unwrap();
+        let r_sha = sha256_file(&rootfs_first).unwrap();
+        let e_sha = sha256_file(&env_first).unwrap();
+
+        let mut inputs_first = test_inputs("cpu", &r_sha, &e_sha);
+        inputs_first.host_cpu_compat = compat_a;
+        let mut inputs_second = inputs_first.clone();
+        inputs_second.host_cpu_compat = compat_b;
+        assert_ne!(inputs_first.derive_key(), inputs_second.derive_key());
+
+        let store =
+            WarmSnapshotStore::open(dir.path().join("snaps"), WarmSnapshotConfig::default())
+                .unwrap();
+        let pinned_first =
+            commit_dummy(&store, inputs_first.clone(), &rootfs_first, &env_first, 64);
+        let manifest_bytes = fs::read(pinned_first.manifest_path()).unwrap();
+        drop(pinned_first);
+
+        // Remote manifest for CPU A MUST fail closed against CPU B inputs (KeyHashMismatch or KeyInputsMismatch).
+        let err = verify_remote_manifest_for_inputs(&manifest_bytes, &inputs_second)
+            .expect_err("mismatched host_cpu_compat must fail closed");
+        assert!(
+            matches!(
+                err,
+                WarmSnapshotRefusal::KeyHashMismatch { .. }
+                    | WarmSnapshotRefusal::KeyInputsMismatch {
+                        field: "host_cpu_compat",
+                        ..
+                    }
+            ),
+            "unexpected refusal: {err:?}"
+        );
+
+        // Even if someone forged a manifest claiming CPU B's key_hex with CPU A's host_cpu_compat,
+        // `verify_remote_manifest_for_inputs` refuses fail-closed!
+        let mut forged: WarmSnapshotManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        forged.key_hex = inputs_second.derive_key().as_hex();
+        let forged_bytes = serde_json::to_vec(&forged).unwrap();
+        assert!(verify_remote_manifest_for_inputs(&forged_bytes, &inputs_second).is_err());
+
+        // 4. Same CPU + different host `--state-dir` drive paths (`rootfs_second`, `env_second` with identical
+        //    SHA-256) SUCCEED cleanly with zero `DrivePathMismatch`, and `to_restore_plan()` uses
+        //    Node B's verified local drive paths!
+        let pinned_second = store
+            .acquire_verified_for_drives(&inputs_first, &rootfs_second, &env_second)
+            .expect("portable drives across state dirs must verify cleanly")
+            .expect("snapshot hit");
+        assert_eq!(pinned_second.rootfs_erofs_path(), rootfs_second);
+        assert_eq!(pinned_second.env_erofs_path(), env_second);
+        match pinned_second.to_restore_plan() {
+            VmSnapshotPlan::Restore {
+                rootfs_erofs_path,
+                env_erofs_path,
+                ..
+            } => {
+                assert_eq!(PathBuf::from(rootfs_erofs_path), rootfs_second);
+                assert_eq!(PathBuf::from(env_erofs_path), env_second);
+            }
+            VmSnapshotPlan::Capture { .. } => panic!("expected Restore"),
+        }
     }
 }

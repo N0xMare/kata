@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kata_firecracker_protocol::{VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST};
+use kata_firecracker_protocol::{
+    VSOCK_PORT_BUILD_CACHE, VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST,
+};
 use serde::{Deserialize, Serialize};
 
 /// Linux capability bit indices required by Firecracker `jailer` under `--mode system`
@@ -671,7 +673,12 @@ fn validate_jailed_socket_paths(
             ),
         ));
     }
-    for port in [VSOCK_PORT_CONTROL, VSOCK_PORT_TOOLHOST, VSOCK_PORT_EGRESS] {
+    for port in [
+        VSOCK_PORT_CONTROL,
+        VSOCK_PORT_TOOLHOST,
+        VSOCK_PORT_EGRESS,
+        VSOCK_PORT_BUILD_CACHE,
+    ] {
         let listener_path = format!("{}_{port}", host_vsock_base.display());
         if listener_path.len() >= MAX_HOST_UNIX_SOCKET_BYTES {
             return Err((

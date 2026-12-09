@@ -150,6 +150,7 @@ fn firecracker_shell_stage_runs_and_syncs_work_delta_over_vsock_live() {
         cgroup_parent: None,
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::Shell {
@@ -255,6 +256,7 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             cgroup_parent: None,
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: Vec::new(),
+            build_cache_socket: None,
             measured_basis: basis.clone(),
             snapshot: None,
             mode: VmStageMode::Shell {
@@ -373,6 +375,7 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             cgroup_parent: None,
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: vec![allowed_addr.to_string()],
+            build_cache_socket: None,
             measured_basis: basis.clone(),
             snapshot: None,
             mode: VmStageMode::Shell {
@@ -467,6 +470,7 @@ fn firecracker_abrupt_provider_sigkill_reaps_vmm_via_cgroup_kill_live() {
         cgroup_parent: cg_created.then(|| sweep_cg.to_string_lossy().into_owned()),
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::Shell {
@@ -586,6 +590,7 @@ fn firecracker_agent_toolhost_session_runs_over_vsock_live() {
         cgroup_parent: None,
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::AgentToolhost {
@@ -846,6 +851,7 @@ print('PY_OK', out['python'], out['kernel'])
         cgroup_parent: None,
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::Shell {
@@ -934,6 +940,7 @@ fn firecracker_tampered_env_erofs_is_refused_fail_closed_live() {
         cgroup_parent: None,
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
+        build_cache_socket: None,
         measured_basis: basis.clone(),
         snapshot: None,
         mode: VmStageMode::Shell {
@@ -1139,6 +1146,7 @@ fn firecracker_s4_in_capsule_harness_and_code_mode_live() {
             cgroup_parent: None,
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: Vec::new(),
+            build_cache_socket: None,
             measured_basis: basis.clone(),
             snapshot: None,
             mode: VmStageMode::AgentToolhost {
@@ -1353,4 +1361,479 @@ cat /work/fc-s4-probe.txt
             "Firecracker VMM pid {vmm_pid} must be reaped after clean exit"
         );
     });
+}
+
+#[test]
+#[ignore = "live KVM Firecracker microVM build_cache over virtio-vsock proof"]
+fn firecracker_build_cache_vsock_live() {
+    use std::collections::BTreeMap;
+
+    use kata_content_plane::build_cache::{
+        BuildCacheKey, BuildCacheNamespace, BuildCacheStore as _, LocalBuildCacheStore,
+    };
+    use kata_content_plane::r2_sigv4::sha256_hex;
+    use kata_program::execution_program::{
+        compile_starlark_execution_program, lower_stage_operation,
+    };
+    use kata_types::error::KataResult;
+    use kata_types::execution_contract::{
+        ArtifactId, ArtifactPrivacy, BuildCacheMode, Capsule, EnvironmentId, GuestPath,
+        OccurrenceId, PlatformRef,
+    };
+    use kata_types::nix_environment::{
+        ClosureEntry, IntegrityPolicy, NarVerification, NixEnvironmentManifest, Provenance,
+        RetentionClass, RetentionIntent, StorePath,
+    };
+    use kata_types::primitives::{ContentHash, ObjectId};
+    use kata_types::sandbox::{ExecBackend, FsPolicy, NetPolicy, SandboxDirective};
+    use kata_types::tree_artifact::TreeManifest;
+    use kata_types::workflow::StageId;
+    use kata_worker::build_cache_bridge::{
+        BUILD_CACHE_GUEST_PORT, KATA_BUILD_CACHE_URL_ENV, SCCACHE_WEBDAV_ENDPOINT_ENV,
+        SCCACHE_WEBDAV_RW_MODE_ENV,
+    };
+    use kata_worker::firecracker_driver::{FirecrackerBinaries, FirecrackerStageDriver};
+    use kata_worker::firecracker_snapshot::WarmSnapshotConfig;
+    use kata_worker::materialize::{BlobSource, StorePathProbe, TreeResolver};
+    use kata_worker::oci_driver::{CapsuleDriver as _, OciStageRequest};
+    use kata_workflow::capsule_assembly::{
+        NodeBudgetDefaults, RenderedCommand, assemble_capsule, empty_tree_artifact,
+    };
+    use smol_str::SmolStr;
+
+    const BUSYBOX_NAR_HASH: &str = "sha256-d7JNm1d4Wo1oSA2pvoRLt1vqyAhSlIsjE0GckcLiSeA=";
+    const BUSYBOX_NAR_SIZE: u64 = 1_495_056;
+    const SCOPE: &str = "fc-vsock-proj";
+    const CAS_PAYLOAD: &str = "kata-firecracker-vsock-cas-rlib-v1:0123456789abcdef\n";
+    const WEBDAV_PAYLOAD: &str = "kata-firecracker-vsock-webdav-rlib-v1:fedcba9876543210\n";
+
+    struct EmptyTrees;
+    impl TreeResolver for EmptyTrees {
+        fn tree_manifest(&self, _artifact: ArtifactId) -> KataResult<TreeManifest> {
+            TreeManifest::new(vec![])
+        }
+        fn tree_reference(
+            &self,
+            artifact: ArtifactId,
+        ) -> KataResult<kata_types::execution_contract::ArtifactRef> {
+            panic!("empty-tree fixture resolves manifests only ({artifact:?})")
+        }
+    }
+
+    struct BytesForbidden;
+    impl BlobSource for BytesForbidden {
+        fn read_verified(
+            &self,
+            object: ObjectId,
+            _expected: u64,
+            _maximum: u64,
+        ) -> KataResult<Vec<u8>> {
+            panic!("no blob reads expected ({object:?})")
+        }
+    }
+
+    struct RealStore;
+    impl StorePathProbe for RealStore {
+        fn inspect(
+            &self,
+            path: &StorePath,
+        ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+            Ok(Path::new(path.as_str())
+                .is_dir()
+                .then_some(kata_worker::materialize::StorePathKind::Directory))
+        }
+    }
+
+    assert!(
+        Path::new(BUSYBOX_CLOSURE).is_dir(),
+        "missing pinned busybox closure {BUSYBOX_CLOSURE}"
+    );
+    let init_bin = static_musl_bin("kata-vm-init");
+    let bins = FirecrackerBinaries::resolve(Some(provider_bin()), Some(init_bin), None, None)
+        .expect("resolve firecracker binaries");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("build-cache-store");
+    let store = Arc::new(LocalBuildCacheStore::new(store_dir).expect("open LocalBuildCacheStore"));
+
+    let port = BUILD_CACHE_GUEST_PORT;
+    let cas_sha = sha256_hex(CAS_PAYLOAD.as_bytes());
+    let wrong_sha = "0".repeat(64);
+    let cas_len = CAS_PAYLOAD.len();
+    let webdav_len = WEBDAV_PAYLOAD.len();
+
+    let writer_script = format!(
+        r#"set -eu
+http_send() {{
+    timeout 15 nc -w 15 127.0.0.1 {port} -e sh -c 'cat "$1"; exec cat > "$2"' _ "$1" "$2"
+}}
+
+tr '\000' '\n' < /proc/self/environ > /out/environ
+for d in /sys/class/net/*; do
+    [ -e "$d/device" ] && printf 'HW_NIC=%s\n' "$(basename "$d")"
+done > /out/nics
+
+printf '%s\n' '{cas_body}' > /tmp/cas.bin
+printf '%s\n' '{webdav_body}' > /tmp/webdav.bin
+
+# 1. Authentic CAS PUT -> 200 OK
+{{ printf 'PUT /cas/{cas_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.bin; }} > /tmp/req.http
+http_send /tmp/req.http /out/cas-put.http
+
+# 2. Poisoned CAS PUT (digest mismatch) -> 400 Bad Request
+{{ printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.bin; }} > /tmp/req.http
+http_send /tmp/req.http /out/cas-bad-put.http
+
+# 3. WebDAV PUT /webdav/rust/lib.rlib -> 201 Created
+{{ printf 'PUT /webdav/rust/lib.rlib HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {webdav_len}\r\nConnection: close\r\n\r\n'; cat /tmp/webdav.bin; }} > /tmp/req.http
+http_send /tmp/req.http /out/webdav-put.http
+"#,
+        cas_body = CAS_PAYLOAD.trim_end_matches('\n'),
+        webdav_body = WEBDAV_PAYLOAD.trim_end_matches('\n'),
+    );
+
+    let reader_script = format!(
+        r#"set -eu
+http_send() {{
+    timeout 15 nc -w 15 127.0.0.1 {port} -e sh -c 'cat "$1"; exec cat > "$2"' _ "$1" "$2"
+}}
+
+tr '\000' '\n' < /proc/self/environ > /out/environ
+
+# 1. CAS GET hit via $KATA_BUILD_CACHE_URL -> 200 OK + byte-exact SHA-256
+wget -q -S -O /out/cas-hit.bin "$KATA_BUILD_CACHE_URL/cas/{cas_sha}" 2> /out/cas-hit.hdr
+sha256sum /out/cas-hit.bin | awk '{{print $1}}' > /out/cas-hit-sha
+
+# 2. WebDAV GET hit via $SCCACHE_WEBDAV_ENDPOINT -> 200 OK + byte-exact SHA-256
+wget -q -S -O /out/webdav-hit.bin "$SCCACHE_WEBDAV_ENDPOINT/rust/lib.rlib" 2> /out/webdav-hit.hdr
+sha256sum /out/webdav-hit.bin | awk '{{print $1}}' > /out/webdav-hit-sha
+
+# 3. Read-only mutation refusals -> 403 Forbidden
+printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison' > /tmp/req.http
+http_send /tmp/req.http /out/ro-cas-put.http
+
+printf 'MKCOL /webdav/evil/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/ro-mkcol.http
+"#,
+    );
+
+    let none_script = format!(
+        r#"set -eu
+tr '\000' '\n' < /proc/self/environ > /out/environ
+if nc -n -w 2 127.0.0.1 {port} < /dev/null > /out/probe.out 2> /out/probe.err; then
+    echo "UNEXPECTED_LISTENER" > /out/probe-rc
+else
+    echo "REFUSED:$?" > /out/probe-rc
+fi
+"#,
+    );
+
+    // Compile a real Starlark workflow declaring `sandbox_profile(isolation = "microvm")`
+    // + `build_cache(...)` to prove the full Starlark -> IR -> Capsule -> Firecracker stack!
+    let pack = format!(
+        "vm_rw = stage(\n\
+         \x20   id = \"vm_rw\",\n\
+         \x20   agent = \"shell\",\n\
+         \x20   run = {rw_run},\n\
+         \x20   timeout_ms = 60000,\n\
+         \x20   sandbox = sandbox_profile(isolation = \"microvm\"),\n\
+         \x20   build_cache = build_cache(scope = \"{SCOPE}\", mode = \"read_write\", max_object_bytes = 1048576, max_write_bytes = 4194304),\n\
+         )\n\
+         vm_ro = stage(\n\
+         \x20   id = \"vm_ro\",\n\
+         \x20   agent = \"shell\",\n\
+         \x20   run = {ro_run},\n\
+         \x20   timeout_ms = 60000,\n\
+         \x20   sandbox = sandbox_profile(isolation = \"microvm\"),\n\
+         \x20   build_cache = build_cache(scope = \"{SCOPE}\", mode = \"read_only\"),\n\
+         )\n\
+         vm_none = stage(\n\
+         \x20   id = \"vm_none\",\n\
+         \x20   agent = \"shell\",\n\
+         \x20   run = {none_run},\n\
+         \x20   timeout_ms = 60000,\n\
+         \x20   sandbox = sandbox_profile(isolation = \"microvm\"),\n\
+         )\n\
+         workflow(\"fc-bc-live\", root = [vm_rw, vm_ro, vm_none])\n",
+        rw_run = serde_json::to_string(&writer_script).unwrap(),
+        ro_run = serde_json::to_string(&reader_script).unwrap(),
+        none_run = serde_json::to_string(&none_script).unwrap(),
+    );
+    let compiled = compile_starlark_execution_program(&pack, "fc-bc-live.star", &[])
+        .expect("Starlark microvm + build_cache workflow must compile");
+
+    let assemble = |stage_name: &str, occ_byte: u8| -> Capsule {
+        let stage_id = StageId(SmolStr::new(stage_name));
+        let stage = compiled.stages.get(&stage_id).expect("stage exists");
+        let lowered = lower_stage_operation(&compiled, &stage_id).expect("lower stage");
+        let empty_tree = empty_tree_artifact().expect("empty tree").id();
+        let directive = SandboxDirective {
+            exec: ExecBackend::Oci,
+            fs: FsPolicy::WorkspaceRw,
+            net: NetPolicy::Offline,
+            env: BTreeMap::new(),
+            secret_tokens: BTreeMap::new(),
+            image: None,
+            confine_to_declared_inputs: false,
+            content_cacheable: false,
+            read_closure: Vec::new(),
+            write_closure: Vec::new(),
+            determinism_pinned: false,
+        };
+        let command = RenderedCommand::rendered(stage.op.prompt_template.clone());
+        let (_, capsule) = assemble_capsule(
+            &lowered,
+            OccurrenceId(ContentHash::new([occ_byte; 32])),
+            stage,
+            &directive,
+            &command,
+            EnvironmentId(ContentHash::new([0x33; 32])),
+            PlatformRef::new("x86_64-linux", ContentHash::new([11; 32])).id(),
+            empty_tree,
+            NodeBudgetDefaults {
+                memory_bytes: 128 * 1024 * 1024,
+                process_count: 32,
+            },
+            None,
+            None,
+        )
+        .expect("assemble_capsule for microvm + build_cache");
+        capsule
+    };
+
+    let writer_cap = assemble("vm_rw", 1);
+    let reader_cap = assemble("vm_ro", 2);
+    let unpermitted_cap = assemble("vm_none", 3);
+    assert_eq!(
+        writer_cap.build_cache().map(|p| (p.scope(), p.mode())),
+        Some((SCOPE, BuildCacheMode::ReadWrite))
+    );
+    assert_eq!(
+        reader_cap.build_cache().map(|p| (p.scope(), p.mode())),
+        Some((SCOPE, BuildCacheMode::ReadOnly))
+    );
+    assert_eq!(unpermitted_cap.build_cache(), None);
+
+    let env_manifest = NixEnvironmentManifest::new(
+        "fc-bc-busybox",
+        PlatformRef::new("x86_64-linux", ContentHash::new([11; 32])),
+        Provenance::StorePaths {
+            nixpkgs_attribute: "nixpkgs#pkgsStatic.busybox".into(),
+        },
+        vec![StorePath::new(BUSYBOX_CLOSURE).expect("busybox store path")],
+        vec![ClosureEntry {
+            store_path: StorePath::new(BUSYBOX_CLOSURE).expect("busybox store path"),
+            nar_hash: BUSYBOX_NAR_HASH.into(),
+            nar_size: BUSYBOX_NAR_SIZE,
+            references: vec![],
+            ca: None,
+        }],
+        vec![GuestPath::new(format!("{BUSYBOX_CLOSURE}/bin")).expect("busybox bin path")],
+        IntegrityPolicy {
+            verify: NarVerification::NarHashAndSignatures,
+            sigs_needed: 1,
+            required_signers: vec!["cache.nixos.org-1".into()],
+            allow_unsigned_content_addressed: false,
+            verify_contents_at_declare: false,
+        },
+        ArtifactPrivacy::Public,
+        RetentionIntent {
+            class: RetentionClass::Cache,
+        },
+        "nix-store --realise",
+    )
+    .expect("busybox env manifest");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    // Cold-boot driver for VM 1 (proves cold execute_assignment path).
+    let cold_driver =
+        FirecrackerStageDriver::certify_and_new(dir.path().join("worker-cold"), bins.clone())
+            .expect("certify cold driver")
+            .with_build_cache_store(
+                Arc::clone(&store) as Arc<dyn kata_content_plane::build_cache::BuildCacheStore>
+            );
+
+    // Warm-snapshot-enabled driver for VM 2 & VM 3 sharing the SAME LocalBuildCacheStore
+    // (proves post-restore Configure{build_cache_enabled: true/false} + zero snapshot leakage!).
+    let warm_driver = FirecrackerStageDriver::certify_and_new(dir.path().join("worker-warm"), bins)
+        .expect("certify warm driver")
+        .with_build_cache_store(
+            Arc::clone(&store) as Arc<dyn kata_content_plane::build_cache::BuildCacheStore>
+        )
+        .with_default_warm_snapshots(WarmSnapshotConfig {
+            max_entries: 4,
+            max_total_bytes: 2 * 1024 * 1024 * 1024,
+            capture_on_miss: true,
+        })
+        .expect("attach warm snapshots");
+
+    let run_vm = |driver: &FirecrackerStageDriver, tag: &str, cap: &Capsule| {
+        let req = OciStageRequest {
+            capsule: cap,
+            environment: &env_manifest,
+            network: NetPolicy::Offline,
+            trees: &EmptyTrees,
+            source: &BytesForbidden,
+            probe: &RealStore,
+            execution_id: ulid::Ulid::new(),
+            intake: None,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        rt.block_on(driver.drive_capsule(
+            tag,
+            &req,
+            Instant::now() + Duration::from_secs(60),
+            cancel_rx,
+        ))
+        .unwrap_or_else(|e| panic!("{tag}: drive_capsule failed: {e:?}"))
+    };
+
+    // --- VM 1: read_write (Offline, zero NIC, cold boot) ---
+    let out1 = run_vm(&cold_driver, "fc-bc-rw", &writer_cap);
+    let out1_dir = out1.attempt_root.path().join("out");
+    let out1_stderr =
+        fs::read_to_string(out1.attempt_root.path().join("capture/stderr")).unwrap_or_default();
+    assert_eq!(out1.exit_code, Some(0), "VM 1 stderr={out1_stderr:?}");
+
+    let env1 = fs::read_to_string(out1_dir.join("environ")).unwrap();
+    assert!(
+        env1.contains(&format!(
+            "{KATA_BUILD_CACHE_URL_ENV}=http://127.0.0.1:{port}"
+        )),
+        "env1={env1:?}"
+    );
+    assert!(
+        env1.contains(&format!(
+            "{SCCACHE_WEBDAV_ENDPOINT_ENV}=http://127.0.0.1:{port}/webdav"
+        )),
+        "env1={env1:?}"
+    );
+    assert!(
+        env1.contains(&format!("{SCCACHE_WEBDAV_RW_MODE_ENV}=READ_WRITE")),
+        "env1={env1:?}"
+    );
+    assert!(
+        fs::read_to_string(out1_dir.join("nics"))
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "Offline Firecracker microVM with build_cache must still have ZERO hardware NICs"
+    );
+    let cas_put = fs::read_to_string(out1_dir.join("cas-put.http")).unwrap();
+    assert!(cas_put.starts_with("HTTP/1.1 200"), "cas_put={cas_put:?}");
+    let cas_bad_put = fs::read_to_string(out1_dir.join("cas-bad-put.http")).unwrap();
+    assert!(
+        cas_bad_put.starts_with("HTTP/1.1 400"),
+        "SHA-256 mismatch MUST return 400: {cas_bad_put:?}"
+    );
+    let webdav_put = fs::read_to_string(out1_dir.join("webdav-put.http")).unwrap();
+    assert!(
+        webdav_put.starts_with("HTTP/1.1 201") || webdav_put.starts_with("HTTP/1.1 200"),
+        "webdav_put={webdav_put:?}"
+    );
+    // Independent host-store verification: both objects exist verbatim in LocalBuildCacheStore!
+    let cas_key = BuildCacheKey::new(SCOPE, BuildCacheNamespace::Cas, &cas_sha).unwrap();
+    let webdav_key =
+        BuildCacheKey::new(SCOPE, BuildCacheNamespace::Webdav, "rust/lib.rlib").unwrap();
+    let (stored_cas, stored_webdav) = rt.block_on(async {
+        (
+            store
+                .get(&cas_key, 1024 * 1024)
+                .await
+                .expect("host store get cas"),
+            store
+                .get(&webdav_key, 1024 * 1024)
+                .await
+                .expect("host store get webdav"),
+        )
+    });
+    assert_eq!(stored_cas.as_deref(), Some(CAS_PAYLOAD.as_bytes()));
+    assert_eq!(stored_webdav.as_deref(), Some(WEBDAV_PAYLOAD.as_bytes()));
+
+    // --- VM 2: read_only (Offline, warm-snapshot capture+restore with build_cache_enabled=true) ---
+    let out2 = run_vm(&warm_driver, "fc-bc-ro", &reader_cap);
+    let out2_dir = out2.attempt_root.path().join("out");
+    let out2_stderr =
+        fs::read_to_string(out2.attempt_root.path().join("capture/stderr")).unwrap_or_default();
+    assert_eq!(out2.exit_code, Some(0), "VM 2 stderr={out2_stderr:?}");
+    assert!(
+        warm_driver
+            .last_stage_telemetry()
+            .is_some_and(|t| t.restored_from_snapshot),
+        "VM 2 must execute via warm snapshot restore with post-restore build_cache vsock relay"
+    );
+
+    let env2 = fs::read_to_string(out2_dir.join("environ")).unwrap();
+    assert!(
+        env2.contains(&format!("{SCCACHE_WEBDAV_RW_MODE_ENV}=READ_ONLY")),
+        "env2={env2:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(out2_dir.join("cas-hit-sha"))
+            .unwrap()
+            .trim(),
+        cas_sha
+    );
+    assert_eq!(
+        fs::read(out2_dir.join("cas-hit.bin")).unwrap(),
+        CAS_PAYLOAD.as_bytes()
+    );
+    assert_eq!(
+        fs::read_to_string(out2_dir.join("webdav-hit-sha"))
+            .unwrap()
+            .trim(),
+        sha256_hex(WEBDAV_PAYLOAD.as_bytes())
+    );
+    assert_eq!(
+        fs::read(out2_dir.join("webdav-hit.bin")).unwrap(),
+        WEBDAV_PAYLOAD.as_bytes()
+    );
+    let ro_cas_put = fs::read_to_string(out2_dir.join("ro-cas-put.http")).unwrap();
+    assert!(
+        ro_cas_put.starts_with("HTTP/1.1 403"),
+        "read_only PUT /cas MUST return 403: {ro_cas_put:?}"
+    );
+    let ro_mkcol = fs::read_to_string(out2_dir.join("ro-mkcol.http")).unwrap();
+    assert!(
+        ro_mkcol.starts_with("HTTP/1.1 403"),
+        "read_only MKCOL /webdav MUST return 403: {ro_mkcol:?}"
+    );
+    let m2 = warm_driver
+        .last_build_cache_metrics()
+        .expect("VM 2 build cache metrics");
+    assert_eq!(m2.hits, 2, "expected 2 byte-exact hits: {m2:?}");
+    assert!(
+        m2.refused_writes >= 2,
+        "expected >= 2 refused writes: {m2:?}"
+    );
+
+    // --- VM 3: build_cache = None (same warm snapshot, build_cache_enabled=false -> port 19201 refused) ---
+    let out3 = run_vm(&warm_driver, "fc-bc-none", &unpermitted_cap);
+    let out3_dir = out3.attempt_root.path().join("out");
+    let out3_stderr =
+        fs::read_to_string(out3.attempt_root.path().join("capture/stderr")).unwrap_or_default();
+    assert_eq!(out3.exit_code, Some(0), "VM 3 stderr={out3_stderr:?}");
+    assert!(
+        warm_driver
+            .last_stage_telemetry()
+            .is_some_and(|t| t.restored_from_snapshot && !t.snapshot_captured),
+        "VM 3 must reuse VM 2's clean zero-leakage warm snapshot without re-capturing"
+    );
+    let env3 = fs::read_to_string(out3_dir.join("environ")).unwrap();
+    assert!(
+        !env3.contains(KATA_BUILD_CACHE_URL_ENV)
+            && !env3.contains(SCCACHE_WEBDAV_ENDPOINT_ENV)
+            && !env3.contains(SCCACHE_WEBDAV_RW_MODE_ENV),
+        "build_cache=None microVM must NOT receive build-cache env vars: {env3:?}"
+    );
+    let probe_rc = fs::read_to_string(out3_dir.join("probe-rc")).unwrap();
+    assert!(
+        probe_rc.starts_with("REFUSED:"),
+        "build_cache=None microVM MUST refuse TCP 127.0.0.1:19201: {probe_rc:?}"
+    );
 }

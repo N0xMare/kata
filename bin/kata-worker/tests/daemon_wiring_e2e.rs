@@ -34,6 +34,7 @@ fn connect_cmd(state_dir: &Path, extra: &[&str]) -> Command {
     .env_remove("KATA_FIRECRACKER_WARM_SNAPSHOTS")
     .env_remove("KATA_FIRECRACKER_SNAPSHOT_DIR")
     .env_remove("KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES")
+    .env_remove("KATA_FIRECRACKER_R2_SYNC")
     .env_remove("KATA_BUILD_CACHE_DIR")
     .env_remove("KATA_BUILD_CACHE_R2")
     .env_remove("R2_ENDPOINT")
@@ -62,6 +63,8 @@ fn kata_worker_connect_help_advertises_gateway_warm_snapshots_and_build_cache_fl
         "KATA_FIRECRACKER_SNAPSHOT_DIR",
         "--firecracker-snapshot-max-entries",
         "KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES",
+        "--firecracker-r2-sync",
+        "KATA_FIRECRACKER_R2_SYNC",
         "--build-cache-dir",
         "KATA_BUILD_CACHE_DIR",
         "--build-cache-r2",
@@ -167,15 +170,47 @@ fn kata_worker_connect_refuses_invalid_gateway_warm_snapshot_and_build_cache_fla
             expected: "build_cache_config_ambiguous",
         },
         RefusalCase {
-            label: "build-cache-dir on microvm isolation",
+            label: "build-cache-dir on microvm collides with state-dir (microvm accepted)",
             args: vec![
                 "--isolation",
                 "microvm",
                 "--build-cache-dir",
-                bc_dir.to_str().unwrap(),
+                state_dir.to_str().unwrap(),
             ],
             envs: vec![],
-            expected: "build_cache_requires_oci",
+            expected: "build_cache_dir_collision",
+        },
+        RefusalCase {
+            label: "firecracker-r2-sync on oci isolation",
+            args: vec!["--isolation", "oci", "--firecracker-r2-sync"],
+            envs: vec![],
+            expected: "firecracker_r2_sync_requires_microvm",
+        },
+        RefusalCase {
+            label: "firecracker-r2-sync env toggle on oci isolation",
+            args: vec!["--isolation", "oci"],
+            envs: vec![("KATA_FIRECRACKER_R2_SYNC", "1")],
+            expected: "firecracker_r2_sync_requires_microvm",
+        },
+        RefusalCase {
+            label: "firecracker-r2-sync without r2 endpoint",
+            args: vec!["--isolation", "microvm", "--firecracker-r2-sync"],
+            envs: vec![],
+            expected: "firecracker_r2_sync_incomplete",
+        },
+        RefusalCase {
+            label: "firecracker-r2-sync with endpoint+bucket but missing R2 creds",
+            args: vec![
+                "--isolation",
+                "microvm",
+                "--firecracker-r2-sync",
+                "--r2-endpoint",
+                "https://acct.r2.cloudflarestorage.com",
+                "--r2-bucket",
+                "kata-cache",
+            ],
+            envs: vec![],
+            expected: "R2_ACCESS_KEY_ID",
         },
         RefusalCase {
             label: "build-cache-r2 without r2 endpoint",

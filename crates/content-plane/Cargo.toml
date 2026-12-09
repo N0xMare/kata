@@ -14,9 +14,10 @@ chrono.workspace = true
 hex.workspace = true
 kata-content-contract.workspace = true
 kata-core.workspace = true
+kata-firecracker-protocol.workspace = true
 kata-types.workspace = true
 parking_lot.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

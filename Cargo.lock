@@ -3707,6 +3707,7 @@ dependencies = [
  "hex",
  "kata-content-contract",
  "kata-core",
+ "kata-firecracker-protocol",
  "kata-types",
  "parking_lot",
  "reqwest",

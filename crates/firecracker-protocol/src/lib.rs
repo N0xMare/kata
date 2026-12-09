@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 
 /// Current host ↔ `kata-provider-firecracker` wire protocol version.
 ///
-/// v2 introduces split-drive EROFS (`/dev/vda` minimal runtime rootfs +
-/// `/dev/vdb` read-only `/nix/store` EROFS closure, locally built or fetched
-/// from ContentPlane/R2 by SHA-256) and guest `/bin/sh` + `/usr/bin/env` +
-/// `SSL_CERT_FILE` wiring.
-pub const FIRECRACKER_PROTOCOL_VERSION: u16 = 2;
+/// v3 introduces `VSOCK_PORT_BUILD_CACHE` (`5003`),
+/// `FirecrackerVmPlan::build_cache_socket`, and
+/// `HostVsockFrame::Configure::build_cache_enabled` for worker-owned
+/// per-capsule build cache proxying over `virtio-vsock` (ADR 0006 + ADR 0007).
+pub const FIRECRACKER_PROTOCOL_VERSION: u16 = 3;
 
 /// Current `FirecrackerMeasuredBasis` certificate vocabulary version.
 pub const FIRECRACKER_CERTIFICATE_VERSION: u16 = 1;
@@ -38,6 +38,11 @@ pub const VSOCK_PORT_TOOLHOST: u32 = 5001;
 /// Dedicated guest `AF_VSOCK` port for the host-side L7 HTTP/HTTPS CONNECT
 /// `egress_allow` allowlist proxy (active only when `egress_allow` is non-empty).
 pub const VSOCK_PORT_EGRESS: u32 = 5002;
+
+/// Dedicated guest `AF_VSOCK` port for the worker-owned per-capsule build cache
+/// proxy (`127.0.0.1:19201`, active only when `build_cache_socket` is `Some`,
+/// ADR 0006 + ADR 0007).
+pub const VSOCK_PORT_BUILD_CACHE: u32 = 5003;
 
 /// Guest CID assigned to each single-VM Firecracker instance (CID 2 is host).
 pub const FIRECRACKER_GUEST_CID: u32 = 3;
@@ -471,6 +476,11 @@ pub struct FirecrackerVmPlan {
     /// L7 `host:port` allowlist for cooperative `vsock` HTTP/HTTPS CONNECT proxy
     /// (`empty` = strictly `NetPolicy::Offline`, zero egress proxy bound).
     pub egress_allow: Vec<String>,
+    /// Optional host-side Unix socket path bound by `kata-worker`'s per-capsule
+    /// `BuildCacheProxy` (`None` = no build cache attached). Relayed over
+    /// `VSOCK_PORT_BUILD_CACHE` (`5003`) to guest `127.0.0.1:19201`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cache_socket: Option<String>,
     /// Measured basis verified by the provider before launching Firecracker.
     pub measured_basis: FirecrackerMeasuredBasis,
     /// Optional warm snapshot capture or restore directive (ADR 0006 §7).
@@ -547,11 +557,16 @@ pub enum VmProviderFrame {
 pub enum HostVsockFrame {
     /// Configure guest `/nix/store` (`/dev/vdb`) mount, `/bin` & `/usr/bin` shims,
     /// `/work` tmpfs size, optional CA bundle default, optional per-attempt CSPRNG
-    /// entropy seed (mandatory after warm snapshot restore), and optional L7 egress
-    /// loopback proxy.
+    /// entropy seed (mandatory after warm snapshot restore), optional L7 egress
+    /// loopback proxy, and optional per-capsule build cache loopback relay.
     Configure {
         work_tmpfs_mib: u32,
         egress_enabled: bool,
+        /// Start the guest loopback-to-vsock build cache relay (`127.0.0.1:19201`
+        /// -> host vsock port `VSOCK_PORT_BUILD_CACHE`). Executes after warm
+        /// snapshot restore as well so warm snapshots hold zero cache state.
+        #[serde(default)]
+        build_cache_enabled: bool,
         #[serde(default)]
         mount_nix_store_vdb: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -777,15 +792,16 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_protocol_frames_round_trip_and_preserve_v2_compatibility() {
-        // Legacy Configure without `entropy_seed_hex` / `host_realtime_unix_ns` still decodes cleanly.
-        let legacy_cfg = br#"{"kind":"configure","frame":{"work_tmpfs_mib":32,"egress_enabled":false,"mount_nix_store_vdb":true}}"#;
-        let decoded_cfg: HostVsockFrame = serde_json::from_slice(legacy_cfg).expect("legacy cfg");
+    fn snapshot_protocol_frames_round_trip_and_support_build_cache_flag() {
+        // Configure without optional fields defaults them cleanly.
+        let minimal_cfg = br#"{"kind":"configure","frame":{"work_tmpfs_mib":32,"egress_enabled":false,"mount_nix_store_vdb":true}}"#;
+        let decoded_cfg: HostVsockFrame = serde_json::from_slice(minimal_cfg).expect("minimal cfg");
         assert!(matches!(
             decoded_cfg,
             HostVsockFrame::Configure {
                 work_tmpfs_mib: 32,
                 egress_enabled: false,
+                build_cache_enabled: false,
                 mount_nix_store_vdb: true,
                 entropy_seed_hex: None,
                 host_realtime_unix_ns: None,
@@ -793,10 +809,11 @@ mod tests {
             }
         ));
 
-        // Post-restore Configure carrying entropy seed and host realtime clock round-trips cleanly.
+        // Post-restore Configure carrying entropy seed, host realtime clock, and build_cache_enabled round-trips cleanly.
         let post_restore_cfg = HostVsockFrame::Configure {
             work_tmpfs_mib: 64,
             egress_enabled: false,
+            build_cache_enabled: true,
             mount_nix_store_vdb: false,
             sh_path: None,
             busybox_path: None,
@@ -889,6 +906,7 @@ mod tests {
             cgroup_parent: None,
             boot_args: "console=ttyS0".into(),
             egress_allow: Vec::new(),
+            build_cache_socket: None,
             measured_basis: sample_basis(),
             snapshot: None,
             mode: VmStageMode::Shell {
@@ -913,13 +931,19 @@ mod tests {
         // Local closure mode: discovers shims from closure paths when all plan shims are None.
         let mut harness_plan = base_plan.clone();
         harness_plan.harness_path = Some("/tmp/kata-harness".into());
+        harness_plan.build_cache_socket = Some("/tmp/build-cache.sock".into());
         let harness_json = serde_json::to_string(&harness_plan).expect("serialize harness plan");
         assert!(harness_json.contains("\"harness_path\":\"/tmp/kata-harness\""));
+        assert!(harness_json.contains("\"build_cache_socket\":\"/tmp/build-cache.sock\""));
         let harness_back: FirecrackerVmPlan =
             serde_json::from_str(&harness_json).expect("deserialize harness plan");
         assert_eq!(
             harness_back.harness_path.as_deref(),
             Some("/tmp/kata-harness")
+        );
+        assert_eq!(
+            harness_back.build_cache_socket.as_deref(),
+            Some("/tmp/build-cache.sock")
         );
 
         let uniq = std::time::SystemTime::now()

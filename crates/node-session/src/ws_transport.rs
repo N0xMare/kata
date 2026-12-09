@@ -209,6 +209,9 @@ pub struct ConnectedNodeSession {
     pub executor_term_hex: String,
     /// Isolation class attested in the node's signed `NodeHello` (`oci` or `microvm`).
     pub isolation_class: NodeIsolationClass,
+    /// Whether this node attested a configured build-cache store (`--build-cache-dir`
+    /// or `--build-cache-r2`) in its signed `NodeHello` (ADR 0007).
+    pub build_cache_available: bool,
     /// Concurrent-assignment slots the node is registered with: its advertised
     /// `NodeHello` slots clamped to the enrolled grant (see [`effective_session_slots`]).
     pub slots: u32,
@@ -880,6 +883,7 @@ impl RemoteNodeSessionServer {
                     node,
                     executor_term_hex: hello.payload.executor_term_hex,
                     isolation_class: hello.payload.isolation_class,
+                    build_cache_available: hello.payload.build_cache_available,
                     slots,
                     settled_attempts,
                     is_resume,
@@ -1358,15 +1362,16 @@ impl RemoteNodeClient {
     /// authentication, and start the `CLOCK_BOOTTIME` lease-renewal loop.
     pub async fn connect(config: NodeSessionClientConfig) -> Result<Self, SessionError> {
         let gateway_slices = Arc::new(Mutex::new(HashMap::new()));
-        Self::connect_with_shared_slices(config, gateway_slices).await
+        Self::connect_with_shared_slices(config, gateway_slices, false).await
     }
 
     /// Dial `kata-control` outbound while populating a caller-owned
     /// `gateway_slices` map (shared across `Resume` reconnects by
-    /// `ResumableNodeTransport`).
+    /// `ResumableNodeTransport`) and attesting `build_cache_available`.
     pub async fn connect_with_shared_slices(
         config: NodeSessionClientConfig,
         gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+        build_cache_available: bool,
     ) -> Result<Self, SessionError> {
         let addr = parse_ws_authority(&config.control_ws_url)?;
         let tcp = TcpStream::connect(&addr)
@@ -1389,6 +1394,7 @@ impl RemoteNodeClient {
             release: config.release,
             executor_term_hex: config.executor_term_hex,
             isolation_class: config.isolation_class,
+            build_cache_available,
             containment_certified: config.containment_certified,
             subtree_clean: config.subtree_clean,
             slots: config.slots,

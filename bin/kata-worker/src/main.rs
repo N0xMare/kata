@@ -188,6 +188,7 @@ impl From<IsolationClassArg> for kata_types::sandbox::IsolationClass {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct ConnectArgs {
     /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
     #[arg(long, env = "KATA_CONTROL_URL")]
@@ -318,13 +319,24 @@ struct ConnectArgs {
     /// (default 8; requires `--firecracker-warm-snapshots`, must be >= 1).
     #[arg(long, env = "KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES")]
     firecracker_snapshot_max_entries: Option<usize>,
+    /// Synchronize portable Firecracker warm snapshots (`fc-snapshots/v1/`) and
+    /// EROFS environment closures (`fc-envs/v1/`) with Cloudflare R2 using
+    /// `--r2-endpoint`/`--r2-bucket` and `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`
+    /// (`--isolation microvm` only; ADR 0006 §7).
+    #[arg(
+        long,
+        env = "KATA_FIRECRACKER_R2_SYNC",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    firecracker_r2_sync: bool,
     /// Optional local NVMe directory backing the scoped hermetic capsule build-cache proxy
-    /// (`--isolation oci` only; mutually exclusive with `--build-cache-r2`; ADR 0007).
+    /// (`--isolation oci` or `--isolation microvm`; mutually exclusive with `--build-cache-r2`; ADR 0007).
     #[arg(long, env = "KATA_BUILD_CACHE_DIR")]
     build_cache_dir: Option<PathBuf>,
     /// Back the scoped hermetic capsule build-cache proxy with Cloudflare R2 using
     /// `--r2-endpoint`/`--r2-bucket` and `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`
-    /// (`--isolation oci` only; mutually exclusive with `--build-cache-dir`; ADR 0007).
+    /// (`--isolation oci` or `--isolation microvm`; mutually exclusive with `--build-cache-dir`; ADR 0007).
     #[arg(
         long,
         env = "KATA_BUILD_CACHE_R2",
@@ -504,6 +516,7 @@ fn main() -> Result<()> {
                 firecracker_warm_snapshots,
                 firecracker_snapshot_dir,
                 firecracker_snapshot_max_entries,
+                firecracker_r2_sync,
                 build_cache_dir,
                 build_cache_r2,
             } = *args;
@@ -582,6 +595,14 @@ fn main() -> Result<()> {
                 r2_bucket.as_deref(),
                 &r2_region,
             )?;
+            let (firecracker_r2_snapshot_sync, firecracker_r2_erofs_index) =
+                resolve_firecracker_r2_sync(
+                    isolation_class,
+                    firecracker_r2_sync,
+                    r2_endpoint.as_deref(),
+                    r2_bucket.as_deref(),
+                    &r2_region,
+                )?;
             let (firecracker_binaries, firecracker_env_erofs) = match isolation_class {
                 kata_types::sandbox::IsolationClass::Oci => (None, None),
                 kata_types::sandbox::IsolationClass::MicroVm => {
@@ -624,6 +645,8 @@ fn main() -> Result<()> {
                 firecracker_cache_dir,
                 firecracker_jailer,
                 firecracker_warm_snapshots,
+                firecracker_r2_snapshot_sync,
+                firecracker_r2_erofs_index,
                 build_cache_store,
                 gateway_url,
                 gateway_cf_access,
@@ -1713,7 +1736,7 @@ fn resolve_firecracker_warm_snapshots_config(
 }
 
 fn resolve_build_cache_store(
-    isolation_class: kata_types::sandbox::IsolationClass,
+    _isolation_class: kata_types::sandbox::IsolationClass,
     dirs: &WorkerReservedDirs<'_>,
     build_cache_dir: Option<PathBuf>,
     build_cache_r2: bool,
@@ -1729,12 +1752,6 @@ fn resolve_build_cache_store(
     }
     if build_cache_dir.is_none() && !build_cache_r2 {
         return Ok(None);
-    }
-    if isolation_class != kata_types::sandbox::IsolationClass::Oci {
-        bail!(
-            "build_cache_requires_oci: --build-cache-dir / --build-cache-r2 require --isolation \
-             oci (ADR 0007)"
-        );
     }
     if let Some(dir) = build_cache_dir {
         let default_fc_snaps = dirs.state.join("fc-snapshots");
@@ -1781,6 +1798,63 @@ fn resolve_build_cache_store(
     let store = kata_content_plane::build_cache::R2BuildCacheStore::new(r2_cfg)
         .map_err(|err| anyhow::anyhow!("init R2 build-cache store: {err}"))?;
     Ok(Some(std::sync::Arc::new(store)))
+}
+
+type FirecrackerR2SyncPair = (
+    Option<std::sync::Arc<kata_content_plane::firecracker_r2::R2WarmSnapshotSync>>,
+    Option<std::sync::Arc<kata_content_plane::firecracker_r2::R2ErofsEnvIndex>>,
+);
+
+fn resolve_firecracker_r2_sync(
+    isolation_class: kata_types::sandbox::IsolationClass,
+    enabled: bool,
+    r2_endpoint: Option<&str>,
+    r2_bucket: Option<&str>,
+    r2_region: &str,
+) -> Result<FirecrackerR2SyncPair> {
+    if !enabled {
+        return Ok((None, None));
+    }
+    if isolation_class != kata_types::sandbox::IsolationClass::MicroVm {
+        bail!(
+            "firecracker_r2_sync_requires_microvm: --firecracker-r2-sync requires --isolation \
+             microvm (ADR 0006 §7)"
+        );
+    }
+    let endpoint = r2_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "firecracker_r2_sync_incomplete: --firecracker-r2-sync requires --r2-endpoint \
+                 (R2_ENDPOINT)"
+            )
+        })?;
+    let bucket = r2_bucket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "firecracker_r2_sync_incomplete: --firecracker-r2-sync requires --r2-bucket \
+                 (R2_BUCKET)"
+            )
+        })?;
+    let region = r2_region.trim();
+    if region.is_empty() {
+        bail!(
+            "firecracker_r2_sync_incomplete: --firecracker-r2-sync requires non-empty --r2-region \
+             (R2_REGION)"
+        );
+    }
+    let r2_cfg = load_r2_config_from_env(endpoint, bucket, region)?;
+    let snap_sync = kata_content_plane::firecracker_r2::R2WarmSnapshotSync::new(r2_cfg.clone())
+        .map_err(|err| anyhow::anyhow!("init R2 warm snapshot sync: {err}"))?;
+    let erofs_idx = kata_content_plane::firecracker_r2::R2ErofsEnvIndex::new(r2_cfg)
+        .map_err(|err| anyhow::anyhow!("init R2 EROFS env index: {err}"))?;
+    Ok((
+        Some(std::sync::Arc::new(snap_sync)),
+        Some(std::sync::Arc::new(erofs_idx)),
+    ))
 }
 
 #[cfg(test)]
@@ -2361,21 +2435,73 @@ mod tests {
             .to_string()
             .contains("build_cache_config_ambiguous")
         );
-        // Build cache under microvm refused.
+        // Build cache under microvm is now supported cleanly (ADR 0006 + ADR 0007).
+        let microvm_bc_store = resolve_build_cache_store(
+            kata_types::sandbox::IsolationClass::MicroVm,
+            &bc_reserved,
+            Some(bc_dir),
+            false,
+            None,
+            None,
+            "auto",
+        )
+        .expect("build cache under microvm must be accepted")
+        .expect("Some(store)");
+        assert_eq!(
+            microvm_bc_store.backend_name(),
+            kata_content_plane::build_cache::LOCAL_BUILD_CACHE_BACKEND
+        );
+
+        // Firecracker R2 sync flag parses and validates fail-closed.
+        let parsed_r2_sync = Cli::try_parse_from(base_connect.into_iter().chain([
+            "--isolation",
+            "microvm",
+            "--firecracker-r2-sync",
+            "--r2-endpoint",
+            "https://acct.r2.cloudflarestorage.com",
+            "--r2-bucket",
+            "kata-cas",
+        ]))
+        .expect("parse microvm connect with --firecracker-r2-sync");
+        let Command::Connect(r2_sync_args) = parsed_r2_sync.command else {
+            panic!("expected Connect");
+        };
+        assert!(r2_sync_args.firecracker_r2_sync);
         assert!(
-            resolve_build_cache_store(
-                kata_types::sandbox::IsolationClass::MicroVm,
-                &bc_reserved,
-                Some(bc_dir),
-                false,
-                None,
-                None,
+            resolve_firecracker_r2_sync(
+                kata_types::sandbox::IsolationClass::Oci,
+                true,
+                Some("https://acct.r2.cloudflarestorage.com"),
+                Some("bucket"),
                 "auto",
             )
-            .map(|_| ())
-            .expect_err("build cache under microvm must refuse")
+            .unwrap_err()
             .to_string()
-            .contains("build_cache_requires_oci")
+            .contains("firecracker_r2_sync_requires_microvm")
+        );
+        assert!(
+            resolve_firecracker_r2_sync(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                true,
+                None,
+                Some("bucket"),
+                "auto",
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_r2_sync_incomplete")
+        );
+        assert!(
+            resolve_firecracker_r2_sync(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                true,
+                Some("https://acct.r2.cloudflarestorage.com"),
+                Some("bucket"),
+                "  ",
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_r2_sync_incomplete")
         );
         // R2 build cache without endpoint/bucket refused.
         assert!(

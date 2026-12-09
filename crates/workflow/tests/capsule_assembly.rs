@@ -1968,8 +1968,9 @@ fn assemble_capsule_threads_starlark_build_cache_and_refuses_egress_or_agent() {
         "unexpected refusal: {err}"
     );
 
-    // Defense-in-depth at assembly door: a stage carrying inline isolation = MicroVm
-    // alongside build_cache must be refused rather than silently dropping build_cache.
+    // Inline isolation = MicroVm alongside offline shell build_cache assembles
+    // cleanly and preserves the build_cache policy on the assembled capsule
+    // (Firecracker virtio-vsock build cache proxy, ADR 0006 + ADR 0007).
     let mut microvm_prog = writer_prog.clone();
     let stage_id = StageId(SmolStr::new("a"));
     let microvm_stage = microvm_prog
@@ -1981,11 +1982,7 @@ fn assemble_capsule_threads_starlark_build_cache_and_refuses_egress_or_agent() {
     microvm_stage.policies.sandbox = Some(kata_types::sandbox::SandboxRef::Inline(Box::new(
         microvm_profile,
     )));
-    let err = assemble(&microvm_prog, &b)
-        .expect_err("assemble_capsule must refuse build_cache + MicroVm")
-        .to_string();
-    assert!(
-        err.contains("build_cache_microvm_unsupported"),
-        "unexpected refusal: {err}"
-    );
+    let (_, microvm_cap) =
+        assemble(&microvm_prog, &b).expect("assemble_capsule must allow build_cache + MicroVm");
+    assert_eq!(microvm_cap.build_cache(), writer_cap.build_cache());
 }
