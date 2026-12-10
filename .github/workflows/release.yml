@@ -18,6 +18,7 @@
 #
 # Required repository secret: `CACHIX_AUTH_TOKEN` (write token for `katacode`).
 # Optional npm publishing: `NPM_TOKEN` secret or `NPM_TRUSTED_PUBLISHING=true` var.
+# Optional PyPI publishing: register Trusted Publisher on PyPI and set `PYPI_TRUSTED_PUBLISHING=true` var.
 
 name: Release
 
@@ -244,9 +245,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
+      - name: Read pinned Rust channel from rust-toolchain.toml
+        id: rust_toolchain
+        run: |
+          set -euo pipefail
+          channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$channel" ]; then
+            echo "release: FAIL — could not read [toolchain].channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Resolved pinned Rust channel: $channel"
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust_toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo artifacts
@@ -310,9 +324,22 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
+      - name: Read pinned Rust channel from rust-toolchain.toml
+        id: rust_toolchain
+        run: |
+          set -euo pipefail
+          channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$channel" ]; then
+            echo "release: FAIL — could not read [toolchain].channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Resolved pinned Rust channel: $channel"
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust_toolchain.outputs.channel }}
           targets: aarch64-apple-darwin
 
       - name: Cache Cargo artifacts
@@ -565,6 +592,13 @@ jobs:
           uv run --no-project --with "$whl" python -B -m unittest discover -s sdk/python/tests -v
 
       - name: Publish kata-sdk to PyPI (OIDC Trusted Publishing)
+        if: ${{ vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: sdk/python/dist/
+
+      - name: Note PyPI publish skipped when unconfigured
+        if: ${{ vars.PYPI_TRUSTED_PUBLISHING != 'true' }}
+        run: |
+          echo "publish-sdk-pypi: SKIPPED — register PyPI Trusted Publishing (N0xMare/kata, release.yml) and set vars.PYPI_TRUSTED_PUBLISHING=true to enable PyPI upload."
+          echo "OpenAPI parity, wheel/sdist build, py.typed verification, and unit smoke all succeeded."
