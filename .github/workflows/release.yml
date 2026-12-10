@@ -418,10 +418,12 @@ jobs:
       - name: Upload CLI tarballs and SHA256SUMS.txt to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           gh release upload "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
             "dist/kata-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
             "dist/kata-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
             "dist/SHA256SUMS.txt" \
