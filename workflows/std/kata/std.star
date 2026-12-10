@@ -231,14 +231,22 @@ def agent_stage(
     approval = False,
     approval_reason = "",
     timeout_ms = 0,
+    memory_mb = 4096,
+    pids = 256,
 ):
     read_closure = _declared_reads(reads)
     ws = "rw" if writable else "ro"
+    image = {}
+    if memory_mb != None:
+        image["memory_mb"] = memory_mb
+    if pids != None:
+        image["pids"] = pids
+    sandbox = sandbox_profile(workspace = ws, image = image) if image else sandbox_profile(workspace = ws)
     kwargs = {
         "id": id,
         "agent": agent,
         "prompt": prompt,
-        "sandbox": sandbox_profile(workspace = ws),
+        "sandbox": sandbox,
         "reads": read_closure,
         "depends_on": depends_on or [],
         "approval": approval,

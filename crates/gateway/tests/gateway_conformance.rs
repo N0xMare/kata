@@ -2221,3 +2221,146 @@ async fn sse_downstream_disconnect_after_terminal_event_settles_completed() {
     gw_handle.abort();
     upstream_handle.abort();
 }
+
+#[tokio::test]
+async fn pre_connect_refusal_closes_not_forwarded_and_allows_retry_without_poisoning_scope() {
+    // Bind an ephemeral localhost port and drop the listener immediately so TCP
+    // connect fails before any HTTP request bytes leave the host (`err.is_connect()`).
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_upstream_url = format!("http://127.0.0.1:{dead_port}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("gateway.db");
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::AnthropicMessages,
+        UpstreamProvider {
+            base_url: dead_upstream_url,
+            credential: "sk-ant-dead-port-test".to_owned(),
+            auth_header_name: "x-api-key".to_owned(),
+            auth_header_prefix: String::new(),
+        },
+    );
+    let cfg = GatewayServerConfig {
+        control_bearer_token: CONTROL_TOKEN.to_owned(),
+        upstreams,
+        max_auth_skew_ms: 30_000,
+    };
+    let gw_state = Arc::new(GatewayServerState::new(Arc::clone(&journal), cfg).unwrap());
+    let (gw_url, gw_handle) = spawn_router(gateway_router(gw_state)).await;
+
+    let ctrl = GatewayControlClient::new(&gw_url, CONTROL_TOKEN).unwrap();
+    let sk = SigningKey::from_seed([66u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-preconnect".to_owned(),
+        attempt_id: "att-preconnect".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-preconnect".to_owned(),
+        node_public_key_hex: pub_hex,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::AnthropicMessages,
+        login_mode: LoginMode::ApiKey,
+        allowed_models: vec!["claude-opus-5-5".to_owned()],
+        deadline_unix_ms: unix_now_ms() + 60_000,
+        scopes: vec![ScopeBound {
+            scope_id: "exec:preconnect-bounded".to_owned(),
+            max_tokens: Some(50_000),
+            max_cost_micros: None,
+        }],
+        grant_tokens: Some(50_000),
+        grant_cost_micros: None,
+        model_rates: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+
+    let node_client = GatewayNodeClient::new(&gw_url, sk).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let resp = node_client
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-preconnect",
+            "att-preconnect",
+            1,
+            None,
+            &[],
+            body.clone(),
+        )
+        .await;
+    assert!(
+        matches!(
+            resp,
+            Err(GatewayContractError::Refused {
+                should_retry: true,
+                ..
+            })
+        ),
+        "pre-connect refusal (zero bytes sent upstream) must allow retry; got {resp:?}"
+    );
+
+    // Independently verify gateway.db recorded `not_forwarded` (is_unknown = 0, scope NOT poisoned).
+    let ro =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (terminal_kind, is_unknown): (String, i64) = ro
+        .query_row(
+            "SELECT terminal_kind, is_unknown FROM marks WHERE slice_id = 'sl-preconnect'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(terminal_kind, "not_forwarded");
+    assert_eq!(is_unknown, 0);
+
+    // A second request on the same bounded scope must NOT be rejected with BoundUnprovableAfterUnknownUsage!
+    let resp2 = node_client
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-preconnect",
+            "att-preconnect",
+            1,
+            None,
+            &[],
+            body,
+        )
+        .await;
+    assert!(
+        matches!(
+            resp2,
+            Err(GatewayContractError::Refused {
+                code: GatewayRefusalCode::InvalidRequest,
+                should_retry: true,
+                ..
+            })
+        ),
+        "bounded scope must not be poisoned by a pre-connect NotForwarded failure; got {resp2:?}"
+    );
+
+    // SSE comment keepalive pings (`: keepalive\n\n`) must be ignored cleanly by SseStreamObserver.
+    let mut obs = kata_gateway::SseStreamObserver::new(ModelProtocol::AnthropicMessages, None);
+    obs.feed(b": keepalive\n\n");
+    assert!(
+        !obs.delivered(),
+        "keepalive comment must not flip delivered()"
+    );
+    assert_eq!(obs.usage().total_tokens(), 0);
+    obs.feed(
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n: keepalive\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    obs.finish();
+    assert!(obs.is_cleanly_completed());
+    assert_eq!(obs.usage().input_tokens, 10);
+    assert_eq!(obs.usage().output_tokens, 5);
+
+    gw_handle.abort();
+}

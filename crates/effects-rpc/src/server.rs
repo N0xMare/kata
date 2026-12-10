@@ -21,9 +21,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{
     CallbackRequest, CallbackResponse, ClientFrame, DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS,
-    EFFECTS_RPC_PROTOCOL_VERSION, EffectsRpcRequest, EffectsRpcResponse, MAX_FRAME_BYTES,
-    ServerFrame, SignedRequestEnvelope, WireKataError, WireRpcError, WireTargetRefusal,
-    read_frame_async, unix_now_ms, write_frame_async,
+    EFFECTS_RPC_PROTOCOL_VERSION, EffectsRpcRequest, EffectsRpcResponse, ServerFrame,
+    SignedRequestEnvelope, WireKataError, WireRpcError, WireTargetRefusal, read_frame_async,
+    unix_now_ms, write_frame_async,
 };
 
 /// Server configuration for [`EffectsRpcServer`].
@@ -83,9 +83,19 @@ where
     }
 }
 
-/// Default hard cap on a single presigned R2 member transfer (64 MiB, matching
-/// `MAX_FRAME_BYTES` and `TreeManifest::MAXIMUM_ENCODED_BYTES`).
-pub(crate) const DEFAULT_PRESIGNED_MAX_MEMBER_BYTES: u64 = MAX_FRAME_BYTES as u64;
+/// Default hard cap on a single presigned R2 member transfer (512 MiB).
+///
+/// Presigned R2 PUTs stream directly from `kata-effects` to R2 in 64 KiB chunks
+/// with zero `ControlDO` RAM, so they are NOT constrained by `MAX_FRAME_BYTES` (64 MiB).
+pub(crate) const DEFAULT_PRESIGNED_MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum raw member size carried in a single base64-encoded inline callback frame
+/// (32 MiB raw ≈ 42.7 MiB base64, comfortably beneath `MAX_FRAME_BYTES` = 64 MiB).
+/// Larger members stream sequentially via `PutMemberChunk` / `LoadMemberChunk`.
+const INLINE_SINGLE_FRAME_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Raw chunk size for chunked inline member callbacks (16 MiB raw ≈ 21.3 MiB base64).
+const INLINE_MEMBER_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Streaming chunk size for presigned R2 PUT bodies (64 KiB).
 const PRESIGNED_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
@@ -173,18 +183,59 @@ impl MemberStore for InlineCallbackMemberStore {
         bridge: &mut B,
         bytes: Vec<u8>,
     ) -> Result<ObjectId, KataError> {
-        match bridge
-            .exchange(CallbackRequest::PutMember {
-                bytes_b64: BASE64.encode(&bytes),
-            })
-            .await?
-        {
-            CallbackResponse::PutMemberOk { object_id } => Ok(object_id),
-            CallbackResponse::Err { error } => Err(KataError::from(error)),
-            other => Err(KataError::Protocol(format!(
-                "unexpected callback reply for PutMember: {other:?}"
-            ))),
+        if bytes.len() <= INLINE_SINGLE_FRAME_MAX_BYTES {
+            return match bridge
+                .exchange(CallbackRequest::PutMember {
+                    bytes_b64: BASE64.encode(&bytes),
+                })
+                .await?
+            {
+                CallbackResponse::PutMemberOk { object_id } => Ok(object_id),
+                CallbackResponse::Err { error } => Err(KataError::from(error)),
+                other => Err(KataError::Protocol(format!(
+                    "unexpected callback reply for PutMember: {other:?}"
+                ))),
+            };
         }
+
+        let total_bytes = bytes.len() as u64;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = offset
+                .saturating_add(INLINE_MEMBER_CHUNK_BYTES)
+                .min(bytes.len());
+            let is_final = end == bytes.len();
+            let reply = bridge
+                .exchange(CallbackRequest::PutMemberChunk {
+                    total_bytes,
+                    offset: offset as u64,
+                    bytes_b64: BASE64.encode(&bytes[offset..end]),
+                    is_final,
+                })
+                .await?;
+            if is_final {
+                return match reply {
+                    CallbackResponse::PutMemberOk { object_id } => Ok(object_id),
+                    CallbackResponse::Err { error } => Err(KataError::from(error)),
+                    other => Err(KataError::Protocol(format!(
+                        "unexpected final callback reply for PutMemberChunk: {other:?}"
+                    ))),
+                };
+            }
+            match reply {
+                CallbackResponse::PutMemberChunkOk => {}
+                CallbackResponse::Err { error } => return Err(KataError::from(error)),
+                other => {
+                    return Err(KataError::Protocol(format!(
+                        "unexpected intermediate callback reply for PutMemberChunk: {other:?}"
+                    )));
+                }
+            }
+            offset = end;
+        }
+        Err(KataError::Protocol(
+            "chunked PutMember completed without final PutMemberOk".to_owned(),
+        ))
     }
 
     async fn load_member<B: CallbackBridge>(
@@ -193,20 +244,75 @@ impl MemberStore for InlineCallbackMemberStore {
         object_id: ObjectId,
         size_bytes: u64,
     ) -> Result<Vec<u8>, KataError> {
-        match bridge
-            .exchange(CallbackRequest::LoadMember {
-                object_id,
-                size_bytes,
-            })
-            .await?
-        {
-            CallbackResponse::LoadMemberOk { bytes_b64 } => BASE64
-                .decode(bytes_b64)
-                .map_err(|err| KataError::Protocol(format!("decode member b64: {err}"))),
-            CallbackResponse::Err { error } => Err(KataError::from(error)),
-            other => Err(KataError::Protocol(format!(
-                "unexpected callback reply for LoadMember: {other:?}"
-            ))),
+        if size_bytes <= INLINE_SINGLE_FRAME_MAX_BYTES as u64 {
+            return match bridge
+                .exchange(CallbackRequest::LoadMember {
+                    object_id,
+                    size_bytes,
+                })
+                .await?
+            {
+                CallbackResponse::LoadMemberOk { bytes_b64 } => BASE64
+                    .decode(bytes_b64)
+                    .map_err(|err| KataError::Protocol(format!("decode member b64: {err}"))),
+                CallbackResponse::Err { error } => Err(KataError::from(error)),
+                other => Err(KataError::Protocol(format!(
+                    "unexpected callback reply for LoadMember: {other:?}"
+                ))),
+            };
+        }
+
+        let expected = usize::try_from(size_bytes).map_err(|_| {
+            KataError::Validation(format!("member size {size_bytes} overflows usize"))
+        })?;
+        let mut out = Vec::with_capacity(expected);
+        let max_bytes = u32::try_from(INLINE_MEMBER_CHUNK_BYTES).unwrap_or(u32::MAX);
+        loop {
+            let offset = out.len() as u64;
+            match bridge
+                .exchange(CallbackRequest::LoadMemberChunk {
+                    object_id,
+                    size_bytes,
+                    offset,
+                    max_bytes,
+                })
+                .await?
+            {
+                CallbackResponse::LoadMemberChunkOk {
+                    bytes_b64,
+                    is_final,
+                } => {
+                    let chunk = BASE64.decode(bytes_b64).map_err(|err| {
+                        KataError::Protocol(format!("decode member chunk b64: {err}"))
+                    })?;
+                    if out.len().saturating_add(chunk.len()) > expected {
+                        return Err(KataError::Protocol(format!(
+                            "chunked LoadMember for {object_id} exceeded declared size {size_bytes}"
+                        )));
+                    }
+                    out.extend_from_slice(&chunk);
+                    if is_final {
+                        if out.len() != expected {
+                            return Err(KataError::Protocol(format!(
+                                "chunked LoadMember for {object_id} ended at {} bytes, expected {size_bytes}",
+                                out.len()
+                            )));
+                        }
+                        return Ok(out);
+                    }
+                    if chunk.is_empty() {
+                        return Err(KataError::Protocol(format!(
+                            "chunked LoadMember for {object_id} stalled with empty non-final chunk"
+                        )));
+                    }
+                }
+                CallbackResponse::Err { error } => return Err(KataError::from(error)),
+                other => {
+                    return Err(KataError::Protocol(format!(
+                        "unexpected callback reply for LoadMemberChunk: {other:?}"
+                    )));
+                }
+            }
         }
     }
 }
@@ -1819,5 +1925,145 @@ mod tests {
             "zero bytes_b64 frames may traverse callback channel"
         );
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_member_store_chunks_52mib_member_under_max_frame_bytes() {
+        use crate::protocol::MAX_FRAME_BYTES;
+        // 52 MiB raw base64-expands to ~69.3 MiB > MAX_FRAME_BYTES (64 MiB).
+        // Every serialized callback frame must stay strictly <= MAX_FRAME_BYTES.
+        struct FrameCheckingBridge {
+            max_seen_frame_bytes: usize,
+            chunks_seen: usize,
+            assembled: Vec<u8>,
+            stored: HashMap<ObjectId, Vec<u8>>,
+        }
+
+        impl CallbackBridge for FrameCheckingBridge {
+            async fn exchange(
+                &mut self,
+                req: CallbackRequest,
+            ) -> Result<CallbackResponse, KataError> {
+                let encoded = serde_json::to_vec(&ServerFrame::Callback(req.clone()))
+                    .map_err(|e| KataError::Protocol(e.to_string()))?;
+                self.max_seen_frame_bytes = self.max_seen_frame_bytes.max(encoded.len());
+                if encoded.len() > MAX_FRAME_BYTES {
+                    return Err(KataError::Protocol(format!(
+                        "effects rpc frame size {} exceeds max {MAX_FRAME_BYTES}",
+                        encoded.len()
+                    )));
+                }
+                match req {
+                    CallbackRequest::PutMember { bytes_b64 } => {
+                        let bytes = BASE64
+                            .decode(bytes_b64)
+                            .map_err(|e| KataError::Protocol(e.to_string()))?;
+                        let oid = ObjectId::new(Sha256::digest(&bytes).into());
+                        self.stored.insert(oid, bytes);
+                        Ok(CallbackResponse::PutMemberOk { object_id: oid })
+                    }
+                    CallbackRequest::PutMemberChunk {
+                        total_bytes,
+                        offset,
+                        bytes_b64,
+                        is_final,
+                    } => {
+                        self.chunks_seen += 1;
+                        assert_eq!(offset, self.assembled.len() as u64);
+                        let bytes = BASE64
+                            .decode(bytes_b64)
+                            .map_err(|e| KataError::Protocol(e.to_string()))?;
+                        self.assembled.extend_from_slice(&bytes);
+                        if is_final {
+                            assert_eq!(self.assembled.len() as u64, total_bytes);
+                            let full = std::mem::take(&mut self.assembled);
+                            let oid = ObjectId::new(Sha256::digest(&full).into());
+                            self.stored.insert(oid, full);
+                            Ok(CallbackResponse::PutMemberOk { object_id: oid })
+                        } else {
+                            Ok(CallbackResponse::PutMemberChunkOk)
+                        }
+                    }
+                    CallbackRequest::LoadMember { object_id, .. } => {
+                        let bytes = self
+                            .stored
+                            .get(&object_id)
+                            .cloned()
+                            .ok_or_else(|| KataError::Storage(object_id.to_string()))?;
+                        let reply = CallbackResponse::LoadMemberOk {
+                            bytes_b64: BASE64.encode(&bytes),
+                        };
+                        let reply_bytes =
+                            serde_json::to_vec(&ClientFrame::CallbackReply(reply.clone()))
+                                .map_err(|e| KataError::Protocol(e.to_string()))?;
+                        if reply_bytes.len() > MAX_FRAME_BYTES {
+                            return Err(KataError::Protocol(format!(
+                                "effects rpc reply frame size {} exceeds max {MAX_FRAME_BYTES}",
+                                reply_bytes.len()
+                            )));
+                        }
+                        Ok(reply)
+                    }
+                    CallbackRequest::LoadMemberChunk {
+                        object_id,
+                        size_bytes,
+                        offset,
+                        max_bytes,
+                    } => {
+                        let bytes = self
+                            .stored
+                            .get(&object_id)
+                            .ok_or_else(|| KataError::Storage(object_id.to_string()))?;
+                        assert_eq!(bytes.len() as u64, size_bytes);
+                        let start = usize::try_from(offset).unwrap();
+                        let end = start.saturating_add(max_bytes as usize).min(bytes.len());
+                        let is_final = end == bytes.len();
+                        let reply = CallbackResponse::LoadMemberChunkOk {
+                            bytes_b64: BASE64.encode(&bytes[start..end]),
+                            is_final,
+                        };
+                        let reply_bytes =
+                            serde_json::to_vec(&ClientFrame::CallbackReply(reply.clone()))
+                                .map_err(|e| KataError::Protocol(e.to_string()))?;
+                        self.max_seen_frame_bytes =
+                            self.max_seen_frame_bytes.max(reply_bytes.len());
+                        if reply_bytes.len() > MAX_FRAME_BYTES {
+                            return Err(KataError::Protocol(format!(
+                                "effects rpc reply frame size {} exceeds max {MAX_FRAME_BYTES}",
+                                reply_bytes.len()
+                            )));
+                        }
+                        Ok(reply)
+                    }
+                    _ => Err(KataError::Protocol("unexpected callback".to_owned())),
+                }
+            }
+        }
+
+        let payload = vec![0x5Au8; 52 * 1024 * 1024];
+        let store = InlineCallbackMemberStore;
+        let mut bridge = FrameCheckingBridge {
+            max_seen_frame_bytes: 0,
+            chunks_seen: 0,
+            assembled: Vec::new(),
+            stored: HashMap::new(),
+        };
+        let oid = store
+            .put_member(&mut bridge, payload.clone())
+            .await
+            .expect("52 MiB inline put_member must succeed via chunking under MAX_FRAME_BYTES");
+        let loaded = store
+            .load_member(&mut bridge, oid, payload.len() as u64)
+            .await
+            .expect("52 MiB inline load_member must succeed via chunking under MAX_FRAME_BYTES");
+        assert_eq!(loaded.len(), payload.len());
+        assert_eq!(loaded[0], 0x5A);
+        assert_eq!(loaded[loaded.len() - 1], 0x5A);
+        assert!(
+            bridge.max_seen_frame_bytes <= MAX_FRAME_BYTES,
+            "frame {} exceeded MAX_FRAME_BYTES",
+            bridge.max_seen_frame_bytes
+        );
+        assert!(bridge.chunks_seen >= 3, "expected >=3 chunks for 52 MiB");
     }
 }

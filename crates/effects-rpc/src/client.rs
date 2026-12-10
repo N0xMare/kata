@@ -409,6 +409,164 @@ fn unexpected_response(op: &str, response: &EffectsRpcResponse) -> KataError {
     ))
 }
 
+#[derive(Default)]
+struct InlinePutChunkAssembler {
+    expected_total: Option<usize>,
+    buf: Vec<u8>,
+}
+
+fn protocol_cb_err(msg: impl Into<String>) -> CallbackResponse {
+    CallbackResponse::Err {
+        error: WireKataError {
+            kind: "protocol".to_owned(),
+            message: msg.into(),
+        },
+    }
+}
+
+fn handle_put_member_callback(
+    cb: CallbackRequest,
+    assembler: &mut InlinePutChunkAssembler,
+    put_member: &mut dyn FnMut(&[u8]) -> KataResult<ObjectId>,
+    op: &str,
+) -> CallbackResponse {
+    match cb {
+        CallbackRequest::PutMember { bytes_b64 } => {
+            if assembler.expected_total.is_some() {
+                return protocol_cb_err(format!(
+                    "received single-frame PutMember while chunked upload in progress during {op}"
+                ));
+            }
+            match BASE64.decode(bytes_b64) {
+                Ok(bytes) => match put_member(&bytes) {
+                    Ok(object_id) => CallbackResponse::PutMemberOk { object_id },
+                    Err(err) => CallbackResponse::Err {
+                        error: WireKataError::from(&err),
+                    },
+                },
+                Err(err) => protocol_cb_err(format!("decode PutMember b64: {err}")),
+            }
+        }
+        CallbackRequest::PutMemberChunk {
+            total_bytes,
+            offset,
+            bytes_b64,
+            is_final,
+        } => {
+            if total_bytes > kata_types::tree_artifact::MAX_MEMBER_BYTES {
+                *assembler = InlinePutChunkAssembler::default();
+                return protocol_cb_err(format!(
+                    "chunked PutMember total_bytes {total_bytes} exceeds MAX_MEMBER_BYTES ({})",
+                    kata_types::tree_artifact::MAX_MEMBER_BYTES
+                ));
+            }
+            let Ok(total_usize) = usize::try_from(total_bytes) else {
+                *assembler = InlinePutChunkAssembler::default();
+                return protocol_cb_err("chunked PutMember total_bytes overflows usize");
+            };
+            match assembler.expected_total {
+                None => {
+                    if offset != 0 {
+                        return protocol_cb_err(format!(
+                            "chunked PutMember started at non-zero offset {offset}"
+                        ));
+                    }
+                    assembler.expected_total = Some(total_usize);
+                    assembler.buf.clear();
+                    assembler.buf.reserve(total_usize);
+                }
+                Some(prev_total) => {
+                    if prev_total != total_usize || offset != assembler.buf.len() as u64 {
+                        *assembler = InlinePutChunkAssembler::default();
+                        return protocol_cb_err(format!(
+                            "chunked PutMember out-of-order offset {offset} or mismatched total {total_bytes}"
+                        ));
+                    }
+                }
+            }
+            let chunk = match BASE64.decode(bytes_b64) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    *assembler = InlinePutChunkAssembler::default();
+                    return protocol_cb_err(format!("decode PutMemberChunk b64: {err}"));
+                }
+            };
+            if assembler.buf.len().saturating_add(chunk.len()) > total_usize {
+                *assembler = InlinePutChunkAssembler::default();
+                return protocol_cb_err("chunked PutMember exceeded declared total_bytes");
+            }
+            assembler.buf.extend_from_slice(&chunk);
+            if !is_final {
+                return CallbackResponse::PutMemberChunkOk;
+            }
+            let full = std::mem::take(&mut assembler.buf);
+            assembler.expected_total = None;
+            if full.len() != total_usize {
+                return protocol_cb_err(format!(
+                    "chunked PutMember final length {} != declared {total_usize}",
+                    full.len()
+                ));
+            }
+            match put_member(&full) {
+                Ok(object_id) => CallbackResponse::PutMemberOk { object_id },
+                Err(err) => CallbackResponse::Err {
+                    error: WireKataError::from(&err),
+                },
+            }
+        }
+        other => protocol_cb_err(format!("unexpected callback during {op}: {other:?}")),
+    }
+}
+
+fn handle_load_member_chunk_callback(
+    object_id: ObjectId,
+    size_bytes: u64,
+    offset: u64,
+    max_bytes: u32,
+    cache: &mut Option<(ObjectId, Vec<u8>)>,
+    members: &dyn Fn(ObjectId, u64) -> KataResult<Vec<u8>>,
+) -> CallbackResponse {
+    if max_bytes == 0 || max_bytes as usize > 32 * 1024 * 1024 {
+        return protocol_cb_err(format!("invalid LoadMemberChunk max_bytes {max_bytes}"));
+    }
+    let need_load = match cache {
+        Some((cached_id, _)) => *cached_id != object_id,
+        None => true,
+    };
+    if need_load {
+        match members(object_id, size_bytes) {
+            Ok(bytes) => *cache = Some((object_id, bytes)),
+            Err(err) => {
+                return CallbackResponse::Err {
+                    error: WireKataError::from(&err),
+                };
+            }
+        }
+    }
+    let Some((_, bytes)) = cache.as_ref() else {
+        return protocol_cb_err("missing cached member bytes");
+    };
+    let Ok(start) = usize::try_from(offset) else {
+        return protocol_cb_err("LoadMemberChunk offset overflows usize");
+    };
+    if start > bytes.len() {
+        return protocol_cb_err(format!(
+            "LoadMemberChunk offset {offset} exceeds member size {}",
+            bytes.len()
+        ));
+    }
+    let end = start.saturating_add(max_bytes as usize).min(bytes.len());
+    let is_final = end == bytes.len();
+    let encoded = BASE64.encode(&bytes[start..end]);
+    if is_final {
+        *cache = None;
+    }
+    CallbackResponse::LoadMemberChunkOk {
+        bytes_b64: encoded,
+        is_final,
+    }
+}
+
 impl ExecutionWorkspaceProvider for RemoteEffectsClient {
     fn backend(&self) -> ExecutionWorkspaceBackend {
         match self.call_simple(&EffectsRpcRequest::Backend) {
@@ -505,35 +663,13 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
         bounds: WorkTreeInputBounds,
         put_member: &mut dyn FnMut(&[u8]) -> KataResult<ObjectId>,
     ) -> KataResult<CommittedBaseTree> {
+        let mut assembler = InlinePutChunkAssembler::default();
         let resp = self.call_kata(
             &EffectsRpcRequest::CommittedBaseTree {
                 handle: handle.clone(),
                 bounds,
             },
-            |cb| match cb {
-                CallbackRequest::PutMember { bytes_b64 } => match BASE64.decode(bytes_b64) {
-                    Ok(bytes) => match put_member(&bytes) {
-                        Ok(object_id) => CallbackResponse::PutMemberOk { object_id },
-                        Err(err) => CallbackResponse::Err {
-                            error: WireKataError::from(&err),
-                        },
-                    },
-                    Err(err) => CallbackResponse::Err {
-                        error: WireKataError {
-                            kind: "protocol".to_owned(),
-                            message: format!("decode PutMember b64: {err}"),
-                        },
-                    },
-                },
-                other => CallbackResponse::Err {
-                    error: WireKataError {
-                        kind: "protocol".to_owned(),
-                        message: format!(
-                            "unexpected callback during committed_base_tree: {other:?}"
-                        ),
-                    },
-                },
-            },
+            |cb| handle_put_member_callback(cb, &mut assembler, put_member, "committed_base_tree"),
         )?;
         match resp {
             EffectsRpcResponse::CommittedBaseTree { tree } => Ok(tree),
@@ -549,6 +685,7 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
         history_bytes_ceiling: u64,
         put_member: &mut dyn FnMut(&[u8]) -> KataResult<ObjectId>,
     ) -> KataResult<CommittedBaseGitView> {
+        let mut assembler = InlinePutChunkAssembler::default();
         let resp = self.call_kata(
             &EffectsRpcRequest::CommittedBaseGitHistory {
                 handle: handle.clone(),
@@ -556,29 +693,13 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
                 history_depth,
                 history_bytes_ceiling,
             },
-            |cb| match cb {
-                CallbackRequest::PutMember { bytes_b64 } => match BASE64.decode(bytes_b64) {
-                    Ok(bytes) => match put_member(&bytes) {
-                        Ok(object_id) => CallbackResponse::PutMemberOk { object_id },
-                        Err(err) => CallbackResponse::Err {
-                            error: WireKataError::from(&err),
-                        },
-                    },
-                    Err(err) => CallbackResponse::Err {
-                        error: WireKataError {
-                            kind: "protocol".to_owned(),
-                            message: format!("decode PutMember b64: {err}"),
-                        },
-                    },
-                },
-                other => CallbackResponse::Err {
-                    error: WireKataError {
-                        kind: "protocol".to_owned(),
-                        message: format!(
-                            "unexpected callback during committed_base_git_history: {other:?}"
-                        ),
-                    },
-                },
+            |cb| {
+                handle_put_member_callback(
+                    cb,
+                    &mut assembler,
+                    put_member,
+                    "committed_base_git_history",
+                )
             },
         )?;
         match resp {
@@ -726,6 +847,7 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
         members: &dyn Fn(ObjectId, u64) -> KataResult<Vec<u8>>,
         effect_tag: &str,
     ) -> KataResult<AppliedCandidate> {
+        let mut load_cache: Option<(ObjectId, Vec<u8>)> = None;
         let resp = self.call_kata(
             &EffectsRpcRequest::ApplyWorkDelta {
                 handle: handle.clone(),
@@ -745,6 +867,19 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
                         error: WireKataError::from(&err),
                     },
                 },
+                CallbackRequest::LoadMemberChunk {
+                    object_id,
+                    size_bytes,
+                    offset,
+                    max_bytes,
+                } => handle_load_member_chunk_callback(
+                    object_id,
+                    size_bytes,
+                    offset,
+                    max_bytes,
+                    &mut load_cache,
+                    members,
+                ),
                 other => CallbackResponse::Err {
                     error: WireKataError {
                         kind: "protocol".to_owned(),

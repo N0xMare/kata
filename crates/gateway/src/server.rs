@@ -173,9 +173,17 @@ impl GatewayServerState {
         config: GatewayServerConfig,
     ) -> Result<Self, GatewayContractError> {
         ensure_rustls_provider();
-        let client = reqwest::Client::builder().build().map_err(|err| {
-            GatewayContractError::Unavailable(format!("gateway http client init: {err}"))
-        })?;
+        // Keep long-running extended-thinking upstream connections alive across
+        // NATs/intermediate proxies via OS TCP keepalive probes.
+        let client = reqwest::Client::builder()
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_keepalive_interval(Duration::from_secs(15))
+            .tcp_keepalive_retries(4)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("gateway http client init: {err}"))
+            })?;
         let anthropic_base_url = config
             .upstreams
             .get(&ModelProtocol::AnthropicMessages)
@@ -1587,6 +1595,31 @@ async fn proxy_model_request(
             res = send_fut => match res {
                 Ok(resp) => resp,
                 Err(err) => {
+                    // Distinguish pre-connect refusal (DNS/TCP/TLS connect failed before
+                    // any HTTP request byte left the host) from post-connect transport
+                    // failures: zero bytes sent upstream -> NotForwarded (0 spend, does
+                    // not poison bounded scopes) + retryable 503; any post-connect error
+                    // remains Unknown + x-should-retry: false per ADR 0003 M0 F3.
+                    if err.is_connect() {
+                        let reason = format!("upstream connect failed before dispatch: {err}");
+                        let _ = state.journal.close_mark(
+                            mark.gateway_generation,
+                            mark.mark_seq,
+                            &MarkTerminal::NotForwarded {
+                                reason: reason.clone(),
+                            },
+                            unix_now_ms(),
+                        );
+                        let mut resp = json_error_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            GatewayRefusalCode::InvalidRequest,
+                            reason,
+                            true,
+                        );
+                        resp.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                        return resp;
+                    }
                     let reason = format!("upstream transport failed: {err}");
                     let terminal = MarkTerminal::Unknown {
                         reason: reason.clone(),
@@ -1691,6 +1724,11 @@ async fn proxy_model_request(
                 deadline_unix_ms.saturating_sub(unix_now_ms()),
             ));
             tokio::pin!(deadline_sleep);
+            // Emit W3C SSE comment keepalive frames while upstream is silent during
+            // long extended-thinking turns so downstream NATs/proxies never drop idle streams.
+            let mut sse_keepalive = tokio::time::interval(Duration::from_secs(25));
+            sse_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sse_keepalive.tick().await;
 
             loop {
                 tokio::select! {
@@ -1732,6 +1770,18 @@ async fn proxy_model_request(
                             unix_now_ms(),
                         );
                         break;
+                    }
+                    _ = sse_keepalive.tick() => {
+                        if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            let terminal = settle_sse_disconnect(&mut observer, is_cost_bounded);
+                            let _ = pump_state.journal.close_mark(
+                                mark.gateway_generation,
+                                mark.mark_seq,
+                                &terminal,
+                                unix_now_ms(),
+                            );
+                            break;
+                        }
                     }
                     chunk_res = upstream_resp.chunk() => {
                         match chunk_res {

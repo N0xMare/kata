@@ -72,6 +72,10 @@ impl GatewayNodeClient {
         ensure_rustls_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .tcp_keepalive_interval(std::time::Duration::from_secs(15))
+            .tcp_keepalive_retries(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
             .map_err(|err| {
                 GatewayContractError::Unavailable(format!("gateway node client init: {err}"))

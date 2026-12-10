@@ -668,6 +668,7 @@ impl SimCluster {
                 slots: n.slots,
                 active_attempts: u32::try_from(n.open_attempts.len()).unwrap_or(u32::MAX),
                 capabilities: Vec::new(),
+                max_capsule_memory_bytes: None,
             })
             .collect();
 
@@ -679,6 +680,7 @@ impl SimCluster {
                 required_isolation,
                 requires_build_cache,
                 required_capabilities: Vec::new(),
+                required_memory_bytes: None,
             },
             nodes: pnodes,
             attempt_id: attempt_id.clone(),
@@ -728,6 +730,7 @@ impl SimCluster {
                         required_isolation,
                         requires_build_cache,
                         required_capabilities: Vec::new(),
+                        required_memory_bytes: None,
                     },
                     nodes: Vec::new(),
                     attempt_id: format!("{attempt_id}-dup"),

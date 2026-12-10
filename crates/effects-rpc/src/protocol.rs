@@ -759,9 +759,25 @@ pub enum CallbackRequest {
     PutMember {
         bytes_b64: String,
     },
+    /// Chunked upload for members whose base64 encoding would exceed `MAX_FRAME_BYTES`
+    /// on local Unix/TCP sockets (e.g. 32–64 MiB git packfiles).
+    PutMemberChunk {
+        total_bytes: u64,
+        offset: u64,
+        bytes_b64: String,
+        is_final: bool,
+    },
     LoadMember {
         object_id: ObjectId,
         size_bytes: u64,
+    },
+    /// Chunked download for members whose base64 encoding would exceed `MAX_FRAME_BYTES`
+    /// on local Unix/TCP sockets.
+    LoadMemberChunk {
+        object_id: ObjectId,
+        size_bytes: u64,
+        offset: u64,
+        max_bytes: u32,
     },
     RequestPresignedPut {
         object_id: String,
@@ -791,8 +807,13 @@ pub enum CallbackResponse {
     PutMemberOk {
         object_id: ObjectId,
     },
+    PutMemberChunkOk,
     LoadMemberOk {
         bytes_b64: String,
+    },
+    LoadMemberChunkOk {
+        bytes_b64: String,
+        is_final: bool,
     },
     PresignedPut {
         transfer: kata_content_contract::PresignedTransfer,

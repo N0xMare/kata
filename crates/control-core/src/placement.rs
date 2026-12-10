@@ -25,6 +25,9 @@ pub const ALWAYS_ON_WORKER_UNAVAILABLE: &str = "always_on_worker_unavailable";
 /// Named refusal when no live certified worker matches the requested `IsolationClass`.
 pub const ISOLATION_WORKER_UNAVAILABLE: &str = "isolation_worker_unavailable";
 
+/// Named refusal when no live certified worker meets the stage's declared memory box.
+pub const MEMORY_CEILING_WORKER_UNAVAILABLE: &str = "memory_ceiling_worker_unavailable";
+
 /// Named refusal when no live certified worker with free capacity exists.
 pub const NO_ELIGIBLE_WORKER: &str = "no_eligible_worker";
 
@@ -66,6 +69,9 @@ pub struct PlacementNode {
     pub active_attempts: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional per-capsule memory ceiling advertised by this worker node (`DeploymentFacts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_capsule_memory_bytes: Option<u64>,
 }
 
 /// Stage placement demand evaluated against candidate nodes.
@@ -78,6 +84,9 @@ pub struct PlacementRequest {
     pub requires_build_cache: bool,
     #[serde(default)]
     pub required_capabilities: Vec<String>,
+    /// Optional authored capsule memory requirement (`image.memory_mb` in bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_memory_bytes: Option<u64>,
 }
 
 /// Placement result returned by [`place_stage`].
@@ -171,7 +180,26 @@ pub fn place_stage(req: &PlacementRequest, nodes: &[PlacementNode]) -> Placement
         };
     }
 
-    let mut eligible: Vec<&PlacementNode> = avail_matched
+    let mem_matched: Vec<&PlacementNode> = if let Some(req_mem) = req.required_memory_bytes {
+        avail_matched
+            .into_iter()
+            .filter(|n| n.max_capsule_memory_bytes.is_none_or(|cap| cap >= req_mem))
+            .collect()
+    } else {
+        avail_matched
+    };
+    if mem_matched.is_empty() {
+        return PlacementDecision::Refused {
+            code: MEMORY_CEILING_WORKER_UNAVAILABLE.to_owned(),
+            reason: format!(
+                "stage {:?} requires {} bytes memory but no live eligible worker satisfies that ceiling",
+                req.stage_id,
+                req.required_memory_bytes.unwrap_or(0)
+            ),
+        };
+    }
+
+    let mut eligible: Vec<&PlacementNode> = mem_matched
         .into_iter()
         .filter(|n| {
             req.required_capabilities.iter().all(|cap| {
@@ -242,6 +270,7 @@ mod tests {
             slots: 4,
             active_attempts: 0,
             capabilities: Vec::new(),
+            max_capsule_memory_bytes: None,
         }
     }
 
@@ -268,6 +297,7 @@ mod tests {
                 required_isolation: NodeIsolationClass::Oci,
                 requires_build_cache: false,
                 required_capabilities: Vec::new(),
+                required_memory_bytes: None,
             },
             &[intermittent_oci.clone(), always_on_microvm.clone()],
         );
@@ -284,6 +314,7 @@ mod tests {
                 required_isolation: NodeIsolationClass::Oci,
                 requires_build_cache: false,
                 required_capabilities: Vec::new(),
+                required_memory_bytes: None,
             },
             std::slice::from_ref(&intermittent_oci),
         );
@@ -300,6 +331,7 @@ mod tests {
                 required_isolation: NodeIsolationClass::Oci,
                 requires_build_cache: true,
                 required_capabilities: Vec::new(),
+                required_memory_bytes: None,
             },
             &[intermittent_oci],
         );
@@ -316,12 +348,50 @@ mod tests {
                 required_isolation: NodeIsolationClass::MicroVm,
                 requires_build_cache: true,
                 required_capabilities: Vec::new(),
+                required_memory_bytes: None,
             },
             &[always_on_microvm],
         );
         assert!(matches!(
             cache_refused,
             PlacementDecision::Refused { ref code, .. } if code == BUILD_CACHE_WORKER_UNAVAILABLE
+        ));
+    }
+
+    #[test]
+    fn enforces_node_capsule_memory_ceiling_fail_closed() {
+        let mut small = node(
+            "n-small",
+            NodeIsolationClass::Oci,
+            false,
+            NodeAvailability::AlwaysOn,
+        );
+        small.max_capsule_memory_bytes = Some(2048 * 1024 * 1024);
+        let mut big = node(
+            "n-big",
+            NodeIsolationClass::Oci,
+            false,
+            NodeAvailability::AlwaysOn,
+        );
+        big.max_capsule_memory_bytes = Some(8192 * 1024 * 1024);
+
+        let req = PlacementRequest {
+            stage_id: "rust-agent".to_owned(),
+            work_kind: StageWorkKind::Agent,
+            required_isolation: NodeIsolationClass::Oci,
+            requires_build_cache: false,
+            required_capabilities: Vec::new(),
+            required_memory_bytes: Some(4096 * 1024 * 1024),
+        };
+        let refused = place_stage(&req, std::slice::from_ref(&small));
+        assert!(matches!(
+            refused,
+            PlacementDecision::Refused { ref code, .. } if code == MEMORY_CEILING_WORKER_UNAVAILABLE
+        ));
+        let placed = place_stage(&req, &[small, big]);
+        assert!(matches!(
+            placed,
+            PlacementDecision::Placed { ref node_id, .. } if node_id == "n-big"
         ));
     }
 }

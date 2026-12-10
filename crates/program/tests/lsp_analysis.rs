@@ -403,3 +403,41 @@ fn completion_offers_keywords_types_and_closed_values() {
         hover.contents.value
     );
 }
+
+#[test]
+fn agent_stage_defaults_to_4096mb_and_256_pids_and_respects_overrides() {
+    let source = r#"
+load("kata/std.star", "agent_stage")
+default_box = agent_stage(id = "default_box", prompt = "implement")
+large_box = agent_stage(id = "large_box", prompt = "compile", memory_mb = 8192, pids = 512)
+engine_box = agent_stage(id = "engine_box", prompt = "tiny", memory_mb = None, pids = None)
+workflow("mem-defaults", root = [default_box, large_box, engine_box], bounds = [token_bound(10000)])
+"#;
+    let program = kata_program::execution_program::compile_starlark_execution_program(
+        source,
+        "mem_defaults.star",
+        &[repo().join("workflows/std")],
+    )
+    .expect("compile agent_stage memory_mb pack");
+
+    let image_of = |id: &str| {
+        let st = &program.stages[&kata_types::workflow::StageId(id.into())];
+        match st.policies.sandbox.as_ref() {
+            Some(kata_types::sandbox::SandboxRef::Inline(p)) => p.image.clone(),
+            other => panic!("expected inline sandbox on {id}, got {other:?}"),
+        }
+    };
+
+    let def = image_of("default_box").expect("default agent_stage carries image bounds");
+    assert_eq!(def.memory_mb, Some(4096));
+    assert_eq!(def.pids, Some(256));
+
+    let large = image_of("large_box").expect("override agent_stage carries image bounds");
+    assert_eq!(large.memory_mb, Some(8192));
+    assert_eq!(large.pids, Some(512));
+
+    assert!(
+        image_of("engine_box").is_none(),
+        "explicit None opts back into engine default"
+    );
+}
