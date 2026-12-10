@@ -16,6 +16,87 @@ between releases to accumulate changes as they land.
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-09
+
+Zero-trust in-capsule agent execution (ADR 0003 S4), full-capability Cloudflare Edge
+`ControlDO` over a shared pure-Rust WASM stepper core (ADR 0009 Option A), intermittent
+node suspend/resume (ADR 0008), scoped build caches (ADR 0007), multi-gateway RBAC,
+durable live steering, A/B eval matrices, embedded Linear-style Cockpit UI, and
+published OpenAPI 3.1 + TypeScript (`@kata/sdk`) and Python (`kata-sdk`) SDKs.
+Durable schemas bumped without migration (`operational.db` v53, `ControlDO` schema v2,
+`NODE_SESSION_PROTOCOL_VERSION = 3`, Firecracker warm snapshot manifest schema v3).
+
+### Added
+
+- **In-capsule `kata-harness` and `kata-toolhost` protocol v3 (ADR 0003 S4):**
+  - Moved `kata-agent-nanocode` and Code Mode (`djs`) inside the OCI (`youki`) and
+    Firecracker (`microvm`) capsule boundary so `kata-worker` executes zero model-driven
+    agent or JS code on the host and holds zero provider credentials (`credential.rs`
+    removed from the worker).
+  - Standalone Linux `kata-gateway` now hosts owner-only (`0700`/`0600`) single-refresher
+    OAuth credentials (`kata-gateway login claude|chatgpt|gemini|openai|anthropic|google`,
+    `import`, `status`, `logout`) with non-root XDG defaults (`~/.config/kata-gateway/identity/logins`,
+    `~/.local/share/kata-gateway/data/gateway.db`) and automatic `IDENTITY_FORMAT` bootstrap.
+  - Added `kata-control install` (ADR 0003 Stage R) and system-manager unit generation
+    for rootless user-mode and system-mode split-plane hosts.
+- **Full-capability Cloudflare Edge `ControlDO` + shared pure-Rust WASM core (ADR 0009):**
+  - Extracted pure WASM-clean `kata-program-ir` and sans-IO `kata-control-core` DAG stepper
+    (`parallel`, `branch`, `loop`, `select`, `approval`, `owned_paths`, `walk_away`,
+    `bounds`, cron next-fire, placement, and RBAC) compiled to `wasm32-wasip1`
+    (`control_wasm.wasm`, ~1.1 MiB gzipped) and executed directly inside Cloudflare
+    `ControlDO` SQLite.
+  - Outbound Ed25519-authenticated WSS reverse tunnels for `kata-worker`, `kata-effects`,
+    and `kata-gateway` (zero inbound ports on dev/home/cloud hosts), with CF Access
+    service-token support, hybrid multi-gateway routing (`tunnel://<gateway_id>` +
+    direct URLs), and zero-RAM presigned R2 callbacks for large git history transfer.
+  - Full edge Content Plane (`/content/v1/*` with R2 SigV4 presigned uploads/downloads
+    and `EnvironmentId`/`ArtifactId` indexing), GitHub HMAC webhooks, DO Alarm cron
+    triggers, hibernatable `/api/v1/events/ws` live event stream, atomic R2 backup,
+    and edge-hosted Cockpit UI.
+- **Firecracker `build_cache`, streaming zstd warm snapshots, and intermittent nodes:**
+  - Scoped `build_cache` over `virtio-vsock` for Firecracker microVMs (ADR 0007) with
+    fail-closed capability placement, plus streaming zstd (`mem.bin.zst`, manifest v3)
+    cross-node R2 warm snapshots.
+  - Intermittent / sleeping execution nodes (ADR 0008, `--availability intermittent
+    --suspend-window-secs <N>`) with `cgroup.freeze` across host sleep/disconnect and
+    zero budget-slice leakage on reconnect (`NODE_SESSION_PROTOCOL_VERSION = 3`).
+- **Multi-gateway routing, 4-tier RBAC, live steering, eval matrices & Cockpit UI:**
+  - Per-`LoginMode` multi-gateway routing, 4-tier RBAC (`Admin`, `Operator`, `Agent`,
+    `Viewer`), principal spend caps, and durable audit log (`operational.db` v53).
+  - Durable live steering (`kata steer`, Harness Protocol v2), A/B workflow evaluation
+    matrices (`kata eval --matrix`), and an embedded dark-mode Linear-style Cockpit UI
+    served by both `kata-control` and `ControlDO` (with Connect modal and live SSE/WS).
+- **OpenAPI 3.1, TypeScript & Python SDKs, and Starlark LSP:**
+  - Schema-generated zero-dependency TypeScript (`@kata/sdk`) and Python (`kata-sdk`)
+    SDKs with REST/SSE client parity, version-sync release guards, and `kata lsp`
+    Starlark language server.
+
+### Changed
+
+- **Large git pack transfer over `kata-effects`:** Chunked `PutMemberChunk` /
+  `LoadMemberChunk` (16 MiB raw chunks) transfers full 64 MiB git pack members cleanly
+  under the 64 MiB RPC frame ceiling, with `PresignedR2CallbackMemberStore` raised to
+  512 MiB.
+- **Tiered container memory defaults & placement ceiling:** `workflows/std/kata/std.star`
+  `agent_stage` now defaults to `memory_mb = 4096` and `pids = 256` (overridable or
+  `None`), backed by fail-closed `MEMORY_CEILING_WORKER_UNAVAILABLE` placement enforcement.
+- **Long-thinking Model Gateway resilience:** Added OS TCP keepalives (30 s / 15 s / 4),
+  25 s SSE `: keepalive` heartbeats during silent reasoning streams, and pre-connect
+  (`err.is_connect()`, zero bytes sent upstream) `NotForwarded` / `503` /
+  `x-should-retry: true` classification while preserving ADR 0003 M0 F3 fail-closed
+  `Unknown` / `x-should-retry: false` on every post-connect error and upstream 429/5xx.
+
+### Fixed
+
+- Resolved 4 live Cloudflare Edge E2E interop and security issues: R2 environment index
+  `released: false` contract, empty `/work` `TreeDelta` skipping redundant `ApplyWorkDelta`
+  RPCs while surfacing RPC failures as `stage_failed`, `serde_usize_map` serialization on
+  internally-tagged `ControlCoreCommand` JSON, and gating prose operator approval guidance
+  concatenation away from shell stages (`!is_shell`).
+- Hardened `ToolhostReader` cancel-safety across `tokio::select!` ticks in `kata-worker`,
+  installed daemon `SIGTERM`/`SIGINT` handlers before `LISTENING`/`READY=1`, and
+  tightened path/webhook/RBAC/CF-Access validation across worker, gateway, and control.
+
 ## [0.0.2] - 2026-12-06
 
 The split-plane architecture milestone (ADR 0003 core complete, ADR 0005, ADR 0006).

@@ -511,7 +511,7 @@ const requireCfAccess = (env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() !
 
 const cfHeaders = {
   Authorization: `Bearer ${cfToken}`,
-  "user-agent": "kata-deploy/0.0.2",
+  "user-agent": "kata-deploy/0.0.3",
 };
 const apiBase = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
 

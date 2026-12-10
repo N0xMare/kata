@@ -364,16 +364,25 @@ workflow(
     let resp = router.clone().oneshot(sse_req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut data_stream = resp.into_body().into_data_stream();
-    let chunk = tokio::time::timeout(Duration::from_secs(5), data_stream.next())
-        .await
-        .expect("escrow frame arrives promptly")
-        .expect("stream yields chunk")
-        .expect("body bytes");
-    let frames = parse_sse(&String::from_utf8_lossy(&chunk));
-    let (ev_name, ev_data) = frames
-        .into_iter()
-        .find(|(name, _)| name == "escrow")
-        .expect("expected event: escrow frame");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut raw_buf = String::new();
+    let (ev_name, ev_data) = loop {
+        if let Some(found) = parse_sse(&raw_buf)
+            .into_iter()
+            .find(|(name, _)| name == "escrow")
+        {
+            break found;
+        }
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("expected event: escrow frame before timeout");
+        let chunk = tokio::time::timeout(remaining, data_stream.next())
+            .await
+            .expect("escrow frame arrives promptly")
+            .expect("stream yields chunk")
+            .expect("body bytes");
+        raw_buf.push_str(&String::from_utf8_lossy(&chunk));
+    };
     assert_eq!(ev_name, "escrow");
     let sse_escrow: ExecutionEscrowSummary =
         serde_json::from_str(&ev_data).expect("decode SSE escrow JSON");

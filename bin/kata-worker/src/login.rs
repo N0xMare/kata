@@ -23,6 +23,7 @@ const MAX_API_KEY_BYTES: u64 = 4096;
 #[derive(Debug, Subcommand)]
 pub enum LoginCmd {
     /// Log kata in to OpenAI (ChatGPT subscription OAuth by default, or `--api-key` from stdin).
+    #[command(alias = "chatgpt")]
     Openai {
         /// Store an OpenAI API key read from stdin instead of ChatGPT subscription login.
         #[arg(long, conflicts_with_all = ["device_code", "browser", "no_browser"])]
@@ -38,6 +39,7 @@ pub enum LoginCmd {
         no_browser: bool,
     },
     /// Log kata in to Anthropic (Claude subscription OAuth by default, or `--api-key` from stdin).
+    #[command(alias = "claude")]
     Anthropic {
         /// Store an Anthropic API key read from stdin instead of Claude subscription OAuth.
         #[arg(long, conflicts_with_all = ["manual", "browser", "no_browser"])]
@@ -53,6 +55,7 @@ pub enum LoginCmd {
         no_browser: bool,
     },
     /// Log kata in to Google (Antigravity subscription OAuth by default, `--ai-plan` for Google AI Plan, or `--api-key` from stdin).
+    #[command(alias = "gemini")]
     Google {
         /// Store a Gemini / Vertex Express API key read from stdin instead of Google OAuth.
         #[arg(long, conflicts_with_all = ["ai_plan", "manual", "browser", "no_browser"])]
@@ -80,8 +83,11 @@ pub enum LoginCmd {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum LoginProviderArg {
+    #[value(alias = "chatgpt")]
     Openai,
+    #[value(alias = "claude")]
     Anthropic,
+    #[value(alias = "gemini")]
     Google,
 }
 

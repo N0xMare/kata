@@ -7,7 +7,7 @@
  */
 
 export const OPENAPI_VERSION = "3.1.0" as const;
-export const KATA_API_VERSION = "0.0.2" as const;
+export const KATA_API_VERSION = "0.0.3" as const;
 export const KATA_API_SCHEMA_VERSION = 1 as const;
 
 /** Error body emitted by REST endpoints on 4xx/5xx responses. */

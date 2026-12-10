@@ -175,7 +175,7 @@ class KataSdkLiveE2ETests(unittest.TestCase):
         ver = self.client.version()
         self.assertEqual(ver.git_sha, "deadbeef00000000000000000000000000000000")
         self.assertFalse(ver.git_dirty)
-        self.assertEqual(ver.pkg_version, "0.0.2")
+        self.assertEqual(ver.pkg_version, "0.0.3")
 
         facts = self.client.deployment_facts()
         self.assertEqual(facts.schema_version, 1)

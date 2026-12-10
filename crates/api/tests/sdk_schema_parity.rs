@@ -554,7 +554,7 @@ workflow(
             git_sha: "deadbeef00000000000000000000000000000000".to_owned(),
             git_dirty: false,
             build_time: "2026-12-08T00:00:00Z".to_owned(),
-            pkg_version: "0.0.2".to_owned(),
+            pkg_version: "0.0.3".to_owned(),
             release_digest: "ab".repeat(32),
         })
         .with_deployment_facts(fixture_deployment_facts());

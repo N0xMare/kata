@@ -259,7 +259,7 @@ describe("KataClient live server E2E", { skip: !API_URL }, () => {
     const ver = await client.version();
     assert.equal(ver.git_sha, "deadbeef00000000000000000000000000000000");
     assert.equal(ver.git_dirty, false);
-    assert.equal(ver.pkg_version, "0.0.2");
+    assert.equal(ver.pkg_version, "0.0.3");
 
     const facts = await client.deploymentFacts();
     assert.equal(facts.schema_version, 1);

@@ -1,6 +1,6 @@
 {
   "name": "@kata/sdk",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Zero-dependency schema-generated TypeScript SDK for the kata REST and SSE API.",
   "type": "module",
   "license": "MIT OR Apache-2.0",

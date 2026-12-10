@@ -40,24 +40,24 @@ struct Cli {
     #[arg(long, env = "KATA_GATEWAY_LISTEN", default_value = "127.0.0.1:8460")]
     listen: String,
 
-    /// Path to durable SQLite `gateway.db`.
-    #[arg(
-        long,
-        env = "KATA_GATEWAY_DB",
-        default_value = "/var/lib/kata-gateway/data/gateway.db"
-    )]
-    db: PathBuf,
+    /// Path to durable SQLite `gateway.db`. Defaults to
+    /// `/var/lib/kata-gateway/data/gateway.db` when running as root, or
+    /// `$XDG_DATA_HOME/kata-gateway/data/gateway.db`
+    /// (`~/.local/share/kata-gateway/data/gateway.db`) for non-root users.
+    #[arg(long, env = "KATA_GATEWAY_DB")]
+    db: Option<PathBuf>,
 
     /// Separate owner-only (`0700`) identity directory holding `IDENTITY_FORMAT`
     /// and `admission_mirror.db` (ADR 0003 §2). Defaults to the sibling identity
-    /// directory next to `--db`'s parent directory.
-    #[arg(long, env = "KATA_GATEWAY_IDENTITY_DIR")]
+    /// directory next to `--db` when `--db` is explicit or running as root, or
+    /// `$XDG_CONFIG_HOME/kata-gateway/identity` (`~/.config/kata-gateway/identity`)
+    /// for non-root users.
+    #[arg(long, global = true, env = "KATA_GATEWAY_IDENTITY_DIR")]
     identity_dir: Option<PathBuf>,
 
     /// Owner-only (`0700`) login directory holding `0600` OAuth credential stores
     /// (`anthropic-claude.json`, `openai-chatgpt.json`, `google-antigravity.json`)
-    /// and optional API-key files. Defaults to `<identity_dir>/logins` in serve
-    /// mode (or `/var/lib/kata-gateway/identity/logins` for `login` subcommands).
+    /// and optional API-key files. Defaults to `<identity_dir>/logins`.
     #[arg(long, global = true, env = "KATA_GATEWAY_LOGIN_DIR")]
     login_dir: Option<PathBuf>,
 
@@ -188,9 +188,9 @@ enum Command {
         #[command(subcommand)]
         action: LoginAction,
     },
-    /// Remove stored gateway credentials for one provider (`openai`, `anthropic`, `google`).
+    /// Remove stored gateway credentials for one provider (`openai`/`chatgpt`, `anthropic`/`claude`, `google`/`gemini`).
     Logout {
-        /// Provider to remove: `openai`, `anthropic`, or `google`.
+        /// Provider to remove: `openai` (`chatgpt`), `anthropic` (`claude`), or `google` (`gemini`).
         provider: String,
     },
 }
@@ -214,6 +214,7 @@ enum LoginAction {
         provider: Option<String>,
     },
     /// Log in to OpenAI (ChatGPT subscription device-code OAuth by default, or `--api-key`).
+    #[command(alias = "chatgpt")]
     Openai {
         /// Store an OpenAI API key read from stdin instead of running device-code OAuth.
         #[arg(long)]
@@ -223,6 +224,7 @@ enum LoginAction {
         device_code: bool,
     },
     /// Log in to Anthropic (Claude subscription PKCE manual code-paste OAuth by default, or `--api-key`).
+    #[command(alias = "claude")]
     Anthropic {
         /// Store an Anthropic API key read from stdin instead of running Claude OAuth.
         #[arg(long)]
@@ -232,6 +234,7 @@ enum LoginAction {
         manual: bool,
     },
     /// Store a Google Gemini API key read from stdin into `--login-dir/google-api-key`.
+    #[command(alias = "gemini")]
     Google {
         /// Store a Gemini API key read from stdin.
         #[arg(long)]
@@ -265,17 +268,117 @@ fn read_line_prompt(prompt: &str) -> anyhow::Result<String> {
     Ok(trimmed)
 }
 
-fn resolve_identity_dir(cli: &Cli) -> PathBuf {
-    cli.identity_dir.clone().unwrap_or_else(|| {
-        let db_parent = cli.db.parent().unwrap_or_else(|| Path::new("."));
-        kata_types::identity_dir::default_sibling_identity_dir(db_parent)
-    })
+const SYSTEM_GATEWAY_DB_PATH: &str = "/var/lib/kata-gateway/data/gateway.db";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedPaths {
+    db: PathBuf,
+    identity_dir: PathBuf,
+    login_dir: PathBuf,
 }
 
-fn resolve_login_dir(cli: &Cli, identity_dir: &Path) -> PathBuf {
-    cli.login_dir
-        .clone()
-        .unwrap_or_else(|| identity_dir.join("logins"))
+fn parse_effective_uid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Linux /proc/self/status format: `Uid:\treal\teffective\tsaved\tfs`
+            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn is_effective_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_effective_uid_from_proc_status(&s))
+            .is_some_and(|euid| euid == 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn resolve_paths_with(
+    cli_db: Option<&Path>,
+    cli_identity_dir: Option<&Path>,
+    cli_login_dir: Option<&Path>,
+    is_root: bool,
+    xdg_data_home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> ResolvedPaths {
+    let db = match cli_db {
+        Some(p) => p.to_path_buf(),
+        None if is_root => PathBuf::from(SYSTEM_GATEWAY_DB_PATH),
+        None => {
+            if let Some(base) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+                base.join("kata-gateway/data/gateway.db")
+            } else if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+                h.join(".local/share/kata-gateway/data/gateway.db")
+            } else {
+                PathBuf::from(SYSTEM_GATEWAY_DB_PATH)
+            }
+        }
+    };
+    let identity_dir = match cli_identity_dir {
+        Some(p) => p.to_path_buf(),
+        None => {
+            // Preserve sibling identity_dir beside an explicit `--db` (tests and custom
+            // service layouts) and for root system daemons (ADR 0003 §2).
+            if cli_db.is_some() || is_root {
+                let db_parent = db.parent().unwrap_or_else(|| Path::new("."));
+                kata_types::identity_dir::default_sibling_identity_dir(db_parent)
+            } else if let Some(base) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
+                base.join("kata-gateway/identity")
+            } else if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+                h.join(".config/kata-gateway/identity")
+            } else {
+                let db_parent = db.parent().unwrap_or_else(|| Path::new("."));
+                kata_types::identity_dir::default_sibling_identity_dir(db_parent)
+            }
+        }
+    };
+    let login_dir = cli_login_dir.map_or_else(|| identity_dir.join("logins"), Path::to_path_buf);
+    ResolvedPaths {
+        db,
+        identity_dir,
+        login_dir,
+    }
+}
+
+fn resolve_paths(cli: &Cli) -> ResolvedPaths {
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_paths_with(
+        cli.db.as_deref(),
+        cli.identity_dir.as_deref(),
+        cli.login_dir.as_deref(),
+        is_effective_root(),
+        xdg_data_home.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Ensure `IDENTITY_FORMAT` exists before mutating `<identity_dir>/logins` so running
+/// `kata-gateway login ...` on a fresh host before first daemon boot does not leave a
+/// non-empty identity directory missing `IDENTITY_FORMAT`.
+fn bootstrap_identity_dir_for_login(identity_dir: &Path, login_dir: &Path) -> anyhow::Result<()> {
+    if login_dir == identity_dir.join("logins") {
+        kata_types::identity_dir::ensure_or_verify_identity_dir(identity_dir).with_context(
+            || {
+                format!(
+                    "initialize gateway identity directory {} before writing logins",
+                    identity_dir.display()
+                )
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_login_file_kind(raw: &str) -> anyhow::Result<GatewayLoginFile> {
@@ -481,12 +584,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let identity_dir = resolve_identity_dir(&cli);
-    let login_dir = resolve_login_dir(&cli, &identity_dir);
+    let ResolvedPaths {
+        db,
+        identity_dir,
+        login_dir,
+    } = resolve_paths(&cli);
 
     if let Some(cmd) = cli.command {
         return match cmd {
-            Command::Login { action } => run_login_command(&login_dir, action).await,
+            Command::Login { action } => {
+                if !matches!(action, LoginAction::Status) {
+                    bootstrap_identity_dir_for_login(&identity_dir, &login_dir)?;
+                }
+                run_login_command(&login_dir, action).await
+            }
             Command::Logout { provider } => {
                 let removed = logout_provider(&login_dir, &provider)?;
                 if removed.is_empty() {
@@ -529,8 +640,8 @@ async fn main() -> anyhow::Result<()> {
         })?,
     );
     let journal = Arc::new(
-        GatewayJournal::open_with_mirror(&cli.db, mirror, unix_now_ms())
-            .with_context(|| format!("open gateway journal at {}", cli.db.display()))?,
+        GatewayJournal::open_with_mirror(&db, mirror, unix_now_ms())
+            .with_context(|| format!("open gateway journal at {}", db.display()))?,
     );
 
     let openai_key = match cli.openai_api_key_file.as_ref() {
@@ -794,5 +905,162 @@ impl ShutdownSignals {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_dir(label: &str) -> TempDirGuard {
+        let dir = std::env::temp_dir().join(format!(
+            "kata-gateway-bin-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test tempdir");
+        TempDirGuard(dir)
+    }
+
+    #[test]
+    fn parse_effective_uid_reads_second_column() {
+        let root_status = "Name:\tkata-gateway\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        assert_eq!(parse_effective_uid_from_proc_status(root_status), Some(0));
+
+        let user_status = "Name:\tkata-gateway\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(
+            parse_effective_uid_from_proc_status(user_status),
+            Some(1000)
+        );
+
+        let setuid_status = "Uid:\t1000\t0\t0\t0\n";
+        assert_eq!(parse_effective_uid_from_proc_status(setuid_status), Some(0));
+    }
+
+    #[test]
+    fn resolve_paths_defaults_to_xdg_for_non_root_and_var_lib_for_root() {
+        let home = Path::new("/home/jm");
+        let non_root = resolve_paths_with(None, None, None, false, None, None, Some(home));
+        assert_eq!(
+            non_root,
+            ResolvedPaths {
+                db: PathBuf::from("/home/jm/.local/share/kata-gateway/data/gateway.db"),
+                identity_dir: PathBuf::from("/home/jm/.config/kata-gateway/identity"),
+                login_dir: PathBuf::from("/home/jm/.config/kata-gateway/identity/logins"),
+            }
+        );
+
+        let xdg = resolve_paths_with(
+            None,
+            None,
+            None,
+            false,
+            Some(Path::new("/srv/data")),
+            Some(Path::new("/srv/cfg")),
+            Some(home),
+        );
+        assert_eq!(
+            xdg,
+            ResolvedPaths {
+                db: PathBuf::from("/srv/data/kata-gateway/data/gateway.db"),
+                identity_dir: PathBuf::from("/srv/cfg/kata-gateway/identity"),
+                login_dir: PathBuf::from("/srv/cfg/kata-gateway/identity/logins"),
+            }
+        );
+
+        let root = resolve_paths_with(None, None, None, true, None, None, Some(Path::new("/root")));
+        assert_eq!(
+            root,
+            ResolvedPaths {
+                db: PathBuf::from("/var/lib/kata-gateway/data/gateway.db"),
+                identity_dir: PathBuf::from("/var/lib/kata-gateway/identity"),
+                login_dir: PathBuf::from("/var/lib/kata-gateway/identity/logins"),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_paths_preserves_sibling_identity_dir_when_db_is_explicit() {
+        let explicit = resolve_paths_with(
+            Some(Path::new("/tmp/test-gw/data/gateway.db")),
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(Path::new("/home/jm")),
+        );
+        assert_eq!(
+            explicit,
+            ResolvedPaths {
+                db: PathBuf::from("/tmp/test-gw/data/gateway.db"),
+                identity_dir: PathBuf::from("/tmp/test-gw/identity"),
+                login_dir: PathBuf::from("/tmp/test-gw/identity/logins"),
+            }
+        );
+    }
+
+    #[test]
+    fn cli_parses_claude_chatgpt_and_gemini_login_aliases() {
+        let claude =
+            Cli::try_parse_from(["kata-gateway", "login", "claude"]).expect("parse claude");
+        assert!(matches!(
+            claude.command,
+            Some(Command::Login {
+                action: LoginAction::Anthropic { api_key: false, .. }
+            })
+        ));
+
+        let chatgpt =
+            Cli::try_parse_from(["kata-gateway", "login", "chatgpt"]).expect("parse chatgpt");
+        assert!(matches!(
+            chatgpt.command,
+            Some(Command::Login {
+                action: LoginAction::Openai { api_key: false, .. }
+            })
+        ));
+
+        let gemini =
+            Cli::try_parse_from(["kata-gateway", "login", "gemini"]).expect("parse gemini");
+        assert!(matches!(
+            gemini.command,
+            Some(Command::Login {
+                action: LoginAction::Google { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn login_bootstrap_prevents_identity_format_mismatch_before_first_boot() {
+        let tmp = make_temp_dir("bootstrap");
+
+        // Negative control: creating `<identity_dir>/logins` without bootstrapping
+        // `IDENTITY_FORMAT` triggers `identity_format_mismatch` on daemon startup.
+        let unbootstrapped_id = tmp.0.join("unbootstrapped");
+        let unbootstrapped_logins = unbootstrapped_id.join("logins");
+        ensure_owner_only_dir(&unbootstrapped_logins).expect("create logins dir");
+        assert!(
+            kata_types::identity_dir::ensure_or_verify_identity_dir(&unbootstrapped_id).is_err(),
+            "expected identity_format_mismatch when logins dir exists without IDENTITY_FORMAT"
+        );
+
+        // Positive proof: bootstrapping before login leaves `<identity_dir>` valid for startup.
+        let bootstrapped_id = tmp.0.join("bootstrapped");
+        let bootstrapped_logins = bootstrapped_id.join("logins");
+        bootstrap_identity_dir_for_login(&bootstrapped_id, &bootstrapped_logins)
+            .expect("bootstrap identity dir");
+        ensure_owner_only_dir(&bootstrapped_logins).expect("create logins dir");
+        kata_types::identity_dir::ensure_or_verify_identity_dir(&bootstrapped_id)
+            .expect("daemon startup verifies bootstrapped identity dir");
     }
 }

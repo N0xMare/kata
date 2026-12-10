@@ -1928,7 +1928,7 @@ pub fn logout_provider(
             GatewayLoginFile::AnthropicClaude,
             GatewayLoginFile::AnthropicApiKey,
         ],
-        "google" | "antigravity" => &[
+        "google" | "antigravity" | "gemini" => &[
             GatewayLoginFile::GoogleAntigravity,
             GatewayLoginFile::GoogleApiKey,
         ],

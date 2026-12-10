@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 OPENAPI_VERSION: str = "3.1.0"
-KATA_API_VERSION: str = "0.0.2"
+KATA_API_VERSION: str = "0.0.3"
 KATA_API_SCHEMA_VERSION: int = 1
 
 
