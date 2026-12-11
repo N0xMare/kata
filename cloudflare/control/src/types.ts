@@ -50,6 +50,34 @@ export interface DurableObjectStateLike {
   getWebSockets?(tag?: string): WebSocketLike[];
 }
 
+export type ControlAgentAdapterKind =
+  | "nanocode_anthropic"
+  | "nanocode_openai"
+  | "nanocode_antigravity";
+
+export type GatewayModelProtocol =
+  | "anthropic_messages"
+  | "open_ai_responses"
+  | "open_ai_chat_completions"
+  | "google_antigravity";
+
+export type GatewayLoginMode =
+  | "api_key"
+  | "claude_oauth"
+  | "chat_gpt_oauth"
+  | "google_oauth";
+
+export interface ControlAgentProfile {
+  adapter: ControlAgentAdapterKind;
+  model: string;
+  credentialRef: {
+    mode: "api_key" | "subscription";
+    source: { kind: "kata_login" } | { kind: "env_var"; var: string };
+  };
+  protocol: GatewayModelProtocol;
+  loginMode: GatewayLoginMode;
+}
+
 export interface ControlDOConfig {
   controlSigningKeyHex: string;
   apiVerifyingKeyHex: string;
@@ -60,6 +88,12 @@ export interface ControlDOConfig {
   pinnedEffectsPeerPubkeysHex?: string[];
   /** Per-`gateway_id` Ed25519 pubkey bindings (`gateway_id -> 64 hex chars`). */
   pinnedGatewayPeerPubkeysHex?: Record<string, string>;
+  /** Shared control-plane bearer token authenticating `/control/v1/slices*` on tunneled gateways. */
+  gatewayControlToken?: string | null;
+  /** Worker-reachable HTTP(S) data-plane base URL per tunneled `gateway_id`. */
+  gatewayTunnelDataUrls?: Record<string, string>;
+  /** Named agent profiles mapping Starlark `agent = "<label>"` to adapter, model, protocol & login mode. */
+  agents?: Record<string, ControlAgentProfile>;
   /** Cloudflare R2 S3-compatible endpoint, bucket, region, and access credentials. */
   r2Endpoint?: string | null;
   r2Bucket?: string | null;
@@ -88,6 +122,9 @@ export interface ControlDOEnv {
   KATA_RENEW_INTERVAL_MS?: string;
   KATA_EFFECTS_PEER_PUBKEYS_HEX?: string;
   KATA_GATEWAY_PEER_PUBKEYS_HEX?: string;
+  KATA_GATEWAY_CONTROL_TOKEN?: string;
+  KATA_GATEWAY_TUNNEL_DATA_URLS?: string;
+  KATA_AGENTS_JSON?: string;
   R2_ENDPOINT?: string;
   R2_BUCKET?: string;
   R2_REGION?: string;
@@ -166,6 +203,16 @@ export class CompileVerificationError extends Error {
 
 export interface StepperPostCommitPlan {
   casBlobs: Array<{ objectId: string; bytesB64: string; sizeBytes: number }>;
+  gatewaySliceGrants: Array<{
+    gatewayId: string;
+    sliceId: string;
+    execId: string;
+    runtimeStage: string;
+    attemptId: string;
+    nodeId: string;
+    request: Record<string, unknown>;
+    wsSendsAfterGrant: Array<{ ws: WebSocketLike; payload: string }>;
+  }>;
   wsSends: Array<{ ws: WebSocketLike; payload: string }>;
   broadcasts: Array<{
     eventType: "ledger" | "progress" | "escrow";
@@ -200,6 +247,7 @@ export interface StepperPostCommitPlan {
 export function emptyPostCommitPlan(): StepperPostCommitPlan {
   return {
     casBlobs: [],
+    gatewaySliceGrants: [],
     wsSends: [],
     broadcasts: [],
     needsAlarmReschedule: false,

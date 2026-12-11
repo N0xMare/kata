@@ -48,7 +48,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { assertSansIoWasmImports } from "./src/wasm-bridge.ts";
-import { parsePinnedGatewayPubkeys } from "./src/control-do.ts";
+import {
+  parseControlAgentsJson,
+  parseGatewayTunnelDataUrls,
+  parsePinnedGatewayPubkeys,
+} from "./src/control-do.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const WASM_RELEASE_PATH = join(
@@ -506,6 +510,12 @@ if (env.KATA_GATEWAY_PEER_PUBKEYS_HEX) {
   // Validates '<gateway_id>=<64-hex-pubkey>' entries and refuses unbound bare keys or duplicates.
   parsePinnedGatewayPubkeys(env.KATA_GATEWAY_PEER_PUBKEYS_HEX);
 }
+if (env.KATA_GATEWAY_TUNNEL_DATA_URLS) {
+  parseGatewayTunnelDataUrls(env.KATA_GATEWAY_TUNNEL_DATA_URLS);
+}
+if (env.KATA_AGENTS_JSON) {
+  parseControlAgentsJson(env.KATA_AGENTS_JSON);
+}
 
 const requireCfAccess = (env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() !== "false";
 
@@ -639,6 +649,8 @@ for (const optPlain of [
   "KATA_EXPECTED_RELEASE",
   "DEFAULT_ENVIRONMENT_ID",
   "DEFAULT_PLATFORM_ID",
+  "KATA_GATEWAY_TUNNEL_DATA_URLS",
+  "KATA_AGENTS_JSON",
 ]) {
   if (env[optPlain]) {
     bindings.push({ type: "plain_text", name: optPlain, text: env[optPlain].trim() });
@@ -647,6 +659,7 @@ for (const optPlain of [
 for (const optSecret of [
   "KATA_EFFECTS_PEER_PUBKEYS_HEX",
   "KATA_GATEWAY_PEER_PUBKEYS_HEX",
+  "KATA_GATEWAY_CONTROL_TOKEN",
   "KATA_EXPECTED_EXECUTOR_TERM_HEX",
   "KATA_GITHUB_WEBHOOK_SECRET",
   "KATA_CONTENT_PLANE_TOKEN",

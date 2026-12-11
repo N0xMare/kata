@@ -4,7 +4,14 @@
  */
 
 import { bytesToHex } from "./r2-presign.ts";
-import { MAX_STEERING_GUIDANCE_BYTES, type SqlValue } from "./types.ts";
+import {
+  MAX_STEERING_GUIDANCE_BYTES,
+  type ControlAgentAdapterKind,
+  type ControlAgentProfile,
+  type GatewayLoginMode,
+  type GatewayModelProtocol,
+  type SqlValue,
+} from "./types.ts";
 
 export function isHex64(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value.trim());
@@ -60,6 +67,146 @@ export function parsePinnedGatewayPubkeys(raw: string | undefined): Record<strin
       throw new Error(`Duplicate gateway_id '${gwId}' in KATA_GATEWAY_PEER_PUBKEYS_HEX`);
     }
     out[gwId] = pubkey;
+  }
+  return out;
+}
+
+/**
+ * Parse comma-separated `<gateway_id>=<http(s)://...>` worker data-plane base URLs
+ * from `KATA_GATEWAY_TUNNEL_DATA_URLS` fail-closed.
+ */
+export function parseGatewayTunnelDataUrls(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || raw.trim().length === 0) return out;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0) {
+      throw new Error(
+        `Invalid KATA_GATEWAY_TUNNEL_DATA_URLS entry ${JSON.stringify(entry)}: expected '<gateway_id>=<url>'`,
+      );
+    }
+    const gwId = validateGatewayId(entry.slice(0, eq).trim());
+    const rawUrl = entry.slice(eq + 1).trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(
+        `Invalid KATA_GATEWAY_TUNNEL_DATA_URLS[${gwId}] URL ${JSON.stringify(rawUrl)}: expected http:// or https:// URL`,
+      );
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `Invalid KATA_GATEWAY_TUNNEL_DATA_URLS[${gwId}] URL ${JSON.stringify(rawUrl)}: expected http:// or https:// scheme`,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(out, gwId)) {
+      throw new Error(`Duplicate gateway_id '${gwId}' in KATA_GATEWAY_TUNNEL_DATA_URLS`);
+    }
+    out[gwId] = rawUrl.replace(/\/+$/, "");
+  }
+  return out;
+}
+
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Parse `KATA_AGENTS_JSON` into validated agent profiles matching `kata.toml` `[agents.<name>]`.
+ * Fail-closed on malformed JSON, unknown adapters, empty models, or invalid credential shapes.
+ */
+export function parseControlAgentsJson(
+  raw: string | undefined,
+): Record<string, ControlAgentProfile> {
+  const out: Record<string, ControlAgentProfile> = {};
+  if (!raw || raw.trim().length === 0) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid KATA_AGENTS_JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error("Invalid KATA_AGENTS_JSON: expected top-level JSON object");
+  }
+  for (const [label, rawEntry] of Object.entries(parsed)) {
+    const trimmedLabel = label.trim();
+    if (!trimmedLabel) {
+      throw new Error("Invalid KATA_AGENTS_JSON: agent label must be non-empty");
+    }
+    if (!isPlainObject(rawEntry)) {
+      throw new Error(`Invalid KATA_AGENTS_JSON[${trimmedLabel}]: expected object`);
+    }
+    const adapterRaw = String(rawEntry.adapter ?? "").trim();
+    let adapter: ControlAgentAdapterKind;
+    let protocol: GatewayModelProtocol;
+    if (adapterRaw === "nanocode_anthropic") {
+      adapter = "nanocode_anthropic";
+      protocol = "anthropic_messages";
+    } else if (adapterRaw === "nanocode_openai") {
+      adapter = "nanocode_openai";
+      protocol = "open_ai_responses";
+    } else if (adapterRaw === "nanocode_antigravity") {
+      adapter = "nanocode_antigravity";
+      protocol = "google_antigravity";
+    } else {
+      throw new Error(
+        `Invalid KATA_AGENTS_JSON[${trimmedLabel}].adapter ${JSON.stringify(adapterRaw)}: expected nanocode_anthropic, nanocode_openai, or nanocode_antigravity`,
+      );
+    }
+    const model = String(rawEntry.model ?? "").trim();
+    if (!model) {
+      throw new Error(`Invalid KATA_AGENTS_JSON[${trimmedLabel}].model: must be non-empty`);
+    }
+    const cred = rawEntry.credential;
+    if (!isPlainObject(cred)) {
+      throw new Error(
+        `Invalid KATA_AGENTS_JSON[${trimmedLabel}].credential: expected { mode, source }`,
+      );
+    }
+    const modeRaw = String(cred.mode ?? "").trim();
+    const sourceRaw = String(cred.source ?? "").trim();
+    if (modeRaw !== "api_key" && modeRaw !== "subscription") {
+      throw new Error(
+        `Invalid KATA_AGENTS_JSON[${trimmedLabel}].credential.mode ${JSON.stringify(modeRaw)}: expected 'api_key' or 'subscription'`,
+      );
+    }
+    let credentialSource: { kind: "kata_login" } | { kind: "env_var"; var: string };
+    if (sourceRaw === "kata_login") {
+      credentialSource = { kind: "kata_login" };
+    } else if (sourceRaw.startsWith("env:")) {
+      const varName = sourceRaw.slice(4);
+      if (!ENV_VAR_NAME_RE.test(varName)) {
+        throw new Error(
+          `Invalid KATA_AGENTS_JSON[${trimmedLabel}].credential.source ${JSON.stringify(sourceRaw)}: invalid env var name`,
+        );
+      }
+      credentialSource = { kind: "env_var", var: varName };
+    } else {
+      throw new Error(
+        `Invalid KATA_AGENTS_JSON[${trimmedLabel}].credential.source ${JSON.stringify(sourceRaw)}: expected 'kata_login' or 'env:<VAR>'`,
+      );
+    }
+    let loginMode: GatewayLoginMode;
+    if (modeRaw === "api_key") {
+      loginMode = "api_key";
+    } else if (adapter === "nanocode_anthropic") {
+      loginMode = "claude_oauth";
+    } else if (adapter === "nanocode_openai") {
+      loginMode = "chat_gpt_oauth";
+    } else {
+      loginMode = "google_oauth";
+    }
+    out[trimmedLabel] = {
+      adapter,
+      model,
+      credentialRef: { mode: modeRaw, source: credentialSource },
+      protocol,
+      loginMode,
+    };
   }
   return out;
 }
@@ -141,6 +288,15 @@ export function decodeBase64Bytes(b64: string): Uint8Array {
     out[i] = bin.charCodeAt(i);
   }
   return out;
+}
+
+export function encodeBase64Bytes(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
 }
 
 export function makeId(prefix: string, nowMs: number, rngHex: string): string {

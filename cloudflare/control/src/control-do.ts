@@ -52,8 +52,11 @@ import {
   type WebSocketLike,
   type WebSocketHostAdapter,
   type DurableObjectStateLike,
+  type ControlAgentProfile,
   type ControlDOConfig,
   type ControlDOEnv,
+  type GatewayLoginMode,
+  type GatewayModelProtocol,
   type OpenAttemptRecord,
   type WsKind,
   type WsSessionMeta,
@@ -72,6 +75,7 @@ import {
   decodeBase64Bytes,
   decodeBase64UrlBytes,
   defaultRngHex32,
+  encodeBase64Bytes,
   encodeUlid,
   ensureWireUlid,
   hexToBytes,
@@ -83,7 +87,9 @@ import {
   makeId,
   mapStageStatusForGraph,
   normalizeSha256ObjectId,
+  parseControlAgentsJson,
   parseCsvList,
+  parseGatewayTunnelDataUrls,
   parseJsonObject,
   parseJsonSafe,
   parsePinnedGatewayPubkeys,
@@ -110,11 +116,14 @@ export {
   encodeUlid,
   isHex64,
   isValidUlid,
+  parseControlAgentsJson,
+  parseGatewayTunnelDataUrls,
   parsePinnedGatewayPubkeys,
   signEffectsRpcRequestEnvelope,
   validateGatewayId,
   verifyEffectsRpcResponseEnvelope,
   type AlarmScheduler,
+  type ControlAgentProfile,
   type ControlDOConfig,
   type ControlDOEnv,
   type DurableObjectStateLike,
@@ -170,6 +179,21 @@ export class ControlDOEngine {
       const gwId = validateGatewayId(rawGwId);
       pinnedGateways[gwId] = assertHex64(`KATA_GATEWAY_PEER_PUBKEYS_HEX[${gwId}]`, rawPub);
     }
+    const gatewayTunnelDataUrls: Record<string, string> = {};
+    for (const [rawGwId, rawUrl] of Object.entries(config.gatewayTunnelDataUrls ?? {})) {
+      const gwId = validateGatewayId(rawGwId);
+      const trimmedUrl = String(rawUrl ?? "").trim().replace(/\/+$/, "");
+      const parsed = new URL(trimmedUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error(`Invalid gatewayTunnelDataUrls[${gwId}]: expected http:// or https://`);
+      }
+      gatewayTunnelDataUrls[gwId] = trimmedUrl;
+    }
+    const gatewayControlToken =
+      typeof config.gatewayControlToken === "string" && config.gatewayControlToken.trim().length > 0
+        ? config.gatewayControlToken.trim()
+        : null;
+    const agents: Record<string, ControlAgentProfile> = { ...(config.agents ?? {}) };
     if (
       config.leaseTtlMs !== undefined &&
       (!Number.isFinite(config.leaseTtlMs) || config.leaseTtlMs < 1)
@@ -191,6 +215,9 @@ export class ControlDOEngine {
       apiVerifyingKeyHex: validatedApiKey,
       pinnedEffectsPeerPubkeysHex: pinnedEffects,
       pinnedGatewayPeerPubkeysHex: pinnedGateways,
+      gatewayControlToken,
+      gatewayTunnelDataUrls,
+      agents,
     };
     this.alarmScheduler = alarmScheduler;
     this.wsHost = wsHost;
@@ -782,7 +809,10 @@ export class ControlDOEngine {
         revoked: String(r.state) === "revoked",
         lease_lapsed: r.lapsed === null ? true : Number(r.lapsed) !== 0,
         containment_certified: true,
-        isolation_class: String(r.isolation_class || "oci"),
+        isolation_class:
+          String(r.isolation_class || "oci").toLowerCase() === "microvm"
+            ? "micro_vm"
+            : String(r.isolation_class || "oci"),
         build_cache_available: Number(r.build_cache_available) !== 0,
         availability: String(r.availability || "always_on"),
         slots: Number(r.slots),
@@ -1308,7 +1338,15 @@ export class ControlDOEngine {
       );
       const inTok = Number(usage?.input_tokens ?? payload.input_tokens ?? 0);
       const outTok = Number(usage?.output_tokens ?? payload.output_tokens ?? 0);
-      this.settleOpenSlice(matched.slice_id, executionId, inTok, outTok, costMicros, nowMs);
+      await this.settleOpenSliceAsync(
+        matched.slice_id,
+        executionId,
+        inTok,
+        outTok,
+        costMicros,
+        kind === "attempt_completed" ? "attempt_completed" : "attempt_failed",
+        nowMs,
+      );
     }
 
     if (!executionId || !runtimeStage) {
@@ -2078,6 +2116,17 @@ export class ControlDOEngine {
         }
       }
       for (const att of lostAttempts) {
+        if (att.slice_id && att.execution_id) {
+          await this.settleOpenSliceAsync(
+            att.slice_id,
+            att.execution_id,
+            0,
+            0,
+            0,
+            "lease_lapsed",
+            nowMs,
+          );
+        }
         if (att.execution_id && att.runtime_stage) {
           await this.stepExecution(
             att.execution_id,
@@ -2356,7 +2405,10 @@ export class ControlDOEngine {
         revoked: String(r.state) === "revoked",
         lease_lapsed: r.lapsed === null ? true : Number(r.lapsed) !== 0,
         containment_certified: true,
-        isolation_class: String(r.isolation_class || "oci"),
+        isolation_class:
+          String(r.isolation_class || "oci").toLowerCase() === "microvm"
+            ? "micro_vm"
+            : String(r.isolation_class || "oci"),
         build_cache_available: Number(r.build_cache_available) !== 0,
         availability: String(r.availability || "always_on"),
         slots: Number(r.slots),
@@ -2385,6 +2437,46 @@ export class ControlDOEngine {
     return null;
   }
 
+  private resolveAgentDispatchSpec(
+    agentLabel: string,
+    stageDef: Record<string, unknown> | undefined,
+  ): {
+    adapter: ControlAgentProfile["adapter"];
+    model: string;
+    credentialRef?: ControlAgentProfile["credentialRef"];
+    protocol: GatewayModelProtocol;
+    loginMode: GatewayLoginMode;
+  } {
+    const configured = this.config.agents?.[agentLabel];
+    if (configured) {
+      return {
+        adapter: configured.adapter,
+        model: configured.model,
+        credentialRef: configured.credentialRef,
+        protocol: configured.protocol,
+        loginMode: configured.loginMode,
+      };
+    }
+    if (this.config.gatewayControlToken) {
+      throw new Error(
+        `unknown_agent_profile: stage agent '${agentLabel}' is not configured in KATA_AGENTS_JSON`,
+      );
+    }
+    const policies = isPlainObject(stageDef?.policies)
+      ? (stageDef!.policies as Record<string, unknown>)
+      : null;
+    const modelHint =
+      typeof policies?.model_hint === "string" && policies.model_hint.trim().length > 0
+        ? policies.model_hint.trim()
+        : "default";
+    return {
+      adapter: "nanocode_anthropic",
+      model: modelHint,
+      protocol: "anthropic_messages",
+      loginMode: "api_key",
+    };
+  }
+
   private maybeMintEscrowSliceInTx(
     execId: string,
     attemptId: string,
@@ -2392,7 +2484,17 @@ export class ControlDOEngine {
     nodeIncarnation: number,
     nowMs: number,
     plan: StepperPostCommitPlan,
-  ): { slice_id: string; gateway_id: string } | null {
+  ): {
+    slice_id: string;
+    gateway_id: string;
+    grant_tokens: number | null;
+    grant_cost_micros: number | null;
+    scope_bounds: Array<{
+      scope_id: string;
+      max_tokens: number | null;
+      max_cost_micros: number | null;
+    }>;
+  } | null {
     const gw = this.findAuthenticatedSocket("gateway");
     const execRow = this.sql.exec(
       "SELECT submitted_by FROM executions WHERE execution_id = ?",
@@ -2514,31 +2616,147 @@ export class ControlDOEngine {
     if (escrowSummary) {
       plan.broadcasts.push({ eventType: "escrow", executionId: execId, data: escrowSummary });
     }
-    return { slice_id: sliceId, gateway_id: gatewayId };
+    const grantTokens =
+      slice.grant_tokens !== undefined && slice.grant_tokens !== null
+        ? Number(slice.grant_tokens)
+        : null;
+    const grantCostMicros =
+      slice.grant_cost_micros !== undefined && slice.grant_cost_micros !== null
+        ? Number(slice.grant_cost_micros)
+        : null;
+    const scopeBounds = scopes.map((sc) => ({
+      scope_id: sc.scope_id,
+      max_tokens: sc.token_limit !== undefined ? sc.token_limit : null,
+      max_cost_micros: sc.cost_limit_micros !== undefined ? sc.cost_limit_micros : null,
+    }));
+    return {
+      slice_id: sliceId,
+      gateway_id: gatewayId,
+      grant_tokens: grantTokens,
+      grant_cost_micros: grantCostMicros,
+      scope_bounds: scopeBounds,
+    };
   }
 
-  private settleOpenSlice(
+  private async settleOpenSliceAsync(
     sliceId: string,
     execId: string,
-    inputTokens: number,
-    outputTokens: number,
-    costMicros: number,
+    fallbackInputTokens: number,
+    fallbackOutputTokens: number,
+    fallbackCostMicros: number,
+    reason: string,
     nowMs: number,
-  ): void {
+  ): Promise<void> {
     const sliceRow = this.sql.exec(
       "SELECT * FROM gateway_slices WHERE slice_id = ? AND status != 'settled'",
       sliceId,
     )[0];
     if (!sliceRow) return;
-    const totalTokens = Math.max(0, inputTokens) + Math.max(0, outputTokens);
-    const safeCost = Math.max(0, costMicros);
+
+    let inputTokens = Math.max(0, fallbackInputTokens);
+    let outputTokens = Math.max(0, fallbackOutputTokens);
+    let totalTokens = inputTokens + outputTokens;
+    let safeCost = Math.max(0, fallbackCostMicros);
+    let hasUnknownUsage = false;
+    let freezeReason: string | null = null;
+    let adoptedMarks: Array<Record<string, unknown>> = [];
+    let gatewayGen = Number(sliceRow.gateway_generation ?? 1);
+    const gatewayId = String(sliceRow.gateway_id);
+
+    if (this.config.gatewayControlToken) {
+      try {
+        const bodyB64 = encodeBase64Bytes(new TextEncoder().encode(JSON.stringify({ reason })));
+        const resp = await this.invokeGatewayHttp(
+          gatewayId,
+          "POST",
+          `/control/v1/slices/${encodeURIComponent(sliceId)}/revoke`,
+          [
+            ["authorization", `Bearer ${this.config.gatewayControlToken}`],
+            ["content-type", "application/json"],
+          ],
+          bodyB64,
+        );
+        if (resp.status !== 200) {
+          hasUnknownUsage = true;
+          freezeReason = `gateway_revoke_failed: HTTP ${resp.status}`;
+        } else {
+          const decodedText = new TextDecoder().decode(decodeBase64Bytes(resp.body_b64));
+          const closed = parseJsonSafe<Record<string, unknown>>(decodedText, {});
+          if (typeof closed.gateway_generation === "number") {
+            gatewayGen = closed.gateway_generation;
+          }
+          const marks = Array.isArray(closed.marks)
+            ? (closed.marks as Array<Record<string, unknown>>)
+            : [];
+          adoptedMarks = marks;
+          let sumIn = 0;
+          let sumOut = 0;
+          for (const m of marks) {
+            const term = isPlainObject(m.terminal) ? m.terminal : null;
+            if (term?.kind === "completed" && isPlainObject(term.usage)) {
+              sumIn += Math.max(0, Number(term.usage.input_tokens ?? 0));
+              sumOut += Math.max(0, Number(term.usage.output_tokens ?? 0));
+            }
+          }
+          inputTokens = sumIn;
+          outputTokens = sumOut;
+          totalTokens =
+            typeof closed.total_tokens_used === "number"
+              ? Math.max(0, closed.total_tokens_used)
+              : sumIn + sumOut;
+          safeCost =
+            typeof closed.total_cost_micros_used === "number"
+              ? Math.max(0, closed.total_cost_micros_used)
+              : 0;
+          if (closed.has_unknown_usage === true) {
+            hasUnknownUsage = true;
+            freezeReason = "gateway_unknown_usage";
+          }
+        }
+      } catch (err) {
+        hasUnknownUsage = true;
+        freezeReason = `gateway_revoke_failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
     this.inTransaction(() => {
+      for (const m of adoptedMarks) {
+        const term = isPlainObject(m.terminal) ? m.terminal : null;
+        const termKind = String(term?.kind ?? "unknown");
+        const usage =
+          termKind === "completed" && isPlainObject(term?.usage)
+            ? (term!.usage as Record<string, unknown>)
+            : null;
+        this.sql.exec(
+          `INSERT OR IGNORE INTO adopted_gateway_marks (
+             gateway_id, gateway_generation, mark_seq, slice_id, attempt_id,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+             cost_micros, is_unknown, terminal_kind, adopted_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          gatewayId,
+          Number(m.gateway_generation ?? gatewayGen),
+          Number(m.mark_seq ?? 0),
+          String(m.slice_id ?? sliceId),
+          String(m.attempt_id ?? sliceRow.attempt_id ?? ""),
+          Math.max(0, Number(usage?.input_tokens ?? 0)),
+          Math.max(0, Number(usage?.output_tokens ?? 0)),
+          Math.max(0, Number(usage?.cache_read_tokens ?? 0)),
+          Math.max(0, Number(usage?.cache_creation_tokens ?? 0)),
+          Math.max(0, Number(usage?.cost_micros ?? 0)),
+          termKind === "unknown" || termKind === "open" ? 1 : 0,
+          termKind,
+          nowMs,
+        );
+      }
       this.sql.exec(
         `UPDATE gateway_slices
-         SET status = 'settled', spent_tokens = ?, spent_cost_micros = ?, settled_at_ms = ?
+         SET status = 'settled', gateway_generation = ?, spent_tokens = ?, spent_cost_micros = ?,
+             has_unknown_usage = ?, settled_at_ms = ?
          WHERE slice_id = ?`,
+        gatewayGen,
         totalTokens,
         safeCost,
+        hasUnknownUsage ? 1 : 0,
         nowMs,
         sliceId,
       );
@@ -2551,8 +2769,8 @@ export class ControlDOEngine {
          WHERE execution_id = ?`,
         safeCost,
         safeCost,
-        Math.max(0, inputTokens),
-        Math.max(0, outputTokens),
+        inputTokens,
+        outputTokens,
         execId,
       );
       const scopeIds = parseJsonSafe<string[]>(sliceRow.scopes_json, []);
@@ -2564,12 +2782,14 @@ export class ControlDOEngine {
            SET tokens_escrowed = MAX(0, tokens_escrowed - ?),
                tokens_spent = tokens_spent + ?,
                cost_escrowed_micros = MAX(0, cost_escrowed_micros - ?),
-               cost_spent_micros = cost_spent_micros + ?
+               cost_spent_micros = cost_spent_micros + ?,
+               frozen_reason = COALESCE(frozen_reason, ?)
            WHERE scope_id = ?`,
           grantTok,
           totalTokens,
           grantCost,
           safeCost,
+          freezeReason,
           scopeId,
         );
       }
@@ -2746,14 +2966,35 @@ export class ControlDOEngine {
       : null;
     const containment = String(execClass?.containment ?? "").toLowerCase();
     const network = String(execClass?.network ?? "").toLowerCase();
-    const requiredIsolation = containment.includes("micro") ? "micro_vm" : "oci";
+    const policiesObj = isPlainObject(stageDef?.policies)
+      ? (stageDef!.policies as Record<string, unknown>)
+      : null;
+    const sbRef = isPlainObject(policiesObj?.sandbox)
+      ? (policiesObj!.sandbox as Record<string, unknown>)
+      : null;
+    let sbProfile: Record<string, unknown> | null = null;
+    if (sbRef?.kind === "inline" && isPlainObject(sbRef.data)) {
+      sbProfile = sbRef.data as Record<string, unknown>;
+    } else if (sbRef?.kind === "named" && typeof sbRef.data === "string") {
+      const profilesMap = isPlainObject(program.sandbox_profiles)
+        ? (program.sandbox_profiles as Record<string, unknown>)
+        : null;
+      if (profilesMap && isPlainObject(profilesMap[sbRef.data])) {
+        sbProfile = profilesMap[sbRef.data] as Record<string, unknown>;
+      }
+    }
+    const authoredIso = typeof sbProfile?.isolation === "string" ? sbProfile.isolation.toLowerCase() : "";
+    const requiredIsolation =
+      authoredIso === "micro_vm" || authoredIso === "microvm" || containment.includes("micro")
+        ? "micro_vm"
+        : "oci";
     const workKind =
       effKind === "dispatch_agent"
         ? "agent"
         : network.includes("egress")
           ? "egress_shell"
           : "offline_shell";
-    const requiresBuildCache = Boolean(stageDef?.build_cache);
+    const requiresBuildCache = Boolean(policiesObj?.build_cache ?? stageDef?.build_cache);
 
     const placementResp = this.wasm<Record<string, unknown>>({
       op: "place_stage",
@@ -2796,6 +3037,31 @@ export class ControlDOEngine {
         : String(eff.prompt ?? "");
     const { environmentIdHex, platformIdHex } = this.resolveEnvironmentAndPlatformIds();
 
+    let agentSpec: ReturnType<ControlDOEngine["resolveAgentDispatchSpec"]> | null = null;
+    if (effKind === "dispatch_agent") {
+      const stageOp = isPlainObject(stageDef?.op) ? (stageDef!.op as Record<string, unknown>) : null;
+      const agentLabel = String(
+        eff.agent_label ?? stageOp?.agent_label ?? stageOp?.agent ?? "",
+      ).trim();
+      agentSpec = this.resolveAgentDispatchSpec(agentLabel, stageDef);
+    }
+
+    let nodeMemoryBytes: number | undefined;
+    let nodeProcessCount: number | undefined;
+    const sbImage = isPlainObject(sbProfile?.image)
+      ? (sbProfile!.image as Record<string, unknown>)
+      : null;
+    if (typeof sbImage?.memory_mb === "number" && sbImage.memory_mb > 0) {
+      nodeMemoryBytes = Math.floor(sbImage.memory_mb) * 1024 * 1024;
+    } else if (effKind === "dispatch_agent") {
+      nodeMemoryBytes = 4 * 1024 * 1024 * 1024;
+    }
+    if (typeof sbImage?.pids === "number" && sbImage.pids > 0) {
+      nodeProcessCount = Math.floor(sbImage.pids);
+    } else if (effKind === "dispatch_agent") {
+      nodeProcessCount = 256;
+    }
+
     const assembled = this.wasm<Record<string, unknown>>({
       op: "assemble_capsule_dispatch",
       program_json: JSON.stringify(program),
@@ -2812,6 +3078,15 @@ export class ControlDOEngine {
       start_deadline_ms: nowMs + timeoutMs,
       environment_id_hex: environmentIdHex,
       platform_id_hex: platformIdHex,
+      ...(nodeMemoryBytes !== undefined ? { node_memory_bytes: nodeMemoryBytes } : {}),
+      ...(nodeProcessCount !== undefined ? { node_process_count: nodeProcessCount } : {}),
+      ...(agentSpec
+        ? {
+            agent_adapter: agentSpec.adapter,
+            agent_model: agentSpec.model,
+            ...(agentSpec.credentialRef ? { agent_credential: agentSpec.credentialRef } : {}),
+          }
+        : {}),
     });
     if (assembled.outcome !== "assembled" || typeof assembled.dispatch_frame_json !== "string") {
       throw new Error(
@@ -2823,6 +3098,9 @@ export class ControlDOEngine {
     const recordBlobInTx = (oid: unknown, b64: unknown, size: unknown) => {
       if (typeof oid !== "string" || typeof b64 !== "string" || typeof size !== "number") return;
       const norm = oid.toLowerCase();
+      const already =
+        this.sql.exec("SELECT 1 FROM cas_objects WHERE sha256 = ?", norm).length > 0;
+      if (already) return;
       this.sql.exec(
         `INSERT OR IGNORE INTO cas_objects (sha256, size_bytes, r2_key, created_at_ms)
          VALUES (?, ?, ?, ?)`,
@@ -2879,7 +3157,7 @@ export class ControlDOEngine {
       }
     }
 
-    let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
+    let sliceGrant: ReturnType<ControlDOEngine["maybeMintEscrowSliceInTx"]> = null;
     if (effKind === "dispatch_agent") {
       sliceGrant = this.maybeMintEscrowSliceInTx(
         execId,
@@ -2889,6 +3167,11 @@ export class ControlDOEngine {
         nowMs,
         plan,
       );
+      if (this.config.gatewayControlToken && !sliceGrant) {
+        throw new Error(
+          `gateway_tunnel_unavailable: cannot dispatch agent stage '${runtimeStage}' without a connected gateway tunnel`,
+        );
+      }
     }
 
     const currentOpen = this.loadOpenAttempts(nodeId).filter((a) => a.attempt_id !== attemptId);
@@ -2916,22 +3199,82 @@ export class ControlDOEngine {
     );
 
     if (nodeSess) {
-      if (sliceGrant) {
+      if (sliceGrant && agentSpec && this.config.gatewayControlToken) {
+        const dataUrl = this.config.gatewayTunnelDataUrls?.[sliceGrant.gateway_id];
+        if (!dataUrl) {
+          throw new Error(
+            `gateway_data_url_missing: KATA_GATEWAY_TUNNEL_DATA_URLS has no entry for gateway '${sliceGrant.gateway_id}'`,
+          );
+        }
+        const nodeRow = this.sql.exec(
+          "SELECT public_key_hex FROM nodes WHERE node_id = ?",
+          nodeId,
+        )[0];
+        const nodePubHex = String(nodeRow?.public_key_hex ?? nodeSess.meta.peerPublicKeyHex ?? "");
+        const nodeGen = Number(nodeSess.meta.generation ?? 1);
+        const nodeInc = Number(nodeSess.meta.incarnation ?? 1);
+        plan.gatewaySliceGrants.push({
+          gatewayId: sliceGrant.gateway_id,
+          sliceId: sliceGrant.slice_id,
+          execId,
+          runtimeStage,
+          attemptId,
+          nodeId,
+          request: {
+            slice_id: sliceGrant.slice_id,
+            attempt_id: attemptId,
+            lease_epoch: leaseEpoch,
+            node_id: nodeId,
+            node_public_key_hex: nodePubHex,
+            node_incarnation: nodeInc,
+            node_generation: nodeGen,
+            protocol: agentSpec.protocol,
+            login_mode: agentSpec.loginMode,
+            allowed_models: [agentSpec.model],
+            deadline_unix_ms: nowMs + timeoutMs,
+            scopes: sliceGrant.scope_bounds,
+            grant_tokens: sliceGrant.grant_tokens,
+            grant_cost_micros: sliceGrant.grant_cost_micros,
+            model_rates: {},
+          },
+          wsSendsAfterGrant: [
+            {
+              ws: nodeSess.ws,
+              payload: JSON.stringify({
+                frame: "gateway_slice",
+                attempt_id: attemptId,
+                gateway_url: dataUrl,
+                slice_id: sliceGrant.slice_id,
+                login_mode: agentSpec.loginMode,
+              }),
+            },
+            {
+              ws: nodeSess.ws,
+              payload: assembled.dispatch_frame_json,
+            },
+          ],
+        });
+      } else {
+        if (sliceGrant) {
+          const dataUrl =
+            this.config.gatewayTunnelDataUrls?.[sliceGrant.gateway_id] ??
+            `gateway://${sliceGrant.gateway_id}`;
+          plan.wsSends.push({
+            ws: nodeSess.ws,
+            payload: JSON.stringify({
+              frame: "gateway_slice",
+              attempt_id: attemptId,
+              gateway_url: dataUrl,
+              slice_id: sliceGrant.slice_id,
+              login_mode: agentSpec?.loginMode ?? "api_key",
+            }),
+          });
+        }
         plan.wsSends.push({
           ws: nodeSess.ws,
-          payload: JSON.stringify({
-            frame: "gateway_slice",
-            attempt_id: attemptId,
-            gateway_url: `gateway://${sliceGrant.gateway_id}`,
-            slice_id: sliceGrant.slice_id,
-            login_mode: "api_key",
-          }),
+          payload: assembled.dispatch_frame_json,
         });
       }
-      plan.wsSends.push({
-        ws: nodeSess.ws,
-        payload: assembled.dispatch_frame_json,
-      });
     }
 
     plan.broadcasts.push({
@@ -3162,20 +3505,117 @@ export class ControlDOEngine {
             nowMs,
             putIntegrity: { contentLength: bytes.byteLength, contentSha256Hex: sha256Hex },
           });
-          const putResp = await doFetch(signed.url, {
-            method: "PUT",
-            headers: {
-              ...signed.requiredHeaders,
-              "content-type": "application/octet-stream",
-            },
-            body: bytes as BodyInit,
-          });
-          if (!putResp.ok) {
+          const retryDelays = [150, 400, 900];
+          let putResp: Response | null = null;
+          for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+            putResp = await doFetch(signed.url, {
+              method: "PUT",
+              headers: {
+                ...signed.requiredHeaders,
+                "content-type": "application/octet-stream",
+              },
+              body: bytes as BodyInit,
+            });
+            if (putResp.ok) break;
+            if ((putResp.status === 429 || putResp.status === 503) && attempt < retryDelays.length) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              continue;
+            }
+            break;
+          }
+          if (!putResp || !putResp.ok) {
             throw new Error(
-              `r2_cas_put_failed: PUT ${casObjectKey(blob.objectId)} returned HTTP ${putResp.status}`,
+              `r2_cas_put_failed: PUT ${casObjectKey(blob.objectId)} returned HTTP ${putResp?.status ?? 0}`,
             );
           }
         }
+      }
+    }
+
+    // 1.5. Grant gateway slices over `/internal/gateway-ws` BEFORE sending `GatewaySlice` + `Dispatch`
+    //      to the worker node (ADR 0003 §5 fail-closed pre-dispatch slice journal).
+    for (const grant of plan.gatewaySliceGrants) {
+      let granted = false;
+      let errDetail = "";
+      try {
+        const bodyB64 = encodeBase64Bytes(
+          new TextEncoder().encode(JSON.stringify(grant.request)),
+        );
+        const resp = await this.invokeGatewayHttp(
+          grant.gatewayId,
+          "POST",
+          "/control/v1/slices",
+          [
+            ["authorization", `Bearer ${this.config.gatewayControlToken ?? ""}`],
+            ["content-type", "application/json"],
+          ],
+          bodyB64,
+        );
+        if (resp.status === 200) {
+          const ackText = new TextDecoder().decode(decodeBase64Bytes(resp.body_b64));
+          const ack = parseJsonSafe<Record<string, unknown>>(ackText, {});
+          if (typeof ack.gateway_generation === "number") {
+            this.sql.exec(
+              "UPDATE gateway_slices SET gateway_generation = ? WHERE slice_id = ?",
+              ack.gateway_generation,
+              grant.sliceId,
+            );
+          }
+          granted = true;
+        } else {
+          const errBody = new TextDecoder().decode(decodeBase64Bytes(resp.body_b64));
+          errDetail = `HTTP ${resp.status}: ${errBody.slice(0, 240)}`;
+        }
+      } catch (err) {
+        errDetail = err instanceof Error ? err.message : String(err);
+      }
+      if (granted) {
+        for (const send of grant.wsSendsAfterGrant) {
+          try {
+            send.ws.send(send.payload);
+          } catch {
+            // Socket closed between grant and write; lease sweep handles recovery.
+          }
+        }
+      } else {
+        const sliceRow = this.sql.exec(
+          "SELECT scopes_json, grant_tokens, grant_cost_micros FROM gateway_slices WHERE slice_id = ?",
+          grant.sliceId,
+        )[0];
+        this.inTransaction(() => {
+          this.sql.exec(
+            "UPDATE gateway_slices SET status = 'revoked', settled_at_ms = ? WHERE slice_id = ?",
+            nowMs,
+            grant.sliceId,
+          );
+          if (sliceRow) {
+            const scopeIds = parseJsonSafe<string[]>(sliceRow.scopes_json, []);
+            const grantTok = Number(sliceRow.grant_tokens ?? 0);
+            const grantCost = Number(sliceRow.grant_cost_micros ?? 0);
+            for (const scopeId of scopeIds) {
+              this.sql.exec(
+                `UPDATE gateway_budget_scopes
+                 SET tokens_escrowed = MAX(0, tokens_escrowed - ?),
+                     cost_escrowed_micros = MAX(0, cost_escrowed_micros - ?)
+                 WHERE scope_id = ?`,
+                grantTok,
+                grantCost,
+                scopeId,
+              );
+            }
+          }
+        });
+        this.recordAttemptSettled(grant.nodeId, grant.attemptId);
+        await this.stepExecution(
+          grant.execId,
+          {
+            event: "stage_failed",
+            runtime_stage: grant.runtimeStage,
+            error: `gateway_slice_grant_failed: ${errDetail}`,
+            offline_node_loss: false,
+          },
+          this.nowFn(),
+        );
       }
     }
 
@@ -6142,6 +6582,20 @@ export class ControlDOEngine {
             400,
           );
         }
+        const existing = this.sql.exec(
+          "SELECT size_bytes FROM cas_objects WHERE sha256 = ?",
+          sha,
+        )[0];
+        if (existing && Number(existing.size_bytes) === sizeBytes) {
+          return jsonResponse(
+            {
+              address: `${sha}.sha256`,
+              size_bytes: sizeBytes,
+              backend: "r2-presigned",
+            },
+            208,
+          );
+        }
         const signed = await presignR2Request({
           endpoint: r2.endpoint,
           bucket: r2.bucket,
@@ -6174,6 +6628,17 @@ export class ControlDOEngine {
             { code: "invalid_request", message: "size_bytes must be a non-negative integer" },
             400,
           );
+        }
+        const existingCommit = this.sql.exec(
+          "SELECT size_bytes FROM cas_objects WHERE sha256 = ?",
+          sha,
+        )[0];
+        if (existingCommit && Number(existingCommit.size_bytes) === sizeBytes) {
+          return jsonResponse({
+            address: `${sha}.sha256`,
+            size_bytes: sizeBytes,
+            backend: "r2-presigned",
+          });
         }
         const r2Key = casObjectKey(sha);
         const verdict = await verifyR2CommittedObject({
@@ -7196,6 +7661,9 @@ export class ControlDO {
         renewIntervalMs: env.KATA_RENEW_INTERVAL_MS ? Number(env.KATA_RENEW_INTERVAL_MS) : 5_000,
         pinnedEffectsPeerPubkeysHex: parseCsvList(env.KATA_EFFECTS_PEER_PUBKEYS_HEX),
         pinnedGatewayPeerPubkeysHex: parsePinnedGatewayPubkeys(env.KATA_GATEWAY_PEER_PUBKEYS_HEX),
+        gatewayControlToken: env.KATA_GATEWAY_CONTROL_TOKEN || null,
+        gatewayTunnelDataUrls: parseGatewayTunnelDataUrls(env.KATA_GATEWAY_TUNNEL_DATA_URLS),
+        agents: parseControlAgentsJson(env.KATA_AGENTS_JSON),
         r2Endpoint: env.R2_ENDPOINT || null,
         r2Bucket: env.R2_BUCKET || null,
         r2Region: env.R2_REGION || null,

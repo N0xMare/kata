@@ -526,6 +526,18 @@ impl BlobSink for RemotePlaneBackend {
                 .send()
                 .await
                 .map_err(|err| KataError::Network(format!("POST {presign_put_url}: {err}")))?;
+            if presign_resp.status() == reqwest::StatusCode::ALREADY_REPORTED {
+                let body = presign_resp.bytes().await.map_err(|err| {
+                    KataError::Network(format!(
+                        "read deduplicated receipt from {presign_put_url}: {err}"
+                    ))
+                })?;
+                return serde_json::from_slice::<ContentReceipt>(&body).map_err(|err| {
+                    refused(&format!(
+                        "decode deduplicated ContentReceipt for {oid}: {err}"
+                    ))
+                });
+            }
             if presign_resp.status().is_success() {
                 let grant_bytes = presign_resp.bytes().await.map_err(|err| {
                     KataError::Network(format!("read presign PUT grant {presign_put_url}: {err}"))
@@ -541,44 +553,70 @@ impl BlobSink for RemotePlaneBackend {
                     )));
                 }
                 // NEVER attach CF-Access or control bearer headers to presigned R2 URLs.
-                let mut r2_req = client.put(&grant.url);
-                for (k, v) in &grant.required_headers {
-                    r2_req = r2_req.header(k, v);
-                }
-                let r2_resp = r2_req.body(payload).send().await.map_err(|err| {
-                    KataError::Network(format!("R2 presigned PUT {oid}: {}", err.without_url()))
-                })?;
-                let status = r2_resp.status();
-                if !status.is_success() {
+                // Retry boundedly on HTTP 429/503 (e.g. R2 per-key 1-write/sec contention
+                // when parallel stages publish the same immutable CAS object concurrently).
+                let retry_backoffs_ms: [u64; 4] = [150, 350, 800, 1600];
+                let mut attempt = 0usize;
+                loop {
+                    let mut r2_req = client.put(&grant.url);
+                    for (k, v) in &grant.required_headers {
+                        r2_req = r2_req.header(k, v);
+                    }
+                    let r2_resp = r2_req.body(payload.clone()).send().await.map_err(|err| {
+                        KataError::Network(format!("R2 presigned PUT {oid}: {}", err.without_url()))
+                    })?;
+                    let status = r2_resp.status();
+                    if status.is_success() {
+                        break;
+                    }
+                    let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+                    if retryable && attempt < retry_backoffs_ms.len() {
+                        let wait_ms = retry_backoffs_ms[attempt];
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
                     let body = r2_resp.text().await.unwrap_or_default();
                     return Err(KataError::Network(format!(
                         "R2 presigned PUT {oid} returned HTTP {status}: {body}"
                     )));
                 }
-                let commit_req = attach_control_cf_access(
-                    client
-                        .post(&presign_commit_url)
-                        .header(reqwest::header::AUTHORIZATION, &auth)
-                        .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(size_body),
-                    &presign_commit_url,
-                    cf_access.as_ref(),
-                );
-                let commit_resp = commit_req.send().await.map_err(|err| {
-                    KataError::Network(format!("POST {presign_commit_url}: {err}"))
-                })?;
-                let commit_status = commit_resp.status();
-                if !commit_status.is_success() {
-                    let body = commit_resp.text().await.unwrap_or_default();
+                let mut commit_attempt = 0usize;
+                let body = loop {
+                    let commit_req = attach_control_cf_access(
+                        client
+                            .post(&presign_commit_url)
+                            .header(reqwest::header::AUTHORIZATION, &auth)
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(size_body.clone()),
+                        &presign_commit_url,
+                        cf_access.as_ref(),
+                    );
+                    let commit_resp = commit_req.send().await.map_err(|err| {
+                        KataError::Network(format!("POST {presign_commit_url}: {err}"))
+                    })?;
+                    let commit_status = commit_resp.status();
+                    if commit_status.is_success() {
+                        break commit_resp.bytes().await.map_err(|err| {
+                            KataError::Network(format!(
+                                "read R2 commit receipt from {presign_commit_url}: {err}"
+                            ))
+                        })?;
+                    }
+                    let retryable = commit_status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || commit_status.is_server_error();
+                    if retryable && commit_attempt < retry_backoffs_ms.len() {
+                        let wait_ms = retry_backoffs_ms[commit_attempt];
+                        commit_attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
+                    let err_body = commit_resp.text().await.unwrap_or_default();
                     return Err(KataError::Network(format!(
-                        "POST {presign_commit_url} returned HTTP {commit_status}: {body}"
+                        "POST {presign_commit_url} returned HTTP {commit_status}: {err_body}"
                     )));
-                }
-                let body = commit_resp.bytes().await.map_err(|err| {
-                    KataError::Network(format!(
-                        "read R2 commit receipt from {presign_commit_url}: {err}"
-                    ))
-                })?;
+                };
                 return serde_json::from_slice::<ContentReceipt>(&body)
                     .map_err(|err| refused(&format!("decode ContentReceipt: {err}")));
             }
@@ -1280,5 +1318,135 @@ mod tests {
         assert_eq!(blob_fallback_hits.load(Ordering::SeqCst), 2);
 
         srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn presigned_r2_publish_honors_208_dedup_and_retries_429_contention() {
+        let r2_puts = Arc::new(AtomicUsize::new(0));
+        let commit_calls = Arc::new(AtomicUsize::new(0));
+        let r2_puts_srv = Arc::clone(&r2_puts);
+        let commit_calls_srv = Arc::clone(&commit_calls);
+
+        let dedup_payload = b"empty-tree-already-in-r2".to_vec();
+        let dedup_oid = ObjectId::new(Sha256::digest(&dedup_payload).into());
+        let retry_payload = b"concurrent-brand-new-blob".to_vec();
+        let retry_oid = ObjectId::new(Sha256::digest(&retry_payload).into());
+
+        let (r2_url, r2_task) = spawn_http1_server(None, move |req| {
+            let n = r2_puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if req.method == "PUT" && n <= 2 {
+                return RawHttpResponse {
+                    status: 429,
+                    content_type: "application/xml",
+                    body: b"<Error><Code>ServiceUnavailable</Code><Message>Reduce your concurrent request rate for the same object.</Message></Error>".to_vec(),
+                };
+            }
+            RawHttpResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: Vec::new(),
+            }
+        })
+        .await;
+
+        let r2_url_ctrl = r2_url.clone();
+        let (ctrl_url, ctrl_task) = spawn_http1_server(None, move |req| {
+            if req.method == "POST" {
+                if req.path == format!("/content/v1/presign/put/{dedup_oid}") {
+                    let receipt = serde_json::json!({
+                        "address": format!("{dedup_oid}.sha256"),
+                        "size_bytes": dedup_payload.len() as u64,
+                        "backend": "r2-presigned",
+                    });
+                    return RawHttpResponse {
+                        status: 208,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&receipt).unwrap(),
+                    };
+                }
+                if req.path == format!("/content/v1/presign/put/{retry_oid}") {
+                    let grant = serde_json::json!({
+                        "protocol_version": 1,
+                        "method": "PUT",
+                        "url": format!("{r2_url_ctrl}/cas/{retry_oid}"),
+                        "required_headers": {},
+                        "expected_address": format!("{retry_oid}.sha256"),
+                        "expected_size_bytes": retry_payload.len() as u64,
+                        "expires_at_unix": 4_000_000_000u64,
+                    });
+                    return RawHttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&grant).unwrap(),
+                    };
+                }
+                if req.path == format!("/content/v1/presign/commit/{retry_oid}") {
+                    let c = commit_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if c == 1 {
+                        return RawHttpResponse {
+                            status: 500,
+                            content_type: "text/plain",
+                            body: b"error code: 1104".to_vec(),
+                        };
+                    }
+                    let receipt = serde_json::json!({
+                        "address": format!("{retry_oid}.sha256"),
+                        "size_bytes": retry_payload.len() as u64,
+                        "backend": "r2-presigned",
+                    });
+                    return RawHttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&receipt).unwrap(),
+                    };
+                }
+            }
+            RawHttpResponse {
+                status: 404,
+                content_type: "text/plain",
+                body: b"not found".to_vec(),
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = RemotePlaneBackend::open(&ctrl_url, "tok", tmp.path())
+            .expect("open remote backend")
+            .with_presign_only(true);
+
+        // 1. 208 Already Reported skips R2 PUT and /presign/commit completely!
+        let dedup_obj = backend
+            .publish(b"empty-tree-already-in-r2")
+            .expect("208 Already Reported publish must succeed");
+        assert_eq!(dedup_obj.object_id(), dedup_oid);
+        assert_eq!(
+            r2_puts.load(Ordering::SeqCst),
+            0,
+            "208 dedup must perform zero R2 PUTs"
+        );
+        assert_eq!(
+            commit_calls.load(Ordering::SeqCst),
+            0,
+            "208 dedup must perform zero commit calls"
+        );
+
+        // 2. Transient HTTP 429 on R2 presigned PUT retries and succeeds on 3rd attempt!
+        let retried_obj = backend
+            .publish(b"concurrent-brand-new-blob")
+            .expect("429 contention on R2 presigned PUT must retry and succeed");
+        assert_eq!(retried_obj.object_id(), retry_oid);
+        assert_eq!(
+            r2_puts.load(Ordering::SeqCst),
+            3,
+            "expected 2x 429 retries + 1x 200 PUT"
+        );
+        assert_eq!(
+            commit_calls.load(Ordering::SeqCst),
+            2,
+            "expected 1x 500 retry + 1x 200 commit"
+        );
+
+        ctrl_task.abort();
+        r2_task.abort();
     }
 }

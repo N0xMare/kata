@@ -31,6 +31,8 @@ import {
   casObjectKey,
   encodeUlid,
   isValidUlid,
+  parseControlAgentsJson,
+  parseGatewayTunnelDataUrls,
   parsePinnedGatewayPubkeys,
   presignR2ObjectUrl,
   presignR2Request,
@@ -2638,6 +2640,8 @@ function buildCheckedExecutionProgramJson(
     stages: Array<{
       id: string;
       prompt: string;
+      agent?: string;
+      isolation?: "oci" | "micro_vm";
       dependsOn?: string[];
       approvalRequired?: boolean;
       approvalReason?: string;
@@ -2648,6 +2652,8 @@ function buildCheckedExecutionProgramJson(
   const stagesMap: Record<string, unknown> = {};
   const edges: Array<{ from: string; to: string }> = [];
   for (const st of opts.stages) {
+    const agent = st.agent ?? "shell";
+    const isAgent = agent !== "shell";
     const deps = st.dependsOn ?? [];
     for (const d of deps) {
       edges.push({ from: d, to: st.id });
@@ -2656,8 +2662,8 @@ function buildCheckedExecutionProgramJson(
       stage_id: st.id,
       op: {
         kind: "stage",
-        agent: "shell",
-        agent_label: "shell",
+        agent,
+        agent_label: agent,
         prompt_present: st.prompt.trim().length > 0,
         prompt_template: st.prompt,
       },
@@ -2675,6 +2681,7 @@ function buildCheckedExecutionProgramJson(
             exec: { kind: "oci" },
             fs: { kind: "workspace_ro" },
             net: { kind: "offline" },
+            ...(st.isolation ? { isolation: st.isolation } : {}),
           },
         },
         validate_retries: 0,
@@ -2687,7 +2694,7 @@ function buildCheckedExecutionProgramJson(
         root: {
           kind: "root",
           role: st.id,
-          agent: "shell",
+          agent,
           required: true,
         },
         children: [],
@@ -2695,7 +2702,7 @@ function buildCheckedExecutionProgramJson(
       },
       execution_class: {
         computation: "process_action",
-        determinism: "deterministic",
+        determinism: isAgent ? "nondeterministic" : "deterministic",
         containment: "contained",
         workspace: "read_only",
         network: "offline",
@@ -4897,4 +4904,610 @@ test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before
   assert.equal(idxJson.size_bytes, 163145);
   assert.equal(idxJson.released, false, "active environment must NOT be marked GC-released");
   assert.equal(idxJson.root_promoted, true);
+});
+
+test("ControlDO gateway tunnel data URL & agent profile parsers fail closed on malformed inputs", () => {
+  const urls = parseGatewayTunnelDataUrls(
+    "tars2-gw=https://gw.example.test/, other-gw=http://100.95.154.4:8460",
+  );
+  assert.deepEqual(urls, {
+    "tars2-gw": "https://gw.example.test",
+    "other-gw": "http://100.95.154.4:8460",
+  });
+  assert.throws(
+    () => parseGatewayTunnelDataUrls("tars2-gw=ftp://bad.example"),
+    /http:\/\/ or https:\/\//i,
+  );
+  assert.throws(
+    () => parseGatewayTunnelDataUrls("tars2-gw=https://a.test,tars2-gw=https://b.test"),
+    /Duplicate gateway_id/i,
+  );
+  assert.throws(() => parseGatewayTunnelDataUrls("not-a-binding"), /expected '<gateway_id>=<url>'/i);
+
+  const agents = parseControlAgentsJson(
+    JSON.stringify({
+      claude_oauth: {
+        adapter: "nanocode_anthropic",
+        model: "claude-sonnet-5-5",
+        credential: { mode: "subscription", source: "kata_login" },
+      },
+      anthropic_api: {
+        adapter: "nanocode_anthropic",
+        model: "claude-sonnet-5-5",
+        credential: { mode: "api_key", source: "env:ANTHROPIC_API_KEY" },
+      },
+      chatgpt_oauth: {
+        adapter: "nanocode_openai",
+        model: "gpt-6-luna",
+        credential: { mode: "subscription", source: "kata_login" },
+      },
+    }),
+  );
+  assert.equal(agents.claude_oauth.protocol, "anthropic_messages");
+  assert.equal(agents.claude_oauth.loginMode, "claude_oauth");
+  assert.equal(agents.anthropic_api.protocol, "anthropic_messages");
+  assert.equal(agents.anthropic_api.loginMode, "api_key");
+  assert.equal(agents.chatgpt_oauth.protocol, "open_ai_responses");
+  assert.equal(agents.chatgpt_oauth.loginMode, "chat_gpt_oauth");
+
+  assert.throws(() => parseControlAgentsJson("not-json"), /KATA_AGENTS_JSON/);
+  assert.throws(
+    () =>
+      parseControlAgentsJson(
+        JSON.stringify({
+          bad: {
+            adapter: "unknown_adapter",
+            model: "x",
+            credential: { mode: "api_key", source: "env:X" },
+          },
+        }),
+      ),
+    /adapter/,
+  );
+});
+
+test("ControlDO live gateway tunnel slice grant + pre-settlement revoke adopts marks and fails closed on grant error or unknown usage", async () => {
+  const wasmMod = loadSharedWasm();
+  const { adapter: sql } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const controlKp = ed25519KeypairFromSeedByte(0x81);
+  const apiKp = ed25519KeypairFromSeedByte(0x82);
+  const gwKp = ed25519KeypairFromSeedByte(0x83);
+  const nodeKp = ed25519KeypairFromSeedByte(0x84);
+  let clockMs = 1_770_000_000_000;
+  let rngTick = 0;
+
+  const engine = new ControlDOEngine(
+    sql,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.3",
+      leaseTtlMs: 30_000,
+      renewIntervalMs: 5_000,
+      pinnedGatewayPeerPubkeysHex: { "tars2-gw": gwKp.publicKeyHex },
+      gatewayControlToken: "gw-ctrl-secret-tok",
+      gatewayTunnelDataUrls: { "tars2-gw": "http://100.95.154.4:8460" },
+      agents: parseControlAgentsJson(
+        JSON.stringify({
+          claude_oauth: {
+            adapter: "nanocode_anthropic",
+            model: "claude-sonnet-5-5",
+            credential: { mode: "subscription", source: "kata_login" },
+          },
+          chatgpt_oauth: {
+            adapter: "nanocode_openai",
+            model: "gpt-6-luna",
+            credential: { mode: "subscription", source: "kata_login" },
+          },
+        }),
+      ),
+      nowFn: () => {
+        clockMs += 100;
+        return clockMs;
+      },
+      rngHexFn: () => {
+        rngTick += 1;
+        return rngTick.toString(16).padStart(64, "a");
+      },
+    },
+    null,
+    wsHarness.host,
+  );
+
+  // 1. Connect residential gateway tunnel `tars2-gw`.
+  const gwWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("gateway", gwWs);
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          gateway_id: "tars2-gw",
+          nonce_hex: "81".repeat(32),
+          peer_id: "tars2-gw",
+          protocol_version: 1,
+          public_key_hex: gwKp.publicKeyHex,
+          role: "gateway",
+          timestamp_unix_ms: clockMs,
+        },
+        "gateway",
+        gwKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(gwWs.sent[0]).kind, "tunnel_welcome");
+
+  // 2. Admit & connect OCI worker node `tars1-oci`.
+  sql.exec(
+    `INSERT INTO nodes (node_id, node_name, public_key_hex, slots, state, admitted_at_ms)
+     VALUES ('tars1-oci', 'tars1-oci', ?, 2, 'active', ?)`,
+    nodeKp.publicKeyHex,
+    clockMs,
+  );
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "82".repeat(32),
+          generation: 4,
+          incarnation: 2,
+          release: "0.0.3",
+          executor_term_hex: "ff".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(nodeWs.sent[0]).type, "welcome");
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "gw-test-admin",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+
+  // 3. Submit a `claude_oauth` agent stage -> ControlDO MUST POST /control/v1/slices BEFORE dispatching to worker!
+  const { programJson } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "stack-b-claude-oauth",
+    stages: [{ id: "ask", agent: "claude_oauth", prompt: "Return ok" }],
+  });
+  const startPromise = engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ program_json: programJson }),
+    }),
+  );
+
+  await waitForSent(gwWs, 1);
+  assert.equal(
+    nodeWs.sent.length,
+    1,
+    "worker must NOT receive GatewaySlice or Dispatch before gateway acknowledges slice grant",
+  );
+  const grantHttpFrame = JSON.parse(gwWs.sent[1]) as {
+    kind: string;
+    request_id: string;
+    method: string;
+    path_and_query: string;
+    headers: Array<[string, string]>;
+    body_b64: string;
+  };
+  assert.equal(grantHttpFrame.kind, "gateway_http_request");
+  assert.equal(grantHttpFrame.method, "POST");
+  assert.equal(grantHttpFrame.path_and_query, "/control/v1/slices");
+  assert.ok(
+    grantHttpFrame.headers.some(
+      ([k, v]) => k.toLowerCase() === "authorization" && v === "Bearer gw-ctrl-secret-tok",
+    ),
+  );
+  const grantBody = JSON.parse(Buffer.from(grantHttpFrame.body_b64, "base64").toString("utf8")) as {
+    slice_id: string;
+    attempt_id: string;
+    node_id: string;
+    node_public_key_hex: string;
+    node_incarnation: number;
+    node_generation: number;
+    protocol: string;
+    login_mode: string;
+    allowed_models: string[];
+  };
+  assert.equal(grantBody.node_id, "tars1-oci");
+  assert.equal(grantBody.node_public_key_hex, nodeKp.publicKeyHex);
+  assert.equal(grantBody.node_incarnation, 2);
+  assert.equal(grantBody.node_generation, 4);
+  assert.equal(grantBody.protocol, "anthropic_messages");
+  assert.equal(grantBody.login_mode, "claude_oauth");
+  assert.deepEqual(grantBody.allowed_models, ["claude-sonnet-5-5"]);
+
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: grantHttpFrame.request_id,
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from(
+        JSON.stringify({
+          gateway_generation: 7,
+          slice_id: grantBody.slice_id,
+          journaled_at_unix_ms: clockMs,
+        }),
+      ).toString("base64"),
+    }),
+  );
+
+  const startResp = await startPromise;
+  assert.equal(startResp.status, 201);
+  const { id: execId } = (await startResp.json()) as { id: string };
+
+  assert.equal(nodeWs.sent.length, 3, "worker must receive GatewaySlice then Dispatch after grant");
+  const sliceFrame = JSON.parse(nodeWs.sent[1]) as {
+    frame: string;
+    attempt_id: string;
+    gateway_url: string;
+    slice_id: string;
+    login_mode: string;
+  };
+  assert.equal(sliceFrame.frame, "gateway_slice");
+  assert.equal(sliceFrame.attempt_id, grantBody.attempt_id);
+  assert.equal(sliceFrame.gateway_url, "http://100.95.154.4:8460");
+  assert.equal(sliceFrame.slice_id, grantBody.slice_id);
+  assert.equal(sliceFrame.login_mode, "claude_oauth");
+  assert.equal(JSON.parse(nodeWs.sent[2]).frame, "dispatch");
+
+  // 4. Worker completes attempt -> ControlDO MUST POST /control/v1/slices/:id/revoke and adopt marks!
+  const settlePromise = engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "worker_message",
+      kind: "completed_capsule",
+      data: {
+        attempt_id: grantBody.attempt_id,
+        execution_id: execId,
+        runtime_stage: "ask",
+        exit_code: 0,
+        envelope: { ok: true, parsed: { ok: true } },
+      },
+    }),
+  );
+  await waitForSent(gwWs, 2);
+  const revokeFrame = JSON.parse(gwWs.sent[2]) as {
+    kind: string;
+    request_id: string;
+    method: string;
+    path_and_query: string;
+  };
+  assert.equal(revokeFrame.method, "POST");
+  assert.equal(
+    revokeFrame.path_and_query,
+    `/control/v1/slices/${encodeURIComponent(grantBody.slice_id)}/revoke`,
+  );
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: revokeFrame.request_id,
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from(
+        JSON.stringify({
+          gateway_generation: 7,
+          slice_id: grantBody.slice_id,
+          marks: [
+            {
+              gateway_generation: 7,
+              mark_seq: 1,
+              slice_id: grantBody.slice_id,
+              attempt_id: grantBody.attempt_id,
+              model: "claude-sonnet-5-5",
+              protocol: "anthropic_messages",
+              opened_at_unix_ms: clockMs,
+              closed_at_unix_ms: clockMs,
+              terminal: {
+                kind: "completed",
+                delivered: true,
+                usage: {
+                  input_tokens: 1200,
+                  output_tokens: 45,
+                  cache_read_tokens: 900,
+                  cache_creation_tokens: 100,
+                  cost_micros: 4200,
+                },
+              },
+            },
+          ],
+          total_tokens_used: 1245,
+          total_cost_micros_used: 4200,
+          unspent_tokens_returned: 98755,
+          unspent_cost_micros_returned: 995800,
+          has_unknown_usage: false,
+        }),
+      ).toString("base64"),
+    }),
+  );
+  await settlePromise;
+
+  const adopted = sql.exec(
+    "SELECT gateway_id, gateway_generation, mark_seq, input_tokens, output_tokens, cost_micros, terminal_kind FROM adopted_gateway_marks WHERE slice_id = ?",
+    grantBody.slice_id,
+  );
+  assert.equal(adopted.length, 1);
+  assert.equal(adopted[0].gateway_id, "tars2-gw");
+  assert.equal(Number(adopted[0].gateway_generation), 7);
+  assert.equal(Number(adopted[0].input_tokens), 1200);
+  assert.equal(Number(adopted[0].output_tokens), 45);
+  assert.equal(Number(adopted[0].cost_micros), 4200);
+  assert.equal(adopted[0].terminal_kind, "completed");
+
+  const execRow = sql.exec(
+    "SELECT status, input_tokens, output_tokens, gateway_settled_micro_usd FROM executions WHERE execution_id = ?",
+    execId,
+  )[0];
+  assert.equal(execRow.status, "completed");
+  assert.equal(Number(execRow.input_tokens), 1200);
+  assert.equal(Number(execRow.output_tokens), 45);
+  assert.equal(Number(execRow.gateway_settled_micro_usd), 4200);
+
+  // 5. Fail-closed check: if gateway refuses POST /control/v1/slices with 403, worker NEVER receives Dispatch!
+  const { programJson: prog2Json } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "stack-b-grant-refused",
+    stages: [{ id: "ask2", agent: "chatgpt_oauth", prompt: "Return ok" }],
+  });
+  const sentBefore = nodeWs.sent.length;
+  const start2Promise = engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ program_json: prog2Json }),
+    }),
+  );
+  await waitForSent(gwWs, 3);
+  const grant2Frame = JSON.parse(gwWs.sent[3]) as { request_id: string; body_b64: string };
+  const grant2Body = JSON.parse(Buffer.from(grant2Frame.body_b64, "base64").toString("utf8")) as {
+    protocol: string;
+    login_mode: string;
+    allowed_models: string[];
+  };
+  assert.equal(grant2Body.protocol, "open_ai_responses");
+  assert.equal(grant2Body.login_mode, "chat_gpt_oauth");
+  assert.deepEqual(grant2Body.allowed_models, ["gpt-6-luna"]);
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: grant2Frame.request_id,
+      status: 403,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from(JSON.stringify({ code: "forbidden", message: "revoked" })).toString("base64"),
+    }),
+  );
+  const start2Resp = await start2Promise;
+  assert.equal(start2Resp.status, 201);
+  const { id: exec2Id } = (await start2Resp.json()) as { id: string };
+  assert.equal(nodeWs.sent.length, sentBefore, "worker must NOT receive frames when gateway grant fails");
+  const exec2Row = sql.exec("SELECT status, error FROM executions WHERE execution_id = ?", exec2Id)[0];
+  assert.equal(exec2Row.status, "failed");
+  assert.match(String(exec2Row.error), /gateway_slice_grant_failed/);
+
+  // 6. Fail-closed check: if SliceClosed reports `has_unknown_usage: true`, enclosing budget scope freezes!
+  const { programJson: prog3Json } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "stack-b-unknown-usage",
+    stages: [{ id: "ask3", agent: "claude_oauth", prompt: "Return ok" }],
+  });
+  const gwBefore3 = gwWs.sent.length;
+  const start3Promise = engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ program_json: prog3Json }),
+    }),
+  );
+  await waitForSent(gwWs, gwBefore3);
+  const grant3Frame = JSON.parse(gwWs.sent[gwBefore3]) as { request_id: string; body_b64: string };
+  const grant3Body = JSON.parse(Buffer.from(grant3Frame.body_b64, "base64").toString("utf8")) as {
+    slice_id: string;
+    attempt_id: string;
+  };
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: grant3Frame.request_id,
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from(
+        JSON.stringify({
+          gateway_generation: 7,
+          slice_id: grant3Body.slice_id,
+          journaled_at_unix_ms: clockMs,
+        }),
+      ).toString("base64"),
+    }),
+  );
+  const start3Resp = await start3Promise;
+  assert.equal(start3Resp.status, 201);
+  const { id: exec3Id } = (await start3Resp.json()) as { id: string };
+  const gwBeforeRevoke3 = gwWs.sent.length;
+  const settle3Promise = engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "worker_message",
+      kind: "failed",
+      data: {
+        attempt_id: grant3Body.attempt_id,
+        execution_id: exec3Id,
+        runtime_stage: "ask3",
+        error: "mid-stream cut",
+      },
+    }),
+  );
+  await waitForSent(gwWs, gwBeforeRevoke3);
+  const revoke3Frame = JSON.parse(gwWs.sent[gwBeforeRevoke3]) as { request_id: string };
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: revoke3Frame.request_id,
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from(
+        JSON.stringify({
+          gateway_generation: 7,
+          slice_id: grant3Body.slice_id,
+          marks: [
+            {
+              gateway_generation: 7,
+              mark_seq: 2,
+              slice_id: grant3Body.slice_id,
+              attempt_id: grant3Body.attempt_id,
+              model: "claude-sonnet-5-5",
+              protocol: "anthropic_messages",
+              opened_at_unix_ms: clockMs,
+              closed_at_unix_ms: clockMs,
+              terminal: { kind: "unknown", reason: "stream_cut", delivered: true },
+            },
+          ],
+          total_tokens_used: 0,
+          total_cost_micros_used: 0,
+          unspent_tokens_returned: 0,
+          unspent_cost_micros_returned: 0,
+          has_unknown_usage: true,
+        }),
+      ).toString("base64"),
+    }),
+  );
+  await settle3Promise;
+  const slice3Row = sql.exec(
+    "SELECT has_unknown_usage, status FROM gateway_slices WHERE slice_id = ?",
+    grant3Body.slice_id,
+  )[0];
+  assert.equal(Number(slice3Row.has_unknown_usage), 1);
+  assert.equal(slice3Row.status, "settled");
+  const scope3Row = sql.exec(
+    "SELECT frozen_reason FROM gateway_budget_scopes WHERE execution_id = ?",
+    exec3Id,
+  )[0];
+  assert.equal(scope3Row.frozen_reason, "gateway_unknown_usage");
+
+  // 7. Regression: POST /content/v1/presign/put/:sha returns 208 Already Reported when already in cas_objects!
+  const dupSha = "7d5a11b709835ed635ec26632de4360b3d6f9d5de8498fc7fd79253c2b2220b4";
+  const r2Engine = new ControlDOEngine(
+    makeNodeSqliteAdapter().adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.3",
+      r2Endpoint: "https://acct.r2.cloudflarestorage.com",
+      r2Bucket: "kata-e2e-cas",
+      r2Region: "auto",
+      r2AccessKeyId: "ak",
+      r2SecretAccessKey: "sk",
+      nowFn: () => clockMs,
+    },
+    null,
+    wsHarness.host,
+  );
+  r2Engine.sql.exec(
+    "INSERT INTO cas_objects (sha256, size_bytes, r2_key, created_at_ms) VALUES (?, ?, ?, ?)",
+    dupSha,
+    33,
+    casObjectKey(dupSha),
+    clockMs,
+  );
+  const dupResp = await r2Engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${dupSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 33 }),
+    }),
+  );
+  assert.equal(dupResp.status, 208, "already-committed CAS object must short-circuit with 208 Already Reported");
+  const dupBody = (await dupResp.json()) as { address: string; size_bytes: number; backend: string };
+  assert.equal(dupBody.address, `${dupSha}.sha256`);
+  assert.equal(dupBody.size_bytes, 33);
+  assert.equal(dupBody.backend, "r2-presigned");
+
+  // 8. Regression: stage declaring sandbox_profile(isolation = "microvm") MUST NEVER place on an OCI-only worker!
+  const { programJson: kvmProgJson } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "stack-b-kvm-isolation",
+    stages: [{ id: "kvm_only", prompt: "uname -r", isolation: "micro_vm" }],
+  });
+  const ociSentBeforeKvm = nodeWs.sent.length;
+  const kvmSubResp = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ program_json: kvmProgJson }),
+    }),
+  );
+  assert.equal(kvmSubResp.status, 201);
+  assert.equal(
+    nodeWs.sent.length,
+    ociSentBeforeKvm,
+    "microvm-isolated stage MUST NOT be dispatched to an OCI-only worker",
+  );
+  // Admit & connect a real micro_vm worker -> queued microvm stage places strictly onto it!
+  const kvmKp = ed25519KeypairFromSeedByte(0x89);
+  sql.exec(
+    `INSERT INTO nodes (node_id, node_name, public_key_hex, slots, state, admitted_at_ms)
+     VALUES ('tars1-kvm', 'tars1-kvm', ?, 1, 'active', ?)`,
+    kvmKp.publicKeyHex,
+    clockMs,
+  );
+  const kvmWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", kvmWs);
+  await engine.handleWebSocketMessage(
+    kvmWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: kvmKp.publicKeyHex,
+          node_nonce_hex: "89".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.3",
+          executor_term_hex: "ff".repeat(32),
+          isolation_class: "micro_vm",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 1,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        kvmKp.privateKey,
+      ),
+    ),
+  );
+  const kvmDispatches = kvmWs.sent
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: { isolation?: string } })
+    .filter((f) => f.frame === "dispatch");
+  assert.equal(kvmDispatches.length, 1, "queued microvm stage must place onto newly connected micro_vm worker");
+  assert.equal(kvmDispatches[0].capsule?.isolation, "micro_vm");
+  assert.equal(nodeWs.sent.length, ociSentBeforeKvm, "OCI worker still must not receive microvm dispatch");
 });

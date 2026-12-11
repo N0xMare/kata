@@ -119,6 +119,7 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg_attr(not(feature = "test-support"), allow(clippy::unused_self))]
     fn test_http_url(&self) -> Option<&str> {
         #[cfg(feature = "test-support")]
         {
@@ -130,6 +131,7 @@ impl Endpoint {
         }
     }
 
+    #[cfg_attr(not(feature = "test-support"), allow(clippy::unused_self))]
     fn test_ws_url(&self) -> Option<&str> {
         #[cfg(feature = "test-support")]
         {
