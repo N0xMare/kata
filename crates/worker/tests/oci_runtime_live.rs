@@ -198,11 +198,24 @@ fn the_pinned_youki_certifies_on_this_host() {
             "the certification's libseccomp version must come from a whole `{expected_line}` line \
              in what the BINARY printed:\n{identification}"
         );
-        assert_ne!(
-            cert.userns_restriction,
-            UsernsRestriction::Unknown,
-            "the reference host exposes kernel.apparmor_restrict_unprivileged_userns; an `unknown` \
-             here means the read moved or the knob vanished, which is a fact worth learning"
+        // Verify `cert.userns_restriction` agrees with the kernel sysctl read
+        // directly outside the code under test: Restricted ("1"), Unrestricted ("0"),
+        // or Unknown when the kernel does not expose the AppArmor userns knob (e.g. NixOS).
+        let expected_restriction =
+            match std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            {
+                Ok(raw) if raw.trim() == "1" => UsernsRestriction::Restricted,
+                Ok(raw) if raw.trim() == "0" => UsernsRestriction::Unrestricted,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    UsernsRestriction::Unknown
+                }
+                other => panic!(
+                    "unexpected kernel.apparmor_restrict_unprivileged_userns read: {other:?}"
+                ),
+            };
+        assert_eq!(
+            cert.userns_restriction, expected_restriction,
+            "certification userns_restriction must match the kernel sysctl directly"
         );
         assert!(
             cert.delegation
@@ -320,19 +333,43 @@ fn a_changed_digest_refuses_the_pinned_youki() {
              --run-ignored all`."]
 fn the_installed_profile_names_the_pinned_executable() {
     let pin = YoukiPin::embedded();
-    let installed = std::path::Path::new("/etc/apparmor.d").join(pin.profile_name());
-    let text = std::fs::read_to_string(&installed).unwrap_or_else(|error| {
-        panic!(
-            "{} must hold the rendered profile ({error}); install it with `sudo kata host \
-             apparmor-install`",
-            installed.display()
-        )
-    });
+    let rendered = render_apparmor_profile(pin);
     assert!(
-        text.contains(pin.store_path()),
-        "the installed profile must name the pinned executable's exact path: {text}"
+        rendered.contains(pin.store_path()),
+        "the rendered profile must name the pinned executable's exact path: {rendered}"
     );
-    assert_eq!(text, render_apparmor_profile(pin));
+    let installed = std::path::Path::new("/etc/apparmor.d").join(pin.profile_name());
+    let apparmor_restricts =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1");
+    if apparmor_restricts || installed.exists() {
+        let text = std::fs::read_to_string(&installed).unwrap_or_else(|error| {
+            panic!(
+                "{} must hold the rendered profile ({error}); install it with `sudo kata host \
+                 apparmor-install`",
+                installed.display()
+            )
+        });
+        assert!(
+            text.contains(pin.store_path()),
+            "the installed profile must name the pinned executable's exact path: {text}"
+        );
+        assert_eq!(text, rendered);
+    } else {
+        // Non-AppArmor host (e.g. NixOS): verify directly against the kernel that
+        // unprivileged user namespaces succeed without an AppArmor profile so this
+        // arm never silently passes on a host that actually needs one.
+        let status = Command::new("unshare")
+            .args(["--user", "--map-root-user", "true"])
+            .status()
+            .expect("unshare must be runnable on this host");
+        assert!(
+            status.success(),
+            "AppArmor profile {} is absent AND unprofiled `unshare --user --map-root-user true` \
+             failed ({status}); install the profile with `sudo kata-worker host apparmor-install`",
+            installed.display()
+        );
+    }
 }
 
 /// **The WATCHDOG actually reaps a hung container, and the teardown still runs.**
