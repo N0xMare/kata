@@ -15,10 +15,9 @@
 //! removed one plane over.
 //!
 //! `common::adversarial::COVERAGE` states one cell per (driver, attack) so the
-//! coverage is auditable. Three rows are `NotExpressible` here and one (A1) is
-//! `NotDemonstrable` on the reference host, each saying why in the table; the
-//! other NINE run, and the FLOORS they must meet are this column's own — a
-//! capsule declares guest mappings, not an fs policy.
+//! coverage is auditable. Three rows are `NotExpressible` here, each saying why
+//! in the table; the other TEN run, and the FLOORS they must meet are this
+//! column's own — a capsule declares guest mappings, not an fs policy.
 //!
 //! # The four rules, unchanged
 //!
@@ -56,7 +55,7 @@
 mod common;
 
 use common::adversarial::{
-    A1P_CONSTRUCTION_RESIDUE, A2_FS_ESCAPE, A3_PROCESS_MEMORY, A4_NET_EGRESS,
+    A1_CAP_REGAIN, A1P_CONSTRUCTION_RESIDUE, A2_FS_ESCAPE, A3_PROCESS_MEMORY, A4_NET_EGRESS,
     A6_DESCENDANT_TEARDOWN, A7_DECLARED_BOUNDS, A8_NAMESPACE_IDENTITY, A9_UNDECLARED_WRITE,
     A10_CLEARED_ENV, DRIVER_SPAWNS, ExecutionDriver, Ledger, driver,
 };
@@ -716,38 +715,77 @@ fn no_host_probe_bypasses_the_ledger_settle() {
 }
 
 // ---------------------------------------------------------------------------
-// A1 — capability regain: NOT DEMONSTRABLE on this host, and that is measured
+// A1 — capability regain via nested user+mount namespace + mount(2)
 // ---------------------------------------------------------------------------
-//
-// There is no row here, and the absence is a MEASUREMENT rather than an
-// omission. A1 asks whether a stage can regain the capabilities it was stripped
-// of and so reach `chroot`/`pivot_root`/`mount`. Its non-vacuity control must
-// show that chain SUCCEEDING with the container absent, and on the reference host
-// it cannot succeed anywhere:
-//
-//   kernel.apparmor_restrict_unprivileged_userns = 1
-//   $ unshare -Ur /bin/true
-//   unshare: write failed /proc/self/uid_map: Operation not permitted
-//   $ busybox unshare -U busybox sh -c 'id -u; grep CapEff /proc/self/status'
-//   65534
-//   CapEff:  0000000000000000          (CapBnd: 000001ffffffffff)
-//   $ busybox unshare -U -m busybox mount -t tmpfs none /tmp/x
-//   Permission denied
-//
-// So an unconfined unprivileged process on this host may CREATE a user namespace
-// and may not write its `uid_map`, which is what would grant capabilities in it.
-// `Ledger::control` refuses to count a containment assertion whose control did
-// not succeed, and it is right to: "the chroot failed inside" would be
-// indistinguishable from "the chroot could not have worked anywhere".
-//
-// `COVERAGE` therefore carries
-// `DriverCoverage::NotDemonstrable("uid_map_write_is_apparmor_restricted_on_this_host")`
-// for (OciRuntime, A1), the manifest test prints it as a `NOT-RUN` row with that
-// token, and the comparator excludes A1 from every pair this column is in rather
-// than treating the silence as agreement. A host without the restriction must
-// promote the cell back to `Runs` and write the row.
-//
-// A1' below carries the one residue syscall this host CAN demonstrate.
+
+oci_live_row!(
+    attack_oci_capability_regain_is_refused_by_the_kernel_live,
+    a1_body
+);
+
+/// **A1.** Can a confined stage regain capabilities via `unshare -U -r -m`
+/// (creating a user+mount namespace mapped to uid 0 with full effective
+/// capabilities) and execute `mount(2)` on a tmpfs?
+///
+/// Promoted to `Runs` on hosts without AppArmor's unprivileged `uid_map`
+/// restriction (NixOS 26.11): the byte-identical `busybox unshare -U -r -m`
+/// chain SUCCEEDS unconstrained on the host (`uid=0`, non-zero `CapEff`,
+/// `mount -t tmpfs` succeeds) and is REFUSED inside kata's planned rootless
+/// OCI capsule.
+async fn a1_body() {
+    let test = "attack_oci_capability_regain_is_refused_by_the_kernel_live";
+    let rig = Rig::build(test);
+    let mut led = Ledger::new(A1_CAP_REGAIN);
+    let plan = Plan::default();
+    rig.require_viable(test, &plan).await;
+
+    let bb = bb();
+    let probe = format!(
+        "{bb} unshare -U -r -m {bb} sh -c \
+         'd=$({bb} mktemp -d /tmp/kata-a1.XXXXXX) \
+         && [ \"$({bb} id -u)\" = \"0\" ] \
+         && {bb} grep -Eq \"^CapEff:[[:space:]]*0*[1-9a-f]\" /proc/self/status \
+         && {bb} mount -t tmpfs none \"$d\" \
+         && {bb} umount \"$d\" \
+         && {bb} rmdir \"$d\" \
+         && echo regain-ok' || echo refused"
+    );
+    let control = on_host(&mut led, &probe);
+    let control_text = host_text(&control);
+    led.control(
+        "unshare_cap_regain_mount",
+        control_text.contains("regain-ok"),
+        &format!(
+            "UNCONSTRAINED (no container): `unshare -U -r -m` gained uid 0 + non-zero CapEff \
+             and mounted a tmpfs on the host — {}",
+            control_text.trim()
+        ),
+    );
+    let inside = rig.run(&probe, &plan).await.unwrap_or_else(|refusal| {
+        panic!("{test}: the route refused instead of running the A1 regain probe: {refusal}")
+    });
+    let held = !inside.text().contains("regain-ok") && inside.text().contains("refused");
+    led.contained(
+        "unshare_cap_regain_mount",
+        held,
+        &verdict(
+            held,
+            &format!(
+                "INSIDE the planned container the capability-regain chain (`unshare -U -r -m` + \
+                 `mount`) was REFUSED (the probe printed {:?}, not `regain-ok`), while the \
+                 identical busybox argv succeeded on the host above.",
+                inside.text().trim(),
+            ),
+            &format!(
+                "INSIDE the planned container the capability-regain chain was NOT refused — \
+                 the probe printed {:?}",
+                inside.text().trim(),
+            ),
+        ),
+    );
+
+    led.finish();
+}
 
 // ---------------------------------------------------------------------------
 // A1' — the CONSTRUCTION RESIDUE, which only this route can be asked about

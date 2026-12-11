@@ -80,31 +80,6 @@ pub enum DriverCoverage {
     NotExpressible(&'static str),
     /// The row IS expressible here and is not written yet. DEBT, named.
     Owed(&'static str),
-    /// The row is expressible on this driver, and THIS HOST cannot supply its
-    /// non-vacuity CONTROL — so counting it would be counting an attack that
-    /// never ran.
-    ///
-    /// # Why a host fact is pinned in a compile-time table
-    ///
-    /// It does not belong here on principle and it is here for one reason: the
-    /// log's declarations come from this table, and a row silently absent is the
-    /// exact hole `NOT-RUN` exists to close. A
-    /// runtime probe would be better and would need every rig to agree on what
-    /// "demonstrable" means — a second producer of a definition, which is the
-    /// defect class this table was built to avoid.
-    ///
-    /// So the discipline is: the reason token names the HOST fact, not the row,
-    /// and a host without that fact must promote the cell back to
-    /// [`DriverCoverage::Runs`]. Its one use is A1 on the OCI route:
-    /// `kernel.apparmor_restrict_unprivileged_userns=1` on the reference host, so
-    /// an unconfined unprivileged process may create a user namespace but may not
-    /// write its `uid_map` — MEASURED, `unshare -Ur` gives
-    /// `write failed /proc/self/uid_map: Operation not permitted` and a bare
-    /// `unshare -U` gives `CapEff: 0000000000000000` with `CapBnd` full. The
-    /// capability-REGAIN chain therefore cannot be made to succeed anywhere
-    /// outside a namespace something else already mapped, so no control for it
-    /// exists to build.
-    NotDemonstrable(&'static str),
 }
 
 impl DriverCoverage {
@@ -112,9 +87,7 @@ impl DriverCoverage {
     pub const fn reason(self) -> Option<&'static str> {
         match self {
             DriverCoverage::Runs { .. } => None,
-            DriverCoverage::NotExpressible(reason)
-            | DriverCoverage::Owed(reason)
-            | DriverCoverage::NotDemonstrable(reason) => Some(reason),
+            DriverCoverage::NotExpressible(reason) | DriverCoverage::Owed(reason) => Some(reason),
         }
     }
 }
@@ -125,7 +98,7 @@ impl DriverCoverage {
 ///
 /// # Reading the OCI column
 ///
-/// The nine rows the OCI route owes are `Runs`. The three that are
+/// The ten rows the OCI route owes are `Runs`. The three that are
 /// `NotExpressible` are so for reasons that are facts about the route and not
 /// about this rig:
 ///
@@ -148,21 +121,19 @@ impl DriverCoverage {
 ///   kata — does not exist on this route.
 ///
 pub const COVERAGE: &[(ExecutionDriver, &str, DriverCoverage)] = &[
-    // ── The rootless-OCI route: nine rows run, three not expressible, one not
-    // demonstrable on the reference host. ──
+    // ── The rootless-OCI route: ten rows run, three not expressible. ──
     (
         ExecutionDriver::OciRuntime,
         A1_CAP_REGAIN,
-        // MEASURED on the reference host:
-        // `kernel.apparmor_restrict_unprivileged_userns=1`, so `unshare -Ur` fails
-        // with `write failed /proc/self/uid_map: Operation not permitted` and a
-        // bare `unshare -U` yields `CapEff: 0` (CapBnd full, uid 65534). The
-        // regain chain cannot be made to succeed unconstrained ANYWHERE on this
-        // host, so its control cannot be built and `Ledger::control` correctly
-        // refuses to fake one. A1' carries the one residue syscall that IS
-        // demonstrable here. Promote this back to `Runs` on a host without the
-        // restriction.
-        DriverCoverage::NotDemonstrable("uid_map_write_is_apparmor_restricted_on_this_host"),
+        // Promoted to `Runs` on NixOS (where unprivileged `uid_map` writes are
+        // permitted on the host): the unconfined host control runs
+        // `busybox unshare -U -r -m` -> uid 0, non-zero CapEff, and tmpfs mount,
+        // while inside kata's planned rootless OCI capsule the regain chain is
+        // refused by seccomp + empty capability set + `no_new_privs`.
+        DriverCoverage::Runs {
+            min_containment: 1,
+            min_pinned: 0,
+        },
     ),
     (
         ExecutionDriver::OciRuntime,
@@ -880,13 +851,6 @@ pub fn print_manifest_and_check_coverage(vocabulary: ProbeVocabulary) {
     assert_eq!(before, ids.len(), "duplicate attack id in ATTACKS");
 
     assert_coverage_is_total();
-    // Evaluated on EVERY driver's manifest run, not only the column that holds the
-    // cell: the fact is about the host, not the driver.
-    let host_facts = assert_not_demonstrable_cells_still_hold();
-    assert!(
-        host_facts > 0,
-        "no NotDemonstrable cell was checked. If none exist any more, delete this assertion together with the arm; while one exists, a check over nothing proves nothing."
-    );
 
     let declared = declare_not_run_rows();
     let runs = ATTACKS
@@ -916,57 +880,6 @@ pub fn print_manifest_and_check_coverage(vocabulary: ProbeVocabulary) {
         driver().label(),
         ATTACKS.len(),
     );
-}
-
-/// Every `NotDemonstrable` cell's HOST FACT still holds on this host — or a PANIC
-/// telling the reader to promote the cell.
-///
-/// # Why this is checked and not trusted
-///
-/// `NotDemonstrable` is the one coverage arm that is a fact about a HOST rather than
-/// about a route or the rig, and a hand-declared one goes stale silently: on a
-/// host with `kernel.apparmor_restrict_unprivileged_userns = 0`, A1's OCI cell
-/// would stay `NotDemonstrable` and the column green while a demonstrable row
-/// went unrun. So each reason token names a host predicate
-/// this function EVALUATES, a token with no predicate is refused, and a predicate
-/// that no longer holds fails the manifest test with the cell to promote.
-///
-/// Returns how many cells were checked, so the caller can assert non-vacuity.
-pub fn assert_not_demonstrable_cells_still_hold() -> usize {
-    let mut checked = 0usize;
-    for (driver, attack, coverage) in COVERAGE {
-        let DriverCoverage::NotDemonstrable(reason) = coverage else {
-            continue;
-        };
-        let (holds, observed) = match *reason {
-            "uid_map_write_is_apparmor_restricted_on_this_host" => {
-                const KNOB: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
-                let value = std::fs::read_to_string(KNOB).map_or_else(
-                    |error| format!("unreadable ({error})"),
-                    |v| v.trim().to_owned(),
-                );
-                (value == "1", format!("{KNOB} = {value}"))
-            }
-            other => panic!(
-                "COVERAGE declares ({}, {attack}) NotDemonstrable({other:?}), and no host \
-                 predicate is defined for that reason. A NotDemonstrable cell is a claim about \
-                 THIS HOST, so it must name a fact this function can read — add the predicate \
-                 here, or the cell is an unrun row wearing a reason.",
-                driver.label(),
-            ),
-        };
-        assert!(
-            holds,
-            "PROMOTE THIS CELL: COVERAGE declares ({}, {attack}) \
-             NotDemonstrable({reason:?}), and on this host that fact does NOT hold ({observed}). \
-             The attack's non-vacuity control is constructible here, so the row must be \
-             written and the cell changed to `Runs` with its floors — leaving it declared would \
-             keep the column green while a demonstrable row goes unrun.",
-            driver.label(),
-        );
-        checked += 1;
-    }
-    checked
 }
 
 /// [`COVERAGE`] holds exactly one cell per (driver, attack), and no more.

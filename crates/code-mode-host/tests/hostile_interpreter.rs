@@ -28,6 +28,14 @@ const HOSTILE_ARGS: [&str; 5] = [
     "kata-hostile-interpreter",
 ];
 
+const HOLDER_ARGS: [&str; 5] = [
+    "--exact",
+    "hostile_interpreter",
+    "--nocapture",
+    "--test-threads=1",
+    "kata-hostile-holder",
+];
+
 const WALL: Duration = Duration::from_secs(1);
 
 const LIMITS: CodeModeLimits = CodeModeLimits {
@@ -43,6 +51,16 @@ const LIMITS: CodeModeLimits = CodeModeLimits {
 /// returns.
 #[test]
 fn hostile_interpreter() {
+    if std::env::args_os()
+        .skip(1)
+        .eq(HOLDER_ARGS.iter().map(std::ffi::OsString::from))
+    {
+        // Socket-holder child for the `"fork"` case: intentionally skips
+        // `PR_SET_PDEATHSIG` so it outlives the killed interpreter and holds
+        // the inherited socket until the supervisor kills its process group.
+        std::thread::sleep(Duration::from_secs(300));
+        return;
+    }
     if !std::env::args_os()
         .skip(1)
         .eq(HOSTILE_ARGS.iter().map(std::ffi::OsString::from))
@@ -122,11 +140,15 @@ fn hostile_interpreter() {
             }
             "fork" => {
                 // A process of its own that holds the socket and outlives this
-                // one, then a frame that gets this one killed.
-                let holder = std::process::Command::new("/bin/sleep")
-                    .arg("300")
-                    .spawn()
-                    .expect("a process of its own");
+                // one, then a frame that gets this one killed. Re-exec this
+                // test binary rather than `/bin/sleep` so the test is portable
+                // to non-FHS Linux (NixOS) and `env_clear()` child environments.
+                let holder = std::process::Command::new(
+                    std::env::current_exe().expect("hostile_interpreter test binary"),
+                )
+                .args(HOLDER_ARGS)
+                .spawn()
+                .expect("a process of its own");
                 send(&notify(&format!("holder {}", holder.id())));
                 std::mem::forget(holder);
                 send(&json!({"Event": {"Held": {"cell_id": cell}}}));
