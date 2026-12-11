@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -431,7 +432,9 @@ class CrateGraphTests(unittest.TestCase):
 
     def test_an_unreadable_graph_refuses_instead_of_returning_an_empty_one(self):
         with self.assertRaises(crate_graph.Refusal):
-            crate_graph.workspace_graph("/bin/false", root=GLOBALS["ROOT"])
+            crate_graph.workspace_graph(
+                shutil.which("false") or "/bin/false", root=GLOBALS["ROOT"]
+            )
         with self.assertRaisesRegex(SystemExit, "crate graph unavailable"):
             with patch.dict(
                 crate_graph.__dict__,

@@ -2329,7 +2329,8 @@ _containment-preconditions:
     #    `restricted` posture `kata doctor`'s containment_userns row reports. That is
     #    not a missing capability, so it is not refused here; the BLOCKING rootless-OCI
     #    row below proves the profiled route actually works.
-    if unshare --user --map-root-user /bin/true >/dev/null 2>&1; then
+    true_bin="$(command -v true 2>/dev/null || echo /bin/true)"
+    if unshare --user --map-root-user "$true_bin" >/dev/null 2>&1; then
         note "userns" "ok — unprivileged user namespaces functional"
     elif [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
         note "userns" "restricted — AppArmor admits only profiled binaries; the rootless OCI row proves youki's"
@@ -2380,7 +2381,7 @@ _containment-preconditions:
     if ! command -v systemd-run >/dev/null 2>&1; then
         note "delegated cgroup" "systemd-run MISSING — the ENFORCED bounds arm cannot run"
         bad=1
-    elif systemd-run --user --scope -q -p Delegate=yes /bin/true >/dev/null 2>&1; then
+    elif systemd-run --user --scope -q -p Delegate=yes "$true_bin" >/dev/null 2>&1; then
         note "delegated cgroup" "ok — a delegated user scope can be created"
     else
         note "delegated cgroup" "REFUSED — no user manager, or delegation is not permitted."
@@ -2780,7 +2781,8 @@ gold-loop-smoke: build-debug
     # mints the scope this recipe's `serve` then runs inside. A host whose
     # user manager cannot delegate fails HERE, not at the first capsule.
     source scripts/oci-smoke-node.sh
-    if ! systemd-run $(oci_smoke_delegate_args 30) /bin/true >/dev/null 2>&1; then
+    true_bin="$(command -v true 2>/dev/null || echo /bin/true)"
+    if ! systemd-run $(oci_smoke_delegate_args 30) "$true_bin" >/dev/null 2>&1; then
         echo "gold-loop-smoke: systemd-run --user --scope -p Delegate=yes failed —" >&2
         echo "  rootless youki owns a cgroup only inside a delegated scope; without one" >&2
         echo "  the first capsule dispatch is where this run would die instead." >&2
@@ -6481,6 +6483,21 @@ host-check:
     for p in "${_path_entries[@]}"; do
         [ -n "$p" ] || continue
         if [ ! -d "$p" ]; then
+            # On NixOS, `/etc/set-environment` unconditionally exports standard
+            # Nix profile slots that may not exist until the user installs a
+            # profile package; skip only those known system slots so genuinely
+            # stale PATH entries (e.g. vanished /run/user dirs) are still refused.
+            if [ -e /etc/NIXOS ]; then
+                case "$p" in
+                    /nix/var/nix/profiles/default/bin|\
+                    /nix/profile/bin|\
+                    /etc/profiles/per-user/*/bin|\
+                    "$HOME/.local/state/nix/profile/bin"|\
+                    "$HOME/.nix-profile/bin")
+                        continue
+                        ;;
+                esac
+            fi
             echo "  PATH entry is not a directory: $p"
             bad=1
         fi

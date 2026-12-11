@@ -275,12 +275,23 @@ def youki_libseccomp(reported: str) -> str | None:
 def static_payload() -> Path | None:
     """A binary that runs in a rootfs holding nothing else, or None if none is static."""
     file_tool = shutil.which("file")
-    candidates = ["/bin/true", "/usr/bin/busybox-static", "/bin/busybox-static", "/usr/bin/busybox"]
+    if file_tool is None:
+        return None
+    candidates: list[str] = [
+        "/bin/true",
+        "/usr/bin/busybox-static",
+        "/bin/busybox-static",
+        "/usr/bin/busybox",
+    ]
+    for name in ("busybox-static", "busybox"):
+        found = shutil.which(name)
+        if found and found not in candidates:
+            candidates.append(found)
     for candidate in candidates:
-        path = Path(candidate)
-        if not path.is_file() or file_tool is None:
+        path = Path(candidate).resolve()
+        if not path.is_file():
             continue
-        described = run([file_tool, "--brief", str(path)])
+        described = run([file_tool, "--brief", "--dereference", str(path)])
         if described.returncode == 0 and "statically linked" in described.stdout:
             return path
     return None
@@ -297,10 +308,11 @@ def build_rootfs(rootfs: Path) -> str:
         shutil.copyfile(static, target)
         target.chmod(0o755)
         return f"static rootfs payload {static}"
-    # Standard fallback: the dynamic binary plus the loader and libraries `ldd` names.
-    shutil.copyfile("/bin/true", target)
+    # Standard fallback: the dynamic `true` binary plus the loader and libraries `ldd` names.
+    true_bin = shutil.which("true") or "/bin/true"
+    shutil.copyfile(true_bin, target)
     target.chmod(0o755)
-    linked = run(["ldd", "/bin/true"])
+    linked = run(["ldd", true_bin])
     copied = 0
     for line in linked.stdout.splitlines():
         for token in line.split():
@@ -311,7 +323,7 @@ def build_rootfs(rootfs: Path) -> str:
             shutil.copyfile(token, destination)
             destination.chmod(0o755)
             copied += 1
-    return f"dynamic /bin/true with {copied} ldd dependencies"
+    return f"dynamic {true_bin} with {copied} ldd dependencies"
 
 
 def bundle_config(bundle: Path, youki: str) -> None:

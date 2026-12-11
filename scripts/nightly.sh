@@ -730,7 +730,7 @@ NANOCODE_TOOL_SET_CELLS="host_sets_are_the_pinned_names the_model_facing_tool_li
 drift_env() {
     local dir="$1" name keep=()
     shift
-    for name in LANG LC_ALL LOCALE_ARCHIVE NIX_SSL_CERT_FILE SSL_CERT_FILE NEXTEST_TEST_THREADS; do
+    for name in LANG LC_ALL LOCALE_ARCHIVE NIX_LD NIX_LD_LIBRARY_PATH NIX_SSL_CERT_FILE SSL_CERT_FILE NEXTEST_TEST_THREADS; do
         [ -z "${!name+x}" ] || keep+=("$name=${!name}")
     done
     env -i "${keep[@]}" PATH="$PATH" HOME="$dir/home" TMPDIR="$dir/tmp" \
@@ -1775,7 +1775,17 @@ EOS
     local nxdir="$dir/nextest-root" nxtmp own_pid foreign_pid
     nxtmp="$(mktemp -d)"
     mkdir -p "$nxdir/worktree"
-    cp /bin/sleep "$nxtmp/cargo-nextest"
+    # Use a #!/bin/sh script rather than copying `sleep`: NixOS ships GNU
+    # coreutils as a multi-call binary that refuses argv[0]="cargo-nextest",
+    # whereas Linux binfmt_script sets /proc/$pid/comm to the script basename.
+    cat > "$nxtmp/cargo-nextest" <<'SH'
+#!/bin/sh
+sleep "$1" &
+c=$!
+trap 'kill "$c" 2>/dev/null; exit 0' TERM INT
+wait "$c"
+SH
+    chmod 0755 "$nxtmp/cargo-nextest"
     # (c) nothing running: no reason at all — the arm's rc is ALWAYS 0 (the
     # loop body is where it lands), so the output is what answers.
     expect "nextest busy: no nextest, no reason" \
