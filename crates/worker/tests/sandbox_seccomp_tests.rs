@@ -235,12 +235,25 @@ fn proc_status_u64(status: &str, field: &str) -> Option<u64> {
     None
 }
 
-/// The first `candidates` entry that exists on this host.
-fn locate<'a>(candidates: &[&'a str]) -> Option<&'a str> {
-    candidates
+/// Resolve an executable by checking explicit `fallbacks` first and then `PATH`
+/// (required on non-FHS Linux such as NixOS, where binaries live under
+/// `/run/current-system/sw/bin` or `/nix/store/.../bin` rather than `/bin`).
+fn locate(name: &str, fallbacks: &[&str]) -> Option<String> {
+    if let Some(found) = fallbacks
         .iter()
         .copied()
         .find(|c| std::path::Path::new(c).exists())
+    {
+        return Some(found.to_owned());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate.to_str().map(ToOwned::to_owned);
+        }
+    }
+    None
 }
 
 /// LIVE: **the kata floor is loaded and enforcing in the kernel of
@@ -279,7 +292,7 @@ fn locate<'a>(candidates: &[&'a str]) -> Option<&'a str> {
 #[kata_test_utils::kata_timeout]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_kata_floor_is_active_in_the_kernel_live() {
-    let Some(cat) = locate(&["/bin/cat", "/usr/bin/cat"]) else {
+    let Some(cat) = locate("cat", &["/bin/cat", "/usr/bin/cat"]) else {
         let msg = "SKIP[the_kata_floor_is_active_in_the_kernel_live]: no `cat` binary — the \
                    floored child has to read its own /proc/self/status";
         assert!(
@@ -295,7 +308,7 @@ async fn the_kata_floor_is_active_in_the_kernel_live() {
     let argv = ["/proc/self/status"];
 
     // --- control FIRST: same argv, floor absent -----------------------------
-    let control = production_command(&kata_floor_only_prefix(cat, false), &argv)
+    let control = production_command(&kata_floor_only_prefix(&cat, false), &argv)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -327,7 +340,7 @@ async fn the_kata_floor_is_active_in_the_kernel_live() {
     }
 
     // --- floored: the SAME argv, `kata_floor_bpf: Some(kata_floor_bpf())` ---
-    let floored = production_command(&kata_floor_only_prefix(cat, true), &argv)
+    let floored = production_command(&kata_floor_only_prefix(&cat, true), &argv)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -381,7 +394,7 @@ async fn the_kata_floor_is_active_in_the_kernel_live() {
 #[kata_test_utils::kata_timeout]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_kata_floor_denies_a_floored_syscall_live() {
-    let Some(strace) = locate(&["/usr/bin/strace", "/bin/strace"]) else {
+    let Some(strace) = locate("strace", &["/usr/bin/strace", "/bin/strace"]) else {
         let msg = "SKIP[the_kata_floor_denies_a_floored_syscall_live]: `strace` not installed \
                    — the_kata_floor_is_active_in_the_kernel_live still proves the filter is \
                    LOADED; this test is what proves it DENIES";
@@ -396,10 +409,11 @@ async fn the_kata_floor_denies_a_floored_syscall_live() {
         eprintln!("{msg}");
         return;
     };
-    let argv = ["-f", "/bin/true"];
+    let true_bin = locate("true", &["/bin/true", "/usr/bin/true"]).unwrap_or_else(|| "true".into());
+    let argv = ["-f", true_bin.as_str()];
 
     // --- control: same argv, floor absent — must SUCCEED --------------------
-    let control = production_command(&kata_floor_only_prefix(strace, false), &argv)
+    let control = production_command(&kata_floor_only_prefix(&strace, false), &argv)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -425,7 +439,7 @@ async fn the_kata_floor_denies_a_floored_syscall_live() {
     }
 
     // --- floored: the SAME argv, the floor on -------------------------------
-    let floored = production_command(&kata_floor_only_prefix(strace, true), &argv)
+    let floored = production_command(&kata_floor_only_prefix(&strace, true), &argv)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()

@@ -467,6 +467,7 @@
           pkgs.git
           pkgs.gh
           pkgs.python3
+          pkgs.strace
           ruffPinned
           pkgs.cachix
         ];
