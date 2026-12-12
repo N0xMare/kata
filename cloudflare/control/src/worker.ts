@@ -17,6 +17,11 @@
 import {
   CONTROL_DO_SINGLETON_NAME,
   ControlDO as BaseControlDO,
+  EDGE_CF_OWNER_EMAIL_HEADER,
+  EDGE_CF_OWNER_SIG_HEADER,
+  EDGE_CF_OWNER_TS_HEADER,
+  parseCfAccessOwnerEmails,
+  signEdgeCfOwnerHeaders,
   type ControlDOEnv,
   type DurableObjectStateLike,
 } from "./control-do.ts";
@@ -167,7 +172,7 @@ export async function verifyCfAccessJwt(
   expectedAud: string,
   env: ControlWorkerEnv,
   options: EdgeAccessVerifierOptions = {},
-): Promise<{ ok: true; sub?: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; sub?: string; email?: string } | { ok: false; reason: string }> {
   const parts = token.trim().split(".");
   if (parts.length !== 3) {
     return { ok: false, reason: "malformed JWT structure" };
@@ -181,7 +186,7 @@ export async function verifyCfAccessJwt(
   }
 
   let header: { alg?: unknown; kid?: unknown };
-  let payload: { iss?: unknown; aud?: unknown; exp?: unknown; nbf?: unknown; sub?: unknown };
+  let payload: { iss?: unknown; aud?: unknown; exp?: unknown; nbf?: unknown; sub?: unknown; email?: unknown };
   try {
     header = JSON.parse(new TextDecoder().decode(headerBytes)) as typeof header;
     payload = JSON.parse(new TextDecoder().decode(payloadBytes)) as typeof payload;
@@ -264,23 +269,45 @@ export async function verifyCfAccessJwt(
     return { ok: false, reason: "JWT cryptographic verification error" };
   }
 
-  return { ok: true, sub: typeof payload.sub === "string" ? payload.sub : undefined };
+  return {
+    ok: true,
+    sub: typeof payload.sub === "string" ? payload.sub : undefined,
+    email:
+      typeof payload.email === "string" && payload.email.trim().length > 0
+        ? payload.email.trim().toLowerCase()
+        : undefined,
+  };
 }
 
-export async function verifyEdgeAccess(
+function extractCookieValue(cookieHeader: string | null, name: string): string {
+  if (!cookieHeader) return "";
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq).trim() === name) {
+      return trimmed.slice(eq + 1).trim();
+    }
+  }
+  return "";
+}
+
+async function verifyEdgeAccessWithIdentity(
   request: Request,
   env: ControlWorkerEnv,
   path: string,
   options: EdgeAccessVerifierOptions = {},
-): Promise<Response | null> {
-  if (request.method === "GET" && path === "/api/v1/health") return null;
+): Promise<{ denied: Response; cfEmail: null } | { denied: null; cfEmail: string | null }> {
+  if (request.method === "GET" && path === "/api/v1/health") return { denied: null, cfEmail: null };
   // GitHub webhooks authenticate via constant-time HMAC-SHA256 `X-Hub-Signature-256`
   // inside ControlDO and cannot carry Cloudflare Access headers.
-  if (request.method === "POST" && path === "/api/v1/webhooks/github") return null;
+  if (request.method === "POST" && path === "/api/v1/webhooks/github") {
+    return { denied: null, cfEmail: null };
+  }
 
   // Fail closed by default: only explicit REQUIRE_CF_ACCESS="false" opts out (tests only).
   if ((env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() === "false") {
-    return null;
+    return { denied: null, cfEmail: null };
   }
 
   const expectedId = (env.CF_ACCESS_SERVICE_CLIENT_ID ?? "").trim();
@@ -295,36 +322,41 @@ export async function verifyEdgeAccess(
   const hasJwtConfig = Boolean(teamDomain && expectedAud);
 
   if (partialServiceToken || partialJwtConfig || (!hasServiceToken && !hasJwtConfig)) {
-    return new Response(
-      JSON.stringify({
-        code: "cf_access_misconfigured",
-        message:
-          "Cloudflare Access edge verification is required but neither a complete service token pair " +
-          "(CF_ACCESS_SERVICE_CLIENT_ID + CF_ACCESS_SERVICE_CLIENT_SECRET) nor a complete JWT verifier " +
-          "(CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD) is configured",
-      }),
-      { status: 503, headers: { "content-type": "application/json" } },
-    );
+    return {
+      denied: new Response(
+        JSON.stringify({
+          code: "cf_access_misconfigured",
+          message:
+            "Cloudflare Access edge verification is required but neither a complete service token pair " +
+            "(CF_ACCESS_SERVICE_CLIENT_ID + CF_ACCESS_SERVICE_CLIENT_SECRET) nor a complete JWT verifier " +
+            "(CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD) is configured",
+        }),
+        { status: 503, headers: { "content-type": "application/json" } },
+      ),
+      cfEmail: null,
+    };
   }
 
-  // 1. Check cryptographic RS256 Cloudflare Access JWT first when configured.
-  //    Cloudflare Zero Trust strips `cf-access-client-secret` at the edge after
-  //    validating a service token and injects `cf-access-jwt-assertion` (often
-  //    leaving `cf-access-client-id` present), so the edge-signed JWT must take
-  //    precedence over raw service-token header comparison.
-  const jwt = request.headers.get("cf-access-jwt-assertion") ?? "";
-  if (hasJwtConfig && jwt.trim()) {
+  // 1. Check cryptographic RS256 Cloudflare Access JWT first when configured
+  //    (header `cf-access-jwt-assertion` or browser cookie `CF_Authorization`).
+  const jwt =
+    request.headers.get("cf-access-jwt-assertion")?.trim() ||
+    extractCookieValue(request.headers.get("cookie"), "CF_Authorization");
+  if (hasJwtConfig && jwt) {
     const verdict = await verifyCfAccessJwt(jwt, teamDomain!, expectedAud, env, options);
     if (verdict.ok) {
-      return null;
+      return { denied: null, cfEmail: verdict.email ?? null };
     }
-    return new Response(
-      JSON.stringify({
-        code: "cf_access_jwt_invalid",
-        message: `Cloudflare Access JWT rejected: ${verdict.reason}`,
-      }),
-      { status: 401, headers: { "content-type": "application/json" } },
-    );
+    return {
+      denied: new Response(
+        JSON.stringify({
+          code: "cf_access_jwt_invalid",
+          message: `Cloudflare Access JWT rejected: ${verdict.reason}`,
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+      cfEmail: null,
+    };
   }
 
   // 2. Check Service Token headers when configured and supplied directly.
@@ -332,24 +364,40 @@ export async function verifyEdgeAccess(
   const gotSecret = request.headers.get("cf-access-client-secret") ?? "";
   if (hasServiceToken && (gotId || gotSecret)) {
     if (constantTimeEqual(gotId, expectedId) && constantTimeEqual(gotSecret, expectedSecret)) {
-      return null;
+      return { denied: null, cfEmail: null };
     }
-    return new Response(
-      JSON.stringify({
-        code: "cf_access_denied",
-        message: "invalid Cloudflare Access service token",
-      }),
-      { status: 403, headers: { "content-type": "application/json" } },
-    );
+    return {
+      denied: new Response(
+        JSON.stringify({
+          code: "cf_access_denied",
+          message: "invalid Cloudflare Access service token",
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ),
+      cfEmail: null,
+    };
   }
 
-  return new Response(
-    JSON.stringify({
-      code: "cf_access_required",
-      message: "missing Cloudflare Access credentials",
-    }),
-    { status: 401, headers: { "content-type": "application/json" } },
-  );
+  return {
+    denied: new Response(
+      JSON.stringify({
+        code: "cf_access_required",
+        message: "missing Cloudflare Access credentials",
+      }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    ),
+    cfEmail: null,
+  };
+}
+
+export async function verifyEdgeAccess(
+  request: Request,
+  env: ControlWorkerEnv,
+  path: string,
+  options: EdgeAccessVerifierOptions = {},
+): Promise<Response | null> {
+  const res = await verifyEdgeAccessWithIdentity(request, env, path, options);
+  return res.denied;
 }
 
 async function computeStrongEtag(content: string): Promise<string> {
@@ -480,8 +528,8 @@ export function createControlWorkerFetchHandler(
       );
     }
 
-    const accessDenied = await verifyEdgeAccess(request, env, path, options);
-    if (accessDenied) return accessDenied;
+    const access = await verifyEdgeAccessWithIdentity(request, env, path, options);
+    if (access.denied) return access.denied;
 
     // Serve static Cockpit UI assets directly from Worker edge with ZERO DO wakeups.
     if (isUiRoute) {
@@ -517,8 +565,29 @@ export function createControlWorkerFetchHandler(
       );
     }
 
+    // Always strip any externally supplied internal edge-owner headers before forwarding to ControlDO.
+    const fwdHeaders = new Headers(request.headers);
+    fwdHeaders.delete(EDGE_CF_OWNER_EMAIL_HEADER);
+    fwdHeaders.delete(EDGE_CF_OWNER_TS_HEADER);
+    fwdHeaders.delete(EDGE_CF_OWNER_SIG_HEADER);
+    if (access.cfEmail && env.KATA_CF_ACCESS_OWNER_EMAILS && env.KATA_CONTROL_SIGNING_KEY_HEX) {
+      const owners = parseCfAccessOwnerEmails(env.KATA_CF_ACCESS_OWNER_EMAILS);
+      if (owners.includes(access.cfEmail)) {
+        const nowMs = options.nowSecFn ? options.nowSecFn() * 1000 : Date.now();
+        const signed = await signEdgeCfOwnerHeaders(
+          env.KATA_CONTROL_SIGNING_KEY_HEX,
+          access.cfEmail,
+          nowMs,
+        );
+        for (const [k, v] of Object.entries(signed)) {
+          fwdHeaders.set(k, v);
+        }
+      }
+    }
+    const forwardedRequest = new Request(request, { headers: fwdHeaders });
+
     const stub = resolveStub(env);
-    return stub.fetch(request);
+    return stub.fetch(forwardedRequest);
   };
 }
 

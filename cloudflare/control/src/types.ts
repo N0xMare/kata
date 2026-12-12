@@ -104,6 +104,8 @@ export interface ControlDOConfig {
   githubWebhookSecret?: string | null;
   /** Optional shared bearer token for `/content/v1/presign/*` and `/content/v1/index/*` (`kata-worker --content-plane-token`). */
   contentPlaneToken?: string | null;
+  /** Optional comma-separated lowercase emails authenticated via verified Cloudflare Access JWT as browser admins. */
+  cfAccessOwnerEmails?: string[];
   /** Optional default 64-hex `EnvironmentId` / `PlatformId` for canonical `Capsule` assembly. */
   defaultEnvironmentIdHex?: string | null;
   defaultPlatformIdHex?: string | null;
@@ -132,6 +134,7 @@ export interface ControlDOEnv {
   R2_SECRET_ACCESS_KEY?: string;
   KATA_GITHUB_WEBHOOK_SECRET?: string;
   KATA_CONTENT_PLANE_TOKEN?: string;
+  KATA_CF_ACCESS_OWNER_EMAILS?: string;
   DEFAULT_ENVIRONMENT_ID?: string;
   DEFAULT_PLATFORM_ID?: string;
   CONTROL_WASM_MODULE?: WebAssembly.Module;
@@ -165,6 +168,7 @@ export interface WsSessionMeta {
   principal?: string;
   scope?: string;
   executionId?: string | null;
+  edgeOwnerEmail?: string | null;
 }
 
 export interface R2RuntimeConfig {

@@ -67,6 +67,9 @@ import {
 import {
   BACKUP_EXPORT_TABLES,
   DISPATCH_RETRY_DELAY_MS,
+  EDGE_CF_OWNER_EMAIL_HEADER,
+  EDGE_CF_OWNER_SIG_HEADER,
+  EDGE_CF_OWNER_TS_HEADER,
   EFFECTS_RPC_MAX_AUTH_SKEW_MS,
   EFFECTS_RPC_PROTOCOL_VERSION,
   assertHex64,
@@ -87,6 +90,7 @@ import {
   makeId,
   mapStageStatusForGraph,
   normalizeSha256ObjectId,
+  parseCfAccessOwnerEmails,
   parseControlAgentsJson,
   parseCsvList,
   parseGatewayTunnelDataUrls,
@@ -94,14 +98,19 @@ import {
   parseJsonSafe,
   parsePinnedGatewayPubkeys,
   sha256HexBytes,
+  signEdgeCfOwnerHeaders,
   signEffectsRpcRequestEnvelope,
   validateGatewayId,
   validateGuidanceText,
+  verifyEdgeCfOwnerHeaders,
   verifyEffectsRpcResponseEnvelope,
   verifyGitHubHmacSha256,
 } from "./crypto-utils.ts";
 
 export {
+  EDGE_CF_OWNER_EMAIL_HEADER,
+  EDGE_CF_OWNER_SIG_HEADER,
+  EDGE_CF_OWNER_TS_HEADER,
   bytesToHex,
   buildSignedR2HeadRequest,
   casObjectKey,
@@ -116,11 +125,14 @@ export {
   encodeUlid,
   isHex64,
   isValidUlid,
+  parseCfAccessOwnerEmails,
   parseControlAgentsJson,
   parseGatewayTunnelDataUrls,
   parsePinnedGatewayPubkeys,
+  signEdgeCfOwnerHeaders,
   signEffectsRpcRequestEnvelope,
   validateGatewayId,
+  verifyEdgeCfOwnerHeaders,
   verifyEffectsRpcResponseEnvelope,
   type AlarmScheduler,
   type ControlAgentProfile,
@@ -194,6 +206,9 @@ export class ControlDOEngine {
         ? config.gatewayControlToken.trim()
         : null;
     const agents: Record<string, ControlAgentProfile> = { ...(config.agents ?? {}) };
+    const cfAccessOwnerEmails = (config.cfAccessOwnerEmails ?? [])
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.length > 0);
     if (
       config.leaseTtlMs !== undefined &&
       (!Number.isFinite(config.leaseTtlMs) || config.leaseTtlMs < 1)
@@ -218,6 +233,7 @@ export class ControlDOEngine {
       gatewayControlToken,
       gatewayTunnelDataUrls,
       agents,
+      cfAccessOwnerEmails,
     };
     this.alarmScheduler = alarmScheduler;
     this.wsHost = wsHost;
@@ -352,6 +368,7 @@ export class ControlDOEngine {
     nowMs: number,
     targetRepo: string | null = null,
     targetWorkflow: string | null = null,
+    edgeOwnerEmail: string | null = null,
   ):
     | {
         ok: true;
@@ -362,6 +379,20 @@ export class ControlDOEngine {
       }
     | { ok: false; response: Response } {
     const bearer = request.headers.get("authorization") ?? "";
+    const owners = this.config.cfAccessOwnerEmails ?? [];
+    if (
+      bearer.trim().length === 0 &&
+      edgeOwnerEmail &&
+      owners.includes(edgeOwnerEmail.trim().toLowerCase())
+    ) {
+      return {
+        ok: true,
+        principal: edgeOwnerEmail.trim().toLowerCase(),
+        scope: "admin",
+        normalizedRoute: path,
+        spendCapMicros: null,
+      };
+    }
     const resp = this.wasm<{
       kind: string;
       decision: "allow" | "deny";
@@ -518,8 +549,12 @@ export class ControlDOEngine {
   }
 
   /** Register a newly upgraded Hibernatable WebSocket for `GET /api/v1/events/ws`. */
-  acceptEventsWebSocket(ws: WebSocketLike): void {
-    const meta: WsSessionMeta = { kind: "events", authenticated: false };
+  acceptEventsWebSocket(ws: WebSocketLike, edgeOwnerEmail: string | null = null): void {
+    const meta: WsSessionMeta = {
+      kind: "events",
+      authenticated: false,
+      ...(edgeOwnerEmail ? { edgeOwnerEmail: edgeOwnerEmail.trim().toLowerCase() } : {}),
+    };
     this.setMeta(ws, meta);
     if (this.wsHost) {
       this.wsHost.acceptWebSocket(ws, ["kind:events"]);
@@ -572,21 +607,38 @@ export class ControlDOEngine {
         this.fallbackSockets.delete(ws);
         return;
       }
-      const resp = this.wasm<{
+      const owners = this.config.cfAccessOwnerEmails ?? [];
+      let resp: {
         decision: "allow" | "deny";
         principal?: string;
         scope?: string;
         status_code?: number;
         code?: string;
         reason?: string;
-      }>({
-        op: "authorize_request",
-        verifying_key_hex: this.config.apiVerifyingKeyHex,
-        bearer_token: frame.token,
-        method: "GET",
-        path: "/api/v1/events/ws",
-        now_ms: nowMs,
-      });
+      };
+      if (
+        frame.token.trim().length === 0 &&
+        meta.edgeOwnerEmail &&
+        owners.includes(meta.edgeOwnerEmail)
+      ) {
+        resp = { decision: "allow", principal: meta.edgeOwnerEmail, scope: "admin" };
+      } else {
+        resp = this.wasm<{
+          decision: "allow" | "deny";
+          principal?: string;
+          scope?: string;
+          status_code?: number;
+          code?: string;
+          reason?: string;
+        }>({
+          op: "authorize_request",
+          verifying_key_hex: this.config.apiVerifyingKeyHex,
+          bearer_token: frame.token,
+          method: "GET",
+          path: "/api/v1/events/ws",
+          now_ms: nowMs,
+        });
+      }
       if (resp.decision !== "allow") {
         const closeCode = resp.status_code === 403 ? 4003 : 4001;
         ws.send(
@@ -5088,9 +5140,16 @@ export class ControlDOEngine {
       return this.handleGitHubWebhook(request, nowMs);
     }
 
+    const edgeOwnerEmail = await verifyEdgeCfOwnerHeaders(
+      request,
+      this.config.controlSigningKeyHex,
+      this.config.cfAccessOwnerEmails ?? [],
+      nowMs,
+    );
+
     // ── Content Plane HTTP routes (`/content/v1/*` and `/objects/*`) ──
     if (path.startsWith("/content/v1/") || path.startsWith("/objects/")) {
-      return this.handleContentPlaneRequest(request, path, nowMs);
+      return this.handleContentPlaneRequest(request, path, nowMs, edgeOwnerEmail);
     }
 
     // ── GET /api/v1/events/ws non-upgraded guard (never accept bearer tokens in query params) ──
@@ -5148,6 +5207,7 @@ export class ControlDOEngine {
       nowMs,
       parsedBody && typeof parsedBody.repo === "string" ? parsedBody.repo : null,
       targetWorkflow,
+      edgeOwnerEmail,
     );
     if (!auth.ok) return auth.response;
 
@@ -6513,6 +6573,7 @@ export class ControlDOEngine {
     request: Request,
     path: string,
     nowMs: number,
+    edgeOwnerEmail: string | null = null,
   ): Promise<Response> {
     // Refuse inline blob/object proxy paths fail-closed: ControlDO NEVER buffers blob bytes in RAM.
     if (
@@ -6550,6 +6611,9 @@ export class ControlDOEngine {
         request,
         isMutating ? "/api/v1/executions/content/external-inputs" : "/api/v1/version",
         nowMs,
+        null,
+        null,
+        edgeOwnerEmail,
       );
       if (!auth.ok) return auth.response;
     }
@@ -7671,6 +7735,7 @@ export class ControlDO {
         r2SecretAccessKey: env.R2_SECRET_ACCESS_KEY || null,
         githubWebhookSecret: env.KATA_GITHUB_WEBHOOK_SECRET || null,
         contentPlaneToken: env.KATA_CONTENT_PLANE_TOKEN || null,
+        cfAccessOwnerEmails: parseCfAccessOwnerEmails(env.KATA_CF_ACCESS_OWNER_EMAILS),
         defaultEnvironmentIdHex: env.DEFAULT_ENVIRONMENT_ID || null,
         defaultPlatformIdHex: env.DEFAULT_PLATFORM_ID || null,
       },
@@ -7715,7 +7780,13 @@ export class ControlDO {
       const client = pair[0];
       const server = pair[1];
       if (url.pathname === "/api/v1/events/ws") {
-        this.engine.acceptEventsWebSocket(server);
+        const edgeOwnerEmail = await verifyEdgeCfOwnerHeaders(
+          request,
+          this.engine.config.controlSigningKeyHex,
+          this.engine.config.cfAccessOwnerEmails ?? [],
+          Date.now(),
+        );
+        this.engine.acceptEventsWebSocket(server, edgeOwnerEmail);
       } else {
         const kind =
           url.pathname === "/internal/node-ws"

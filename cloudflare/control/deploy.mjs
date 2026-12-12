@@ -651,6 +651,7 @@ for (const optPlain of [
   "DEFAULT_PLATFORM_ID",
   "KATA_GATEWAY_TUNNEL_DATA_URLS",
   "KATA_AGENTS_JSON",
+  "KATA_CF_ACCESS_OWNER_EMAILS",
 ]) {
   if (env[optPlain]) {
     bindings.push({ type: "plain_text", name: optPlain, text: env[optPlain].trim() });

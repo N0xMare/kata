@@ -5511,3 +5511,142 @@ test("ControlDO live gateway tunnel slice grant + pre-settlement revoke adopts m
   assert.equal(kvmDispatches[0].capsule?.isolation, "micro_vm");
   assert.equal(nodeWs.sent.length, ociSentBeforeKvm, "OCI worker still must not receive microvm dispatch");
 });
+
+test("Cloudflare Access owner-email bridge authenticates browser HTTP + events WS without bearer token and refuses spoofing or privilege escalation", async () => {
+  const wasmMod = loadSharedWasm();
+  const { adapter: sql } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const controlKp = ed25519KeypairFromSeedByte(0x91);
+  const apiKp = ed25519KeypairFromSeedByte(0x92);
+  const nowSec = 1_770_000_000;
+  const nowMs = nowSec * 1000;
+
+  const rsaKp = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const pubJwk = (await crypto.subtle.exportKey("jwk", rsaKp.publicKey)) as JsonWebKey & { kid?: string; alg?: string };
+  pubJwk.kid = "owner-kid-1";
+  pubJwk.alg = "RS256";
+  const jwksJson = JSON.stringify({ keys: [pubJwk] });
+  const signAccessJwt = async (payload: Record<string, unknown>) => {
+    const hdr = Buffer.from(JSON.stringify({ alg: "RS256", kid: "owner-kid-1", typ: "JWT" })).toString("base64url");
+    const pay = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const sig = Buffer.from(
+      await crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsaKp.privateKey, new TextEncoder().encode(`${hdr}.${pay}`)),
+    ).toString("base64url");
+    return `${hdr}.${pay}.${sig}`;
+  };
+
+  const engine = new ControlDOEngine(
+    sql,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.3",
+      cfAccessOwnerEmails: ["cjmace@proton.me"],
+      nowFn: () => nowMs,
+    },
+    null,
+    wsHarness.host,
+  );
+  const stub = {
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      return engine.handleHttpRequest(req);
+    },
+  };
+  const handler = createControlWorkerFetchHandler(() => stub, { nowSecFn: () => nowSec });
+  const env: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+    KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+    REQUIRE_CF_ACCESS: "true",
+    CF_ACCESS_TEAM_DOMAIN: "kata-team.cloudflareaccess.com",
+    CF_ACCESS_AUD: "aud-owner-test",
+    CF_ACCESS_JWKS_JSON: jwksJson,
+    CF_ACCESS_SERVICE_CLIENT_ID: "svc-id",
+    CF_ACCESS_SERVICE_CLIENT_SECRET: "svc-secret",
+    KATA_CF_ACCESS_OWNER_EMAILS: "cjmace@proton.me",
+  };
+
+  // 1. Valid owner CF_Authorization cookie authenticates GET /api/v1/audit as admin with ZERO bearer token!
+  const ownerJwt = await signAccessJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["aud-owner-test"],
+    sub: "owner-sub",
+    email: "cjmace@proton.me",
+    nbf: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  const cookieResp = await handler(
+    new Request("https://ctrl.example.test/api/v1/audit", {
+      headers: { cookie: `foo=bar; CF_Authorization=${ownerJwt}` },
+    }),
+    env,
+  );
+  assert.equal(cookieResp.status, 200, "owner CF_Authorization cookie must grant admin access without bearer token");
+
+  // 2. Non-owner Access JWT passes edge Access but is REFUSED 401 by ControlDO without bearer token!
+  const otherJwt = await signAccessJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["aud-owner-test"],
+    sub: "other-sub",
+    email: "stranger@example.com",
+    nbf: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  const otherResp = await handler(
+    new Request("https://ctrl.example.test/api/v1/audit", {
+      headers: { "cf-access-jwt-assertion": otherJwt },
+    }),
+    env,
+  );
+  assert.equal(otherResp.status, 401, "non-owner email must NOT authenticate without bearer token");
+
+  // 3. Spoofed internal headers with Service Auth (no owner JWT) MUST be stripped by Worker and refused 401!
+  const spoofResp = await handler(
+    new Request("https://ctrl.example.test/api/v1/audit", {
+      headers: {
+        "cf-access-client-id": "svc-id",
+        "cf-access-client-secret": "svc-secret",
+        "x-kata-edge-cf-owner-email": "cjmace@proton.me",
+        "x-kata-edge-cf-owner-ts": String(nowMs),
+        "x-kata-edge-cf-owner-sig": "00".repeat(32),
+      },
+    }),
+    env,
+  );
+  assert.equal(spoofResp.status, 401, "spoofed edge owner headers must be stripped and refused");
+
+  // 4. Explicit Viewer bearer token sent alongside owner CF Access JWT is NOT escalated (still 403 on /audit)!
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer-check",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+  const noEscalationResp = await handler(
+    new Request("https://ctrl.example.test/api/v1/audit", {
+      headers: {
+        "cf-access-jwt-assertion": ownerJwt,
+        authorization: `Bearer ${viewerTok}`,
+      },
+    }),
+    env,
+  );
+  assert.equal(noEscalationResp.status, 403, "explicit viewer bearer token must never be escalated by owner JWT");
+
+  // 5. Hibernatable /api/v1/events/ws accepts empty token when edgeOwnerEmail is verified!
+  const evWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(evWs, "cjmace@proton.me");
+  await engine.handleWebSocketMessage(
+    evWs,
+    JSON.stringify({ type: "auth", token: "", execution_id: null, since: null }),
+  );
+  assert.equal(JSON.parse(evWs.sent[0]).type, "auth_ok");
+  assert.equal(JSON.parse(evWs.sent[0]).principal, "cjmace@proton.me");
+  assert.equal(JSON.parse(evWs.sent[0]).scope, "admin");
+});

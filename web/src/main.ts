@@ -2158,10 +2158,33 @@ function renderAll(): void {
 shell = mountShell();
 renderAll();
 window.addEventListener("keydown", handleKeydown);
-// Only auto-connect on load when `?api=` is absent and a valid http(s) URL was
-// previously saved in localStorage (see `resolveInitialConnection`).
+// Auto-connect when a valid URL was saved in localStorage; otherwise, on same-origin
+// http(s) deployments (such as Cloudflare Access-protected ControlDO) silently probe
+// `/api/v1/system/status` with browser cookies so Cloudflare Access login enters
+// directly without prompting for a second bearer token.
 if (initialConn.autoConnect) {
   reconnect();
+} else if (
+  !new URLSearchParams(window.location.search).has("api") &&
+  (window.location.protocol === "https:" || window.location.protocol === "http:") &&
+  window.location.origin
+) {
+  void fetch(`${window.location.origin}/api/v1/system/status`, {
+    method: "GET",
+    credentials: "same-origin",
+  })
+    .then((resp) => {
+      if (resp.ok) {
+        model.apiUrl = window.location.origin;
+        model.token = "";
+        reconnect();
+      } else {
+        openConnectModal(null);
+      }
+    })
+    .catch(() => {
+      openConnectModal(null);
+    });
 } else {
   openConnectModal(null);
 }

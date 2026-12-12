@@ -225,6 +225,90 @@ export function parseCsvList(raw: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
+export const EDGE_CF_OWNER_EMAIL_HEADER = "x-kata-edge-cf-owner-email";
+export const EDGE_CF_OWNER_TS_HEADER = "x-kata-edge-cf-owner-ts";
+export const EDGE_CF_OWNER_SIG_HEADER = "x-kata-edge-cf-owner-sig";
+const EDGE_CF_OWNER_DOMAIN = "kata.cf.owner.v1\0";
+const EDGE_CF_OWNER_MAX_SKEW_MS = 30_000;
+
+/** Parse comma-separated lowercase owner email addresses for Cloudflare Access browser auth. */
+export function parseCfAccessOwnerEmails(raw: string | undefined): string[] {
+  if (!raw || raw.trim().length === 0) return [];
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const email = part.trim().toLowerCase();
+    if (!email) continue;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error(`Invalid KATA_CF_ACCESS_OWNER_EMAILS entry: ${JSON.stringify(email)}`);
+    }
+    if (!out.includes(email)) out.push(email);
+  }
+  return out;
+}
+
+/** Sign edge-verified Cloudflare Access owner identity forwarded from Worker to ControlDO. */
+export async function signEdgeCfOwnerHeaders(
+  signingKeyHex: string,
+  email: string,
+  nowMs: number,
+): Promise<Record<string, string>> {
+  const normEmail = email.trim().toLowerCase();
+  const ts = String(Math.floor(nowMs));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    hexToBytes(signingKeyHex) as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`${EDGE_CF_OWNER_DOMAIN}${normEmail}\0${ts}`),
+  );
+  return {
+    [EDGE_CF_OWNER_EMAIL_HEADER]: normEmail,
+    [EDGE_CF_OWNER_TS_HEADER]: ts,
+    [EDGE_CF_OWNER_SIG_HEADER]: bytesToHex(new Uint8Array(sig)),
+  };
+}
+
+/** Verify Worker-signed Cloudflare Access owner headers inside ControlDO (fail-closed). */
+export async function verifyEdgeCfOwnerHeaders(
+  request: Request,
+  signingKeyHex: string,
+  allowedEmails: string[],
+  nowMs: number,
+): Promise<string | null> {
+  if (allowedEmails.length === 0) return null;
+  const email = (request.headers.get(EDGE_CF_OWNER_EMAIL_HEADER) ?? "").trim().toLowerCase();
+  const tsRaw = (request.headers.get(EDGE_CF_OWNER_TS_HEADER) ?? "").trim();
+  const sigHex = (request.headers.get(EDGE_CF_OWNER_SIG_HEADER) ?? "").trim().toLowerCase();
+  if (!email || !tsRaw || !isHex64(sigHex)) return null;
+  if (!allowedEmails.includes(email)) return null;
+  const tsNum = Number(tsRaw);
+  if (!Number.isSafeInteger(tsNum) || Math.abs(nowMs - tsNum) > EDGE_CF_OWNER_MAX_SKEW_MS) {
+    return null;
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    hexToBytes(signingKeyHex) as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const expectedSig = bytesToHex(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        "HMAC",
+        key,
+        new TextEncoder().encode(`${EDGE_CF_OWNER_DOMAIN}${email}\0${tsRaw}`),
+      ),
+    ),
+  );
+  return constantTimeEqualStrings(sigHex, expectedSig) ? email : null;
+}
+
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
