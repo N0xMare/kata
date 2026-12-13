@@ -1638,17 +1638,26 @@ fn run_context_cmd(
             name,
             api_url,
             token_file,
+            cf_access_client_id_file,
+            cf_access_client_secret_file,
             default,
         } => {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 bail!("context name must be non-empty");
             }
+            if cf_access_client_id_file.is_some() != cf_access_client_secret_file.is_some() {
+                bail!(
+                    "--cf-access-client-id-file and --cf-access-client-secret-file must both be set together"
+                );
+            }
             cfg.contexts.insert(
                 trimmed.to_owned(),
                 ContextEntry {
                     api_url: api_url.trim().trim_end_matches('/').to_owned(),
                     token_file,
+                    cf_access_client_id_file,
+                    cf_access_client_secret_file,
                 },
             );
             if default || cfg.default_context.is_none() {
@@ -1717,15 +1726,17 @@ fn run_context_cmd(
                         "context": resolved.context_name,
                         "api_url": resolved.api_url,
                         "authenticated": resolved.bearer_token.is_some(),
+                        "cf_access": resolved.cf_access.is_some(),
                         "config_path": path.display().to_string(),
                     }))?
                 ),
                 OutputFormat::Human => {
                     println!(
-                        "context={} api_url={} authenticated={}",
+                        "context={} api_url={} authenticated={} cf_access={}",
                         resolved.context_name.as_deref().unwrap_or("<none>"),
                         resolved.api_url,
-                        resolved.bearer_token.is_some()
+                        resolved.bearer_token.is_some(),
+                        resolved.cf_access.is_some(),
                     );
                 }
             }

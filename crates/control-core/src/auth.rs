@@ -160,6 +160,7 @@ pub fn normalize_api_route(raw_path: &str) -> String {
         ["api", "v1", "memory", _] => "/api/v1/memory/:id".to_owned(),
         ["api", "v1", "deployment", "facts"] => "/api/v1/deployment/facts".to_owned(),
         ["api", "v1", "admin", "backup"] => "/api/v1/admin/backup".to_owned(),
+        ["api", "v1", "ops", op] if !op.is_empty() => format!("/api/v1/ops/{op}"),
         _ => trimmed.to_owned(),
     }
 }
@@ -204,6 +205,16 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/memory/:id"
             | "/api/v1/deployment/facts"
             | "/api/v1/triggers",
+        )
+        | (
+            "POST",
+            "/api/v1/ops/check"
+            | "/api/v1/ops/observe"
+            | "/api/v1/ops/list"
+            | "/api/v1/ops/wait"
+            | "/api/v1/ops/stage_output"
+            | "/api/v1/ops/candidate_diff"
+            | "/api/v1/ops/cluster_status",
         ) => ApiScope::Viewer,
 
         (
@@ -214,7 +225,11 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/executions/:id/resume"
             | "/api/v1/executions/:id/external-inputs"
             | "/api/v1/agents/run"
-            | "/api/v1/memory",
+            | "/api/v1/memory"
+            | "/api/v1/ops/run"
+            | "/api/v1/ops/pause"
+            | "/api/v1/ops/resume"
+            | "/api/v1/ops/cancel",
         ) => ApiScope::Submitter,
 
         (
@@ -225,7 +240,12 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/executions/:id/promote"
             | "/api/v1/executions/:id/park"
             | "/api/v1/executions/:id/human-request-answer"
-            | "/api/v1/approvals/:gate_id/approve",
+            | "/api/v1/approvals/:gate_id/approve"
+            | "/api/v1/ops/approve"
+            | "/api/v1/ops/reject"
+            | "/api/v1/ops/promote"
+            | "/api/v1/ops/discharge_stop"
+            | "/api/v1/ops/forge_reconcile",
         ) => ApiScope::Operator,
 
         // Audit log reads, node admission/revocation, trigger mutations, admin
@@ -739,6 +759,36 @@ mod tests {
                 "POST",
                 "/api/v1/admin/backup",
                 "/api/v1/admin/backup",
+                ApiScope::Admin,
+            ),
+            (
+                "POST",
+                "/api/v1/ops/cluster_status",
+                "/api/v1/ops/cluster_status",
+                ApiScope::Viewer,
+            ),
+            (
+                "POST",
+                "/api/v1/ops/observe",
+                "/api/v1/ops/observe",
+                ApiScope::Viewer,
+            ),
+            (
+                "POST",
+                "/api/v1/ops/run",
+                "/api/v1/ops/run",
+                ApiScope::Submitter,
+            ),
+            (
+                "POST",
+                "/api/v1/ops/approve",
+                "/api/v1/ops/approve",
+                ApiScope::Operator,
+            ),
+            (
+                "POST",
+                "/api/v1/ops/unknown_op",
+                "/api/v1/ops/unknown_op",
                 ApiScope::Admin,
             ),
         ];

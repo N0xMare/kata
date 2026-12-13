@@ -9,10 +9,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use kata_client::KataClient;
+use kata_client::{CfAccessServiceToken, KataClient};
 use serde::{Deserialize, Serialize};
 
 const KATA_API_TOKEN_ENV: &str = "KATA_API_TOKEN";
+const KATA_CF_ACCESS_CLIENT_ID_FILE_ENV: &str = "KATA_CF_ACCESS_CLIENT_ID_FILE";
+const KATA_CF_ACCESS_CLIENT_SECRET_FILE_ENV: &str = "KATA_CF_ACCESS_CLIENT_SECRET_FILE";
 
 /// Override path for the client context config file (handy in tests and CI).
 pub const KATA_CLIENT_CONFIG_ENV: &str = "KATA_CLIENT_CONFIG";
@@ -27,6 +29,12 @@ pub struct ContextEntry {
     /// Optional path to a file containing the API bearer token (trimmed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// Optional path to a file containing `CF-Access-Client-Id` (trimmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_access_client_id_file: Option<PathBuf>,
+    /// Optional path to a file containing `CF-Access-Client-Secret` (trimmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_access_client_secret_file: Option<PathBuf>,
 }
 
 /// On-disk client configuration (`~/.config/kata/config.toml`).
@@ -45,16 +53,18 @@ pub struct ClientConfig {
 pub struct ResolvedEndpoint {
     pub api_url: String,
     pub bearer_token: Option<String>,
+    pub cf_access: Option<CfAccessServiceToken>,
     pub context_name: Option<String>,
 }
 
 impl ResolvedEndpoint {
     /// Construct an authenticated (or anonymous) [`KataClient`] for this target.
     pub fn to_client(&self) -> Result<KataClient> {
-        let client = match self.bearer_token.as_deref() {
-            Some(token) => KataClient::with_bearer_token(&self.api_url, token)?,
-            None => KataClient::new(&self.api_url)?,
-        };
+        let client = KataClient::with_auth(
+            &self.api_url,
+            self.bearer_token.as_deref(),
+            self.cf_access.as_ref(),
+        )?;
         Ok(client)
     }
 }
@@ -133,16 +143,20 @@ impl ClientConfig {
         cli_context: Option<&str>,
         env_api_url: Option<&str>,
         env_token: Option<&str>,
+        env_cf_id_file: Option<&Path>,
+        env_cf_secret_file: Option<&Path>,
     ) -> Result<ResolvedEndpoint> {
         let env_token = env_token
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
+        let env_cf_access = read_optional_cf_access(env_cf_id_file, env_cf_secret_file)?;
 
         if let Some(url) = cli_api_url.map(str::trim).filter(|u| !u.is_empty()) {
             return Ok(ResolvedEndpoint {
                 api_url: url.trim_end_matches('/').to_owned(),
                 bearer_token: env_token,
+                cf_access: env_cf_access,
                 context_name: None,
             });
         }
@@ -157,9 +171,17 @@ impl ClientConfig {
                 Some(t) => Some(t),
                 None => read_optional_token(entry.token_file.as_deref())?,
             };
+            let cf_access = match env_cf_access {
+                Some(cf) => Some(cf),
+                None => read_optional_cf_access(
+                    entry.cf_access_client_id_file.as_deref(),
+                    entry.cf_access_client_secret_file.as_deref(),
+                )?,
+            };
             return Ok(ResolvedEndpoint {
                 api_url: entry.api_url.trim_end_matches('/').to_owned(),
                 bearer_token: token,
+                cf_access,
                 context_name: Some(name.to_owned()),
             });
         }
@@ -168,6 +190,7 @@ impl ClientConfig {
             return Ok(ResolvedEndpoint {
                 api_url: url.trim_end_matches('/').to_owned(),
                 bearer_token: env_token,
+                cf_access: env_cf_access,
                 context_name: None,
             });
         }
@@ -179,9 +202,17 @@ impl ClientConfig {
                 Some(t) => Some(t),
                 None => read_optional_token(entry.token_file.as_deref())?,
             };
+            let cf_access = match env_cf_access {
+                Some(cf) => Some(cf),
+                None => read_optional_cf_access(
+                    entry.cf_access_client_id_file.as_deref(),
+                    entry.cf_access_client_secret_file.as_deref(),
+                )?,
+            };
             return Ok(ResolvedEndpoint {
                 api_url: entry.api_url.trim_end_matches('/').to_owned(),
                 bearer_token: token,
+                cf_access,
                 context_name: Some(default_name.to_owned()),
             });
         }
@@ -189,6 +220,7 @@ impl ClientConfig {
         Ok(ResolvedEndpoint {
             api_url: DEFAULT_API_URL.to_owned(),
             bearer_token: env_token,
+            cf_access: env_cf_access,
             context_name: None,
         })
     }
@@ -207,6 +239,54 @@ fn read_optional_token(path: Option<&Path>) -> Result<Option<String>> {
     Ok(Some(trimmed.to_owned()))
 }
 
+fn read_optional_cf_access(
+    id_file: Option<&Path>,
+    secret_file: Option<&Path>,
+) -> Result<Option<CfAccessServiceToken>> {
+    match (id_file, secret_file) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => bail!(
+            "Cloudflare Access service auth requires BOTH cf_access_client_id_file and cf_access_client_secret_file"
+        ),
+        (Some(id_path), Some(secret_path)) => {
+            let client_id = std::fs::read_to_string(id_path)
+                .with_context(|| format!("read cf_access_client_id_file {}", id_path.display()))?
+                .trim()
+                .to_owned();
+            let client_secret = std::fs::read_to_string(secret_path)
+                .with_context(|| {
+                    format!(
+                        "read cf_access_client_secret_file {}",
+                        secret_path.display()
+                    )
+                })?
+                .trim()
+                .to_owned();
+            if client_id.is_empty() {
+                bail!("cf_access_client_id_file {} is empty", id_path.display());
+            }
+            if client_secret.is_empty() {
+                bail!(
+                    "cf_access_client_secret_file {} is empty",
+                    secret_path.display()
+                );
+            }
+            Ok(Some(CfAccessServiceToken {
+                client_id,
+                client_secret,
+            }))
+        }
+    }
+}
+
+fn optional_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Convenience helper reading config + environment to build a ready [`ResolvedEndpoint`].
 pub fn resolve_current_endpoint(
     cli_api_url: Option<&str>,
@@ -216,11 +296,15 @@ pub fn resolve_current_endpoint(
     let cfg = ClientConfig::load_from(&path)?;
     let env_url = std::env::var("KATA_API_URL").ok();
     let env_token = std::env::var(KATA_API_TOKEN_ENV).ok();
+    let env_cf_id = optional_env_path(KATA_CF_ACCESS_CLIENT_ID_FILE_ENV);
+    let env_cf_secret = optional_env_path(KATA_CF_ACCESS_CLIENT_SECRET_FILE_ENV);
     cfg.resolve(
         cli_api_url,
         cli_context,
         env_url.as_deref(),
         env_token.as_deref(),
+        env_cf_id.as_deref(),
+        env_cf_secret.as_deref(),
     )
 }
 
@@ -235,12 +319,19 @@ mod tests {
         let token_path = dir.path().join("prod.token");
         std::fs::write(&token_path, "secret-token-123\n").unwrap();
 
+        let cf_id_path = dir.path().join("cf.id");
+        let cf_secret_path = dir.path().join("cf.secret");
+        std::fs::write(&cf_id_path, "cf-client-id-abc\n").unwrap();
+        std::fs::write(&cf_secret_path, "cf-client-secret-xyz\n").unwrap();
+
         let mut cfg = ClientConfig::default();
         cfg.contexts.insert(
             "prod".to_owned(),
             ContextEntry {
                 api_url: "http://100.114.225.41:8080/".to_owned(),
                 token_file: Some(token_path),
+                cf_access_client_id_file: Some(cf_id_path.clone()),
+                cf_access_client_secret_file: Some(cf_secret_path),
             },
         );
         cfg.default_context = Some("prod".to_owned());
@@ -249,11 +340,35 @@ mod tests {
         let loaded = ClientConfig::load_from(&cfg_path).unwrap();
         assert_eq!(loaded, cfg);
 
-        // Default context resolves URL + token_file cleanly.
-        let r_default = loaded.resolve(None, None, None, None).unwrap();
+        // Default context resolves URL + token_file + CF Access pair cleanly.
+        let r_default = loaded.resolve(None, None, None, None, None, None).unwrap();
         assert_eq!(r_default.api_url, "http://100.114.225.41:8080");
         assert_eq!(r_default.bearer_token.as_deref(), Some("secret-token-123"));
+        assert_eq!(
+            r_default.cf_access,
+            Some(CfAccessServiceToken {
+                client_id: "cf-client-id-abc".to_owned(),
+                client_secret: "cf-client-secret-xyz".to_owned(),
+            })
+        );
         assert_eq!(r_default.context_name.as_deref(), Some("prod"));
+
+        // Half-configured CF Access (ID without secret) fails closed.
+        let mut half_cfg = ClientConfig::default();
+        half_cfg.contexts.insert(
+            "broken".to_owned(),
+            ContextEntry {
+                api_url: "https://ctrl.example.test".to_owned(),
+                token_file: None,
+                cf_access_client_id_file: Some(cf_id_path),
+                cf_access_client_secret_file: None,
+            },
+        );
+        assert!(
+            half_cfg
+                .resolve(None, Some("broken"), None, None, None, None)
+                .is_err()
+        );
 
         // Explicit --api-url beats default context and KATA_API_URL.
         let r_flag = loaded
@@ -262,6 +377,8 @@ mod tests {
                 None,
                 Some("http://env:1111"),
                 Some("env-tok"),
+                None,
+                None,
             )
             .unwrap();
         assert_eq!(r_flag.api_url, "http://127.0.0.1:9000");
@@ -269,6 +386,10 @@ mod tests {
         assert_eq!(r_flag.context_name, None);
 
         // Unknown explicit context fails clearly.
-        assert!(loaded.resolve(None, Some("missing"), None, None).is_err());
+        assert!(
+            loaded
+                .resolve(None, Some("missing"), None, None, None, None)
+                .is_err()
+        );
     }
 }

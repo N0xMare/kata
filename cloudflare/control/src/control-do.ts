@@ -5223,6 +5223,655 @@ export class ControlDOEngine {
     };
   }
 
+  private buildObserveProjection(
+    execId: string,
+    compact: boolean,
+    nowMs: number,
+  ): Record<string, unknown> | null {
+    const graph = this.buildExecutionGraph(execId, nowMs);
+    if (!graph) return null;
+    const row = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId)[0];
+    if (!row) return null;
+    const status = String(graph.status ?? row.status ?? "pending");
+    const terminal = status === "completed" || status === "failed" || status === "cancelled";
+    const paused = Boolean(graph.paused);
+    const nodes = Array.isArray(graph.nodes)
+      ? (graph.nodes as Array<Record<string, unknown>>)
+      : [];
+    const pendingApprovals = Array.isArray(graph.pending_approvals)
+      ? (graph.pending_approvals as Array<Record<string, unknown>>).map((a) =>
+          String(a.stage_name ?? ""),
+        )
+      : [];
+    const snapshot = row.stepper_snapshot_json
+      ? parseJsonSafe<Record<string, unknown>>(row.stepper_snapshot_json, {})
+      : null;
+    const snapStages = isPlainObject(snapshot?.stages) ? snapshot!.stages : {};
+
+    const sortedNodes = [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const stages: Array<Record<string, unknown>> = [];
+    const completedStages: string[] = [];
+    const stageOutputs: Record<string, unknown> = {};
+    let currentStage: string | null = null;
+    let lastStage: string | null = null;
+    let lastIter: number | null = null;
+
+    for (const n of sortedNodes) {
+      const id = String(n.id ?? "");
+      const st = String(n.state ?? "pending");
+      const iter = Number(n.iterations ?? 0);
+      const rt = isPlainObject(snapStages[id]) ? (snapStages[id] as Record<string, unknown>) : null;
+      const outObj = isPlainObject(rt?.output) ? (rt!.output as Record<string, unknown>) : null;
+      const exitCode = typeof outObj?.exit_code === "number" ? outObj.exit_code : undefined;
+
+      let tokenUsage: Record<string, unknown> | undefined;
+      const outAgent = isPlainObject(outObj?.agent)
+        ? (outObj!.agent as Record<string, unknown>)
+        : null;
+      const usage = isPlainObject(outAgent?.usage)
+        ? (outAgent!.usage as Record<string, unknown>)
+        : null;
+      if (usage) {
+        const costObj = isPlainObject(usage.cost) ? (usage.cost as Record<string, unknown>) : null;
+        tokenUsage = {
+          input: Number(usage.input ?? 0),
+          output: Number(usage.output ?? 0),
+          cache_read: Number(usage.cache_read ?? 0),
+          cache_write: Number(usage.cache_write ?? 0),
+          ...(typeof costObj?.quality === "string" ? { cost_quality: costObj.quality } : {}),
+        };
+      }
+
+      stages.push({
+        id,
+        status: st,
+        iteration: iter > 0 ? iter - 1 : 0,
+        ...(typeof n.duration_ms === "number" ? { elapsed_ms: n.duration_ms } : {}),
+        ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
+        ...(tokenUsage ? { token_usage: tokenUsage } : {}),
+      });
+
+      if (st === "running" || st === "awaiting_approval") {
+        currentStage = id;
+        lastStage = id;
+        lastIter = iter > 0 ? iter - 1 : 0;
+      } else if (st === "completed" || st === "failed") {
+        lastStage = id;
+        lastIter = iter > 0 ? iter - 1 : 0;
+      }
+      if (rt?.output !== undefined && rt.output !== null) {
+        completedStages.push(id);
+        if (!compact && status === "completed") {
+          stageOutputs[id] = rt.output;
+        }
+      }
+    }
+
+    const cursorSig = [
+      status,
+      paused ? "1" : "0",
+      pendingApprovals.join(","),
+      ...stages.map((s) => `${String(s.id)}:${String(s.status)}:${String(s.iteration)}`),
+    ].join("|");
+
+    return {
+      execution_id: execId,
+      workflow_name: String(row.workflow_name),
+      status,
+      terminal,
+      ...(paused ? { paused: true } : {}),
+      ...(graph.pause_reason ? { pause_reason: String(graph.pause_reason) } : {}),
+      ...(!terminal && currentStage ? { current_stage: currentStage } : {}),
+      ...(lastStage ? { last_stage: lastStage } : {}),
+      ...(row.error !== null ? { failure_reason: String(row.error) } : {}),
+      ...(completedStages.length > 0 ? { completed_stages: completedStages } : {}),
+      ...(Object.keys(stageOutputs).length > 0 ? { stage_outputs: stageOutputs } : {}),
+      ...(pendingApprovals.length > 0 ? { pending_approvals: pendingApprovals } : {}),
+      ...(Number(graph.running_cost_micro_usd ?? 0) > 0
+        ? { running_cost_micro_usd: Number(graph.running_cost_micro_usd) }
+        : {}),
+      elapsed_ms: Number(graph.elapsed_ms ?? 0),
+      ...(lastIter !== null ? { iteration: lastIter } : {}),
+      ...(terminal
+        ? {
+            terminal_detail:
+              row.error !== null
+                ? String(row.error)
+                : `${status} (${completedStages.length}/${stages.length} stages)`,
+          }
+        : {}),
+      stages,
+      state_cursor: cursorSig,
+    };
+  }
+
+  private async handleUnifiedOp(
+    opName: string,
+    body: Record<string, unknown>,
+    auth: { principal: string; scope: string; spendCapMicros: number | null },
+    nowMs: number,
+    bearerHeader: string | null,
+  ): Promise<Response> {
+    const ok = (data: unknown) =>
+      jsonResponse({ op: opName, schema_version: 1, ok: true, data }, 200);
+    const err = (
+      code: "usage" | "not_found" | "conflict" | "engine" | "network" | "capacity",
+      message: string,
+      retryable = false,
+    ) =>
+      jsonResponse(
+        { op: opName, schema_version: 1, ok: false, error: { code, message, retryable } },
+        200,
+      );
+
+    if (opName === "cluster_status") {
+      const workers = this.buildWorkerSnapshots();
+      const alive = workers.filter((w) => w.alive === true);
+      const slotsTotal = alive.reduce((s, w) => s + Number(w.slots ?? 0), 0);
+      const slotsAvailable = alive.reduce(
+        (s, w) => s + Math.max(0, Number(w.slots ?? 0) - Number(w.active_assignment_count ?? 0)),
+        0,
+      );
+      const activeExecs = Number(
+        this.sql.exec(
+          "SELECT COUNT(*) AS c FROM executions WHERE status IN ('pending', 'running')",
+        )[0]?.c ?? 0,
+      );
+      const pausedExecs = Number(
+        this.sql.exec("SELECT COUNT(*) AS c FROM executions WHERE status = 'paused'")[0]?.c ?? 0,
+      );
+      const pendingApprovals = Number(
+        this.sql.exec("SELECT COUNT(*) AS c FROM execution_approvals WHERE status = 'pending'")[0]
+          ?.c ?? 0,
+      );
+      return ok({
+        active_executions: activeExecs,
+        paused_executions: pausedExecs,
+        pending_approvals: pendingApprovals,
+        workers_total: workers.length,
+        workers_alive: alive.length,
+        slots_total: slotsTotal,
+        slots_available: slotsAvailable,
+        workers: workers.map((w) => ({
+          worker_id: typeof w.name === "string" && w.name ? w.name : String(w.id),
+          transport: String(w.transport ?? "wss"),
+          capabilities: Array.isArray(w.capabilities) ? w.capabilities : [],
+          alive: Boolean(w.alive),
+          active_assignments: Number(w.active_assignment_count ?? 0),
+          slots: Number(w.slots ?? 1),
+        })),
+        workflows: [],
+      });
+    }
+
+    if (opName === "list") {
+      const limitRaw = body.limit !== undefined ? Number(body.limit) : 20;
+      if (!Number.isFinite(limitRaw) || limitRaw < 1 || limitRaw > 200) {
+        return err("usage", "limit must be between 1 and 200");
+      }
+      const limit = Math.floor(limitRaw);
+      const statusFilter =
+        typeof body.status === "string" && body.status.trim() ? body.status.trim() : null;
+      const wfFilter =
+        typeof body.workflow === "string" && body.workflow.trim() ? body.workflow.trim() : null;
+      const conds: string[] = [];
+      const params: unknown[] = [];
+      if (statusFilter) {
+        conds.push("status = ?");
+        params.push(statusFilter);
+      }
+      if (wfFilter) {
+        conds.push("workflow_name = ?");
+        params.push(wfFilter);
+      }
+      const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+      params.push(limit);
+      const rows = this.sql.exec(
+        `SELECT execution_id, workflow_name, status, submitted_at_ms
+         FROM executions ${where}
+         ORDER BY submitted_at_ms DESC, execution_id DESC
+         LIMIT ?`,
+        ...params,
+      );
+      return ok({
+        executions: rows.map((r) => ({
+          execution_id: String(r.execution_id),
+          workflow_name: String(r.workflow_name),
+          status: String(r.status),
+          submitted_at_ms: Number(r.submitted_at_ms),
+        })),
+      });
+    }
+
+    if (opName === "observe") {
+      const execId = typeof body.execution_id === "string" ? body.execution_id.trim() : "";
+      if (!execId) return err("usage", "execution_id is required");
+      const obs = this.buildObserveProjection(execId, Boolean(body.compact), nowMs);
+      if (!obs) return err("not_found", `execution ${execId} not found`);
+      return ok(obs);
+    }
+
+    if (opName === "run") {
+      const wait = Boolean(body.wait);
+      const hasTimeout = body.wait_timeout_secs !== undefined && body.wait_timeout_secs !== null;
+      if (hasTimeout && !wait) {
+        return err("usage", "wait_timeout_secs requires wait = true");
+      }
+      let waitSecs = 30;
+      if (hasTimeout) {
+        const n = Number(body.wait_timeout_secs);
+        if (!Number.isInteger(n) || n < 1 || n > 50) {
+          return err("usage", "wait_timeout_secs must be an integer in 1..=50");
+        }
+        waitSecs = n;
+      }
+      const result = await this.admitProgramOrBundle({
+        body,
+        principal: auth.principal,
+        scope: auth.scope,
+        spendCapMicros: auth.spendCapMicros,
+        nowMs,
+        auditRoute: "/api/v1/ops/run",
+        bearerHeader,
+      });
+      if (!result.ok) {
+        const mapped =
+          result.status === 400
+            ? "usage"
+            : result.status === 404
+              ? "not_found"
+              : result.status === 409
+                ? "conflict"
+                : result.status === 503
+                  ? "capacity"
+                  : "engine";
+        return err(mapped, result.message, mapped === "capacity");
+      }
+      const execId = String(result.payload.execution_id ?? result.payload.id ?? "");
+      let status = String(result.payload.status ?? "pending");
+      let terminal = status === "completed" || status === "failed" || status === "cancelled";
+      let waitTimedOut = false;
+      if (wait && !terminal && execId) {
+        const deadline = Date.now() + waitSecs * 1000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 400));
+          const cur = this.sql.exec(
+            "SELECT status FROM executions WHERE execution_id = ?",
+            execId,
+          )[0];
+          if (cur) {
+            status = String(cur.status);
+            terminal = status === "completed" || status === "failed" || status === "cancelled";
+            if (terminal) break;
+          }
+        }
+        if (!terminal) waitTimedOut = true;
+      }
+      return ok({
+        execution_id: execId,
+        status,
+        terminal,
+        wait_timed_out: waitTimedOut,
+      });
+    }
+
+    if (opName === "wait") {
+      const ids = Array.isArray(body.execution_ids)
+        ? body.execution_ids.map((v) => String(v).trim()).filter(Boolean)
+        : [];
+      if (ids.length === 0 || ids.length > 32) {
+        return err("usage", "execution_ids must contain 1..=32 execution ids");
+      }
+      const timeoutSecs =
+        body.timeout_secs !== undefined && body.timeout_secs !== null
+          ? Number(body.timeout_secs)
+          : 60;
+      if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1 || timeoutSecs > 600) {
+        return err("usage", "timeout_secs must be an integer in 1..=600");
+      }
+      const wakeOn = body.wake_on === "terminal" ? "terminal" : "stage_change";
+      const known = isPlainObject(body.known_states)
+        ? (body.known_states as Record<string, string>)
+        : {};
+
+      const evaluate = (tMs: number) => {
+        const observations: Array<Record<string, unknown>> = [];
+        const woken: string[] = [];
+        for (const id of ids) {
+          const obs = this.buildObserveProjection(id, true, tMs);
+          if (!obs) return { missing: id as string, observations, woken };
+          observations.push(obs);
+          const isTerm = Boolean(obs.terminal);
+          const cursor = String(obs.state_cursor ?? "");
+          const st = String(obs.status ?? "");
+          const knownVal = typeof known[id] === "string" ? known[id] : null;
+          if (isTerm) {
+            woken.push(id);
+          } else if (
+            wakeOn === "stage_change" &&
+            knownVal !== null &&
+            knownVal !== cursor &&
+            knownVal !== st
+          ) {
+            woken.push(id);
+          }
+        }
+        return { missing: null as string | null, observations, woken };
+      };
+
+      let snap = evaluate(nowMs);
+      if (snap.missing) {
+        return err("not_found", `execution ${snap.missing} not found`);
+      }
+      const baselineCursors = new Map<string, string>();
+      for (const o of snap.observations) {
+        baselineCursors.set(String(o.execution_id), String(o.state_cursor ?? ""));
+      }
+
+      const deadline = Date.now() + timeoutSecs * 1000;
+      while (snap.woken.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 400));
+        snap = evaluate(Date.now());
+        if (snap.missing) {
+          return err("not_found", `execution ${snap.missing} not found`);
+        }
+        if (wakeOn === "stage_change" && snap.woken.length === 0) {
+          for (const o of snap.observations) {
+            const eid = String(o.execution_id);
+            if (String(o.state_cursor ?? "") !== baselineCursors.get(eid)) {
+              snap.woken.push(eid);
+            }
+          }
+        }
+      }
+      return ok({
+        timed_out: snap.woken.length === 0,
+        woken_ids: snap.woken,
+        executions: snap.observations,
+      });
+    }
+
+    if (opName === "pause" || opName === "resume" || opName === "cancel") {
+      const execId = typeof body.execution_id === "string" ? body.execution_id.trim() : "";
+      if (!execId) return err("usage", "execution_id is required");
+      const row = this.sql.exec(
+        "SELECT status, pause_requested, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      if (!row) return err("not_found", `execution ${execId} not found`);
+      const prevStatus = String(row.status);
+      const wasPaused = Number(row.pause_requested ?? 0) !== 0 || prevStatus === "paused";
+      const isTerminal =
+        prevStatus === "completed" || prevStatus === "failed" || prevStatus === "cancelled";
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+
+      if (opName === "cancel" && isTerminal) {
+        return ok({ execution_id: execId, stop_requested: false });
+      }
+      if (row.stepper_snapshot_json) {
+        const event =
+          opName === "cancel"
+            ? { event: "cancel_requested", actor: auth.principal, ...(reason ? { reason } : {}) }
+            : opName === "pause"
+              ? { event: "pause_requested", actor: auth.principal, ...(reason ? { reason } : {}) }
+              : { event: "resume_requested", actor: auth.principal };
+        await this.stepExecution(execId, event, nowMs);
+      }
+      this.recordAudit(
+        nowMs,
+        auth.principal,
+        auth.scope,
+        "POST",
+        `/api/v1/ops/${opName}`,
+        "allow",
+        execId,
+        `op=${opName}`,
+      );
+      if (opName === "pause") {
+        return ok({ execution_id: execId, paused: true, already_paused: wasPaused });
+      }
+      if (opName === "resume") {
+        return ok({ execution_id: execId, resumed: wasPaused });
+      }
+      return ok({ execution_id: execId, stop_requested: !isTerminal });
+    }
+
+    if (opName === "stage_output") {
+      const execId = typeof body.execution_id === "string" ? body.execution_id.trim() : "";
+      const stage = typeof body.stage === "string" ? body.stage.trim() : "";
+      if (!execId || !stage) return err("usage", "execution_id and stage are required");
+      const tailBytesRaw =
+        body.tail_bytes !== undefined && body.tail_bytes !== null
+          ? Number(body.tail_bytes)
+          : 8192;
+      if (!Number.isInteger(tailBytesRaw) || tailBytesRaw < 1 || tailBytesRaw > 65536) {
+        return err("usage", "tail_bytes must be an integer in 1..=65536");
+      }
+      const row = this.sql.exec(
+        "SELECT stepper_snapshot_json, stages_json FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      if (!row) return err("not_found", `execution ${execId} not found`);
+      const snapshot = row.stepper_snapshot_json
+        ? parseJsonSafe<Record<string, unknown>>(row.stepper_snapshot_json, {})
+        : null;
+      const stObj =
+        snapshot && isPlainObject(snapshot.stages) && isPlainObject(snapshot.stages[stage])
+          ? (snapshot.stages[stage] as Record<string, unknown>)
+          : null;
+      if (!stObj) return err("not_found", `stage ${stage} not found on execution ${execId}`);
+      const fullStr =
+        stObj.output !== undefined && stObj.output !== null
+          ? typeof stObj.output === "string"
+            ? stObj.output
+            : JSON.stringify(stObj.output, null, 2)
+          : stObj.error
+            ? String(stObj.error)
+            : "";
+      const bytes = new TextEncoder().encode(fullStr);
+      const truncated = bytes.byteLength > tailBytesRaw;
+      const outStr = truncated
+        ? new TextDecoder("utf-8", { fatal: false }).decode(
+            bytes.subarray(bytes.byteLength - tailBytesRaw),
+          )
+        : fullStr;
+      return ok({
+        execution_id: execId,
+        stage,
+        status: String(stObj.status ?? "not_ready"),
+        truncated,
+        total_bytes: bytes.byteLength,
+        output: outStr,
+      });
+    }
+
+    if (opName === "candidate_diff") {
+      const execId = typeof body.execution_id === "string" ? body.execution_id.trim() : "";
+      if (!execId) return err("usage", "execution_id is required");
+      const row = this.sql.exec(
+        "SELECT execution_id FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      if (!row) return err("not_found", `execution ${execId} not found`);
+      const effSess = this.findAuthenticatedSocket("effects");
+      if (!effSess) {
+        return err("capacity", "no authenticated effects tunnel connected", true);
+      }
+      try {
+        const wireExecUlid = ensureWireUlid(execId, nowMs);
+        const wsKey = { execution_id: wireExecUlid, invocation_id: null, stage_name: null };
+        const statusReply = (await this.invokeEffectsRpc(
+          { method: "recorded_workspace_status", key: wsKey },
+          effSess.id,
+        )) as Record<string, unknown>;
+        const wsStatus = isPlainObject(statusReply.status) ? statusReply.status : null;
+        const headCommit = typeof wsStatus?.head === "string" ? wsStatus.head : "";
+        const baseCommit = typeof wsStatus?.base === "string" ? wsStatus.base : headCommit;
+        if (!headCommit) {
+          return err("conflict", `execution ${execId} has no recorded workspace candidate commit`);
+        }
+        const maxBytes =
+          body.max_bytes !== undefined && Number.isFinite(Number(body.max_bytes)) && Number(body.max_bytes) > 0
+            ? Math.floor(Number(body.max_bytes))
+            : 262_144;
+        const pathFilter = typeof body.path === "string" ? body.path : null;
+        const diffReply = (await this.invokeEffectsRpc(
+          {
+            method: "recorded_commit_text_diff",
+            base_commit: baseCommit,
+            head_commit: headCommit,
+            max_bytes: maxBytes,
+            path: pathFilter,
+          },
+          effSess.id,
+        )) as Record<string, unknown>;
+        const diffObj = isPlainObject(diffReply.diff) ? diffReply.diff : diffReply;
+        const diffText = typeof diffObj.text === "string" ? diffObj.text : "";
+        const truncated = Boolean(diffObj.truncated);
+        return ok({
+          execution_id: execId,
+          base_commit: baseCommit,
+          head_commit: headCommit,
+          changed_files: Array.isArray(diffObj.changed_files) ? diffObj.changed_files : [],
+          diff: diffText,
+          truncated,
+          ...(!truncated ? { total_bytes: new TextEncoder().encode(diffText).byteLength } : {}),
+        });
+      } catch (e) {
+        return err("engine", e instanceof Error ? e.message : String(e));
+      }
+    }
+
+    if (opName === "check") {
+      if (body.all === true) {
+        return err("usage", "check(all=true) is workstation-local and not supported over REST");
+      }
+      if (!isPlainObject(body.source_bundle)) {
+        return err("usage", "source_bundle is required for remote check");
+      }
+      const sb = body.source_bundle;
+      const entry = typeof sb.entry === "string" ? sb.entry.trim() : "";
+      const filesRaw = isPlainObject(sb.files) ? sb.files : null;
+      if (!entry || !filesRaw || Object.keys(filesRaw).length === 0) {
+        return err("usage", "source_bundle must carry non-empty entry and files map");
+      }
+      const sourceFiles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(filesRaw)) {
+        if (typeof v !== "string") {
+          return err("usage", `source_bundle.files[${JSON.stringify(k)}] must be a string`);
+        }
+        sourceFiles[k] = v;
+      }
+      const compiler = this.findOnlineCompileNode();
+      if (!compiler) {
+        return err("capacity", "no online worker available to compile source_bundle", true);
+      }
+      try {
+        const compiledFrame = await this.offloadCompileBundle(
+          compiler.nodeId,
+          sourceFiles,
+          entry,
+          {},
+        );
+        if (compiledFrame.error) {
+          return ok({
+            name: entry,
+            passed: false,
+            status: "error",
+            error_count: 1,
+            warning_count: 0,
+            info_count: 0,
+            diagnostics: [{ severity: "error", message: String(compiledFrame.error) }],
+            deferred_node_facts: [],
+            capsule_networks: [],
+          });
+        }
+        const progObj =
+          typeof compiledFrame.program_json === "string"
+            ? parseJsonSafe<Record<string, unknown>>(compiledFrame.program_json, {})
+            : {};
+        return ok({
+          name: String(progObj.workflow_name ?? entry),
+          passed: true,
+          status: "pass",
+          error_count: 0,
+          warning_count: 0,
+          info_count: 0,
+          diagnostics: [],
+          deferred_node_facts: [],
+          capsule_networks: [],
+        });
+      } catch (e) {
+        return ok({
+          name: entry,
+          passed: false,
+          status: "error",
+          error_count: 1,
+          warning_count: 0,
+          info_count: 0,
+          diagnostics: [{ severity: "error", message: e instanceof Error ? e.message : String(e) }],
+          deferred_node_facts: [],
+          capsule_networks: [],
+        });
+      }
+    }
+
+    if (opName === "approve" || opName === "reject") {
+      const execId = typeof body.execution_id === "string" ? body.execution_id.trim() : "";
+      if (!execId) return err("usage", "execution_id is required");
+      const pending = this.sql.exec(
+        `SELECT gate_id, assignment_id, stage_name
+         FROM execution_approvals
+         WHERE execution_id = ? AND status = 'pending'
+         ORDER BY awaiting_since_ms ASC LIMIT 1`,
+        execId,
+      )[0];
+      if (!pending) return err("conflict", `no pending approval gate for execution ${execId}`);
+      const gateId = String(pending.gate_id);
+      const stageName = String(pending.stage_name);
+      const note =
+        typeof body.guidance === "string"
+          ? body.guidance
+          : typeof body.reason === "string"
+            ? body.reason
+            : undefined;
+      const stepEvent =
+        opName === "approve"
+          ? {
+              event: "approval_granted",
+              gate_id: gateId,
+              stage_id: stageName,
+              actor: auth.principal,
+              ...(note ? { guidance: note } : {}),
+            }
+          : {
+              event: "approval_rejected",
+              gate_id: gateId,
+              stage_id: stageName,
+              actor: auth.principal,
+              reason: note ?? "rejected",
+            };
+      this.sql.exec(
+        `UPDATE execution_approvals
+         SET status = ?, decided_at_ms = ?, decided_by = ?, guidance = ?
+         WHERE gate_id = ? AND status = 'pending'`,
+        opName === "approve" ? "approved" : "rejected",
+        nowMs,
+        auth.principal,
+        note ?? null,
+        gateId,
+      );
+      await this.stepExecution(execId, stepEvent, nowMs);
+      return ok(
+        opName === "approve"
+          ? { execution_id: execId, approved: true }
+          : { execution_id: execId, rejected: true },
+      );
+    }
+
+    return jsonResponse({ code: "not_found", message: `unknown operation '${opName}'` }, 404);
+  }
+
   private loadExecutionState(execId: string): Record<string, unknown> | null {
     const rows = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId);
     if (rows.length === 0) return null;
@@ -5441,12 +6090,12 @@ export class ControlDOEngine {
       );
     }
 
-    // Read submission body ahead of authz for POST /api/v1/executions and POST /api/v1/agents/run
-    // so repo/workflow allowlists are checked in one atomic WASM `AuthorizeRequest` call.
+    // Read submission body ahead of authz for POST /api/v1/executions, POST /api/v1/ops/run,
+    // and POST /api/v1/agents/run so repo/workflow allowlists are checked in one atomic WASM call.
     let parsedBody: Record<string, unknown> | null = null;
     if (
       request.method === "POST" &&
-      (path === "/api/v1/executions" || path === "/api/v1/agents/run")
+      (path === "/api/v1/executions" || path === "/api/v1/agents/run" || path === "/api/v1/ops/run")
     ) {
       const parsed = await parseJsonObject(request, false);
       if (!parsed.ok) return parsed.response;
@@ -5642,6 +6291,34 @@ export class ControlDOEngine {
         }
       }
       return jsonResponse({ revoked: true, node_id: nodeId });
+    }
+
+    // ── POST /api/v1/ops/:operation (unified kata-op-contract route for MCP + SDK) ──
+    const opsMatch = /^\/api\/v1\/ops\/([a-z_]+)$/.exec(path);
+    if (request.method === "POST" && opsMatch) {
+      const opName = opsMatch[1];
+      let body: Record<string, unknown>;
+      if (parsedBody !== null) {
+        body = parsedBody;
+      } else {
+        const parsed = await parseJsonObject(request, true);
+        if (!parsed.ok) {
+          return jsonResponse({
+            op: opName,
+            schema_version: 1,
+            ok: false,
+            error: { code: "usage", message: "invalid JSON request body", retryable: false },
+          });
+        }
+        body = parsed.body;
+      }
+      return this.handleUnifiedOp(
+        opName,
+        body,
+        auth,
+        nowMs,
+        request.headers.get("authorization"),
+      );
     }
 
     // ── POST /api/v1/executions (Submitter) ──

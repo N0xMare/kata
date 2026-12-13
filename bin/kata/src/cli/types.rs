@@ -14,6 +14,12 @@ pub enum ContextCmd {
         api_url: String,
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Optional path to a file containing `CF-Access-Client-Id`.
+        #[arg(long)]
+        cf_access_client_id_file: Option<PathBuf>,
+        /// Optional path to a file containing `CF-Access-Client-Secret`.
+        #[arg(long)]
+        cf_access_client_secret_file: Option<PathBuf>,
         /// Also make this the default context.
         #[arg(long)]
         default: bool,

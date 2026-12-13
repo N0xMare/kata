@@ -17,7 +17,7 @@ use kata_op_contract::responses::{
     CandidateDiffResponse, ForgeReconcileResponse, ReconciledForgeExport, WaitResponse,
 };
 use kata_op_contract::{OpEnvelope, Operation};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +48,26 @@ use crate::types::{
 /// Environment variable read by CLI-oriented constructors for the
 /// Kata API bearer token.
 pub const KATA_API_TOKEN_ENV: &str = "KATA_API_TOKEN";
+
+/// Cloudflare Access Service Token credentials attached as
+/// `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request when
+/// talking to a Cloudflare Access-protected `ControlDO` endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CfAccessServiceToken {
+    /// Service Token client ID (`CF-Access-Client-Id`).
+    pub client_id: String,
+    /// Service Token client secret (`CF-Access-Client-Secret`).
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for CfAccessServiceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CfAccessServiceToken")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Internal shared state — base URL + reqwest clients. Wrapped in
 /// `Arc` so [`Execution`] handles can hold a weak reference back
@@ -309,7 +329,19 @@ impl KataClient {
         base_url: impl Into<String>,
         token: impl AsRef<str>,
     ) -> Result<Self, KataClientError> {
-        Self::with_optional_bearer_token(base_url, Some(token.as_ref()))
+        Self::with_auth(base_url, Some(token.as_ref()), None)
+    }
+
+    /// Build a new client with optional bearer token AND/OR optional
+    /// Cloudflare Access Service Token headers (`CF-Access-Client-Id` +
+    /// `CF-Access-Client-Secret`). Fails closed if either header value is
+    /// empty or contains disallowed whitespace/control characters.
+    pub fn with_auth(
+        base_url: impl Into<String>,
+        bearer_token: Option<&str>,
+        cf_access: Option<&CfAccessServiceToken>,
+    ) -> Result<Self, KataClientError> {
+        Self::with_optional_headers(base_url, bearer_token, cf_access)
     }
 
     /// Build a new client and, when `KATA_API_TOKEN` is present, use
@@ -343,15 +375,33 @@ impl KataClient {
         base_url: impl Into<String>,
         token: Option<&str>,
     ) -> Result<Self, KataClientError> {
+        Self::with_optional_headers(base_url, token, None)
+    }
+
+    fn with_optional_headers(
+        base_url: impl Into<String>,
+        token: Option<&str>,
+        cf_access: Option<&CfAccessServiceToken>,
+    ) -> Result<Self, KataClientError> {
         let s = sanitize_base_url(base_url.into())?;
-        let headers = match token {
-            Some(token) => {
-                let mut headers = HeaderMap::new();
-                headers.insert(AUTHORIZATION, bearer_header_value(token)?);
-                Some(headers)
-            }
-            None => None,
-        };
+        let mut headers = HeaderMap::new();
+        if let Some(token) = token {
+            let mut val = bearer_header_value(token)?;
+            val.set_sensitive(true);
+            headers.insert(AUTHORIZATION, val);
+        }
+        if let Some(cf) = cf_access {
+            let id_val = cf_access_header_value("CF-Access-Client-Id", &cf.client_id)?;
+            let mut secret_val =
+                cf_access_header_value("CF-Access-Client-Secret", &cf.client_secret)?;
+            secret_val.set_sensitive(true);
+            headers.insert(HeaderName::from_static("cf-access-client-id"), id_val);
+            headers.insert(
+                HeaderName::from_static("cf-access-client-secret"),
+                secret_val,
+            );
+        }
+        let headers = (!headers.is_empty()).then_some(headers);
         let build = |read_timeout: Option<Duration>| -> Result<reqwest::Client, KataClientError> {
             let mut builder = Self::http_builder().connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT);
             if let Some(read_timeout) = read_timeout {
@@ -1810,6 +1860,22 @@ fn bearer_header_value(token: &str) -> Result<HeaderValue, KataClientError> {
         .map_err(|err| KataClientError::InvalidAuthToken(err.to_string()))
 }
 
+fn cf_access_header_value(label: &str, raw: &str) -> Result<HeaderValue, KataClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KataClientError::InvalidAuthToken(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(KataClientError::InvalidAuthToken(format!(
+            "{label} must not contain whitespace"
+        )));
+    }
+    HeaderValue::from_str(trimmed)
+        .map_err(|err| KataClientError::InvalidAuthToken(format!("{label}: {err}")))
+}
+
 /// Map a non-success response to a typed `KataClientError`. Body is
 /// drained so the connection can be reused.
 async fn map_status(resp: reqwest::Response) -> KataClientError {
@@ -2020,4 +2086,46 @@ fn single_file_source_bundle(
     files.insert(entry.clone(), starlark.to_owned());
     kata_types::bundle::SourceBundle::new(entry, files, std::collections::BTreeMap::new(), None)
         .map_err(|err| KataClientError::InvalidBody(err.to_string()))
+}
+
+#[cfg(test)]
+mod cf_access_tests {
+    use super::*;
+
+    #[test]
+    fn cf_access_service_token_redacts_secret_and_refuses_invalid_headers() {
+        let tok = CfAccessServiceToken {
+            client_id: "id-abc.access".to_owned(),
+            client_secret: "super-secret-value".to_owned(),
+        };
+        let dbg = format!("{tok:?}");
+        assert!(dbg.contains("id-abc.access"));
+        assert!(!dbg.contains("super-secret-value"));
+
+        assert!(
+            KataClient::with_auth(
+                "https://ctrl.example.test",
+                Some("tok-1"),
+                Some(&CfAccessServiceToken {
+                    client_id: String::new(),
+                    client_secret: "secret".to_owned(),
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            KataClient::with_auth(
+                "https://ctrl.example.test",
+                Some("tok-1"),
+                Some(&CfAccessServiceToken {
+                    client_id: "id-1".to_owned(),
+                    client_secret: "bad secret with space".to_owned(),
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            KataClient::with_auth("https://ctrl.example.test", Some("tok-1"), Some(&tok)).is_ok()
+        );
+    }
 }

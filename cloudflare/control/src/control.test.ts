@@ -3212,6 +3212,62 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   assert.equal((await apiCall("GET", "/api/v1/escrow", viewerTok)).status, 200);
   assert.equal((await apiCall("GET", "/api/v1/executions/exec-dag-1/escrow", viewerTok)).status, 200);
   assert.equal((await apiCall("GET", "/api/v1/agents", viewerTok)).status, 200);
+
+  // 9. Verify unified POST /api/v1/ops/:operation MCP/SDK contract + RBAC enforcement.
+  const csEnv = (await (await apiCall("POST", "/api/v1/ops/cluster_status", viewerTok, {})).json()) as {
+    op: string;
+    schema_version: number;
+    ok: boolean;
+    data: { workers_alive: number; slots_total: number; workers: Array<{ worker_id: string }> };
+  };
+  assert.equal(csEnv.op, "cluster_status");
+  assert.equal(csEnv.schema_version, 1);
+  assert.equal(csEnv.ok, true);
+  assert.equal(csEnv.data.workers_alive, 1);
+  assert.equal(csEnv.data.slots_total, 4);
+
+  const listEnv = (await (await apiCall("POST", "/api/v1/ops/list", viewerTok, { limit: 5 })).json()) as {
+    ok: boolean;
+    data: { executions: Array<{ execution_id: string; status: string }> };
+  };
+  assert.equal(listEnv.ok, true);
+  assert.ok(listEnv.data.executions.some((e) => e.execution_id === "exec-dag-1"));
+
+  const obsEnv = (await (
+    await apiCall("POST", "/api/v1/ops/observe", viewerTok, { execution_id: "exec-dag-1", compact: true })
+  ).json()) as {
+    ok: boolean;
+    data: { execution_id: string; terminal: boolean; completed_stages: string[]; state_cursor: string };
+  };
+  assert.equal(obsEnv.ok, true);
+  assert.equal(obsEnv.data.terminal, true);
+  assert.equal(obsEnv.data.completed_stages.length, 3);
+  assert.ok(typeof obsEnv.data.state_cursor === "string" && obsEnv.data.state_cursor.length > 0);
+
+  const outEnv = (await (
+    await apiCall("POST", "/api/v1/ops/stage_output", viewerTok, { execution_id: "exec-dag-1", stage: "deploy" })
+  ).json()) as {
+    ok: boolean;
+    data: { stage: string; status: string; output: string };
+  };
+  assert.equal(outEnv.ok, true);
+  assert.equal(outEnv.data.stage, "deploy");
+  assert.ok(outEnv.data.output.includes("deployed"));
+
+  const waitEnv = (await (
+    await apiCall("POST", "/api/v1/ops/wait", viewerTok, { execution_ids: ["exec-dag-1"], timeout_secs: 5 })
+  ).json()) as {
+    ok: boolean;
+    data: { timed_out: boolean; woken_ids: string[] };
+  };
+  assert.equal(waitEnv.ok, true);
+  assert.equal(waitEnv.data.timed_out, false);
+  assert.deepEqual(waitEnv.data.woken_ids, ["exec-dag-1"]);
+
+  // RBAC: Viewer token refused Submitter op `run`; unknown op fails closed to Admin (403 for viewer).
+  assert.equal((await apiCall("POST", "/api/v1/ops/run", viewerTok, {})).status, 403);
+  assert.equal((await apiCall("POST", "/api/v1/ops/approve", viewerTok, { execution_id: "exec-dag-1" })).status, 403);
+  assert.equal((await apiCall("POST", "/api/v1/ops/does_not_exist", adminTok, {})).status, 404);
 });
 
 // ── Test 11: Presigned R2 Content Plane + 410 /blobs/* + 503 unset + /internal/effects-ws presigned_r2 callback ──
