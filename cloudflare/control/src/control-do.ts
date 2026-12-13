@@ -3249,6 +3249,25 @@ export class ControlDOEngine {
       nowMs,
       retryTimerId,
     );
+    const dispatchSeqRow = this.sql.exec(
+      "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_stepper_events WHERE execution_id = ?",
+      execId,
+    )[0];
+    this.sql.exec(
+      `INSERT INTO execution_stepper_events (execution_id, seq, event_json, recorded_at_ms)
+       VALUES (?, ?, ?, ?)`,
+      execId,
+      Number(dispatchSeqRow?.m ?? 0) + 1,
+      JSON.stringify({
+        event: "stage_dispatched",
+        base_stage: baseStage,
+        runtime_stage: runtimeStage,
+        attempt_id: attemptId,
+        node_id: nodeId,
+        isolation: requiredIsolation,
+      }),
+      nowMs,
+    );
 
     if (nodeSess) {
       if (sliceGrant && agentSpec && this.config.gatewayControlToken) {
@@ -4717,6 +4736,74 @@ export class ControlDOEngine {
       0,
     );
 
+    const nodeNamesById = new Map<string, string>();
+    for (const w of workers) {
+      if (typeof w.id === "string" && typeof w.name === "string") {
+        nodeNamesById.set(w.id, w.name);
+      }
+    }
+
+    const stepperRows = this.sql.exec(
+      `SELECT seq, event_json, recorded_at_ms
+       FROM execution_stepper_events
+       WHERE execution_id = ?
+       ORDER BY seq ASC`,
+      execId,
+    );
+    interface StageTelemetry {
+      dispatches: number;
+      lastStartMs: number | null;
+      lastEndMs: number | null;
+      lastWorker: string | null;
+      lastAttemptId: string | null;
+      lastIsolation: string | null;
+    }
+    const telemetryByBase = new Map<string, StageTelemetry>();
+    const runtimeToBase = new Map<string, string>();
+    const ensureTel = (base: string): StageTelemetry => {
+      let t = telemetryByBase.get(base);
+      if (!t) {
+        t = {
+          dispatches: 0,
+          lastStartMs: null,
+          lastEndMs: null,
+          lastWorker: null,
+          lastAttemptId: null,
+          lastIsolation: null,
+        };
+        telemetryByBase.set(base, t);
+      }
+      return t;
+    };
+    for (const sr of stepperRows) {
+      const ev = parseJsonSafe<Record<string, unknown>>(sr.event_json, {});
+      const atMs = Number(sr.recorded_at_ms ?? 0);
+      const evKind = String(ev.event ?? "");
+      if (evKind === "stage_dispatched") {
+        const base = String(ev.base_stage ?? ev.runtime_stage ?? "");
+        const rtName = String(ev.runtime_stage ?? base);
+        if (!base) continue;
+        runtimeToBase.set(rtName, base);
+        const t = ensureTel(base);
+        t.dispatches += 1;
+        t.lastStartMs = atMs;
+        t.lastEndMs = null;
+        const nid = typeof ev.node_id === "string" ? ev.node_id : null;
+        t.lastWorker = nid ? (nodeNamesById.get(nid) ?? nid) : t.lastWorker;
+        t.lastAttemptId = typeof ev.attempt_id === "string" ? ev.attempt_id : t.lastAttemptId;
+        t.lastIsolation = typeof ev.isolation === "string" ? ev.isolation : t.lastIsolation;
+      } else if (evKind === "stage_completed" || evKind === "stage_failed") {
+        const rtName = String(ev.runtime_stage ?? "");
+        const base =
+          runtimeToBase.get(rtName) ??
+          (rtName.includes("#") ? rtName.slice(0, rtName.indexOf("#")) : rtName);
+        if (!base) continue;
+        const t = ensureTel(base);
+        t.lastEndMs = atMs;
+      }
+    }
+
+    const pendingApprovalStages = new Set(pendingApprovals.map((a) => a.stage_name));
     const nodes: Array<Record<string, unknown>> = [];
     const edges: Array<Record<string, unknown>> = [];
     const loops: Array<Record<string, unknown>> = [];
@@ -4727,6 +4814,9 @@ export class ControlDOEngine {
       const progLoops = Array.isArray(program.review_loops)
         ? (program.review_loops as Array<Record<string, unknown>>)
         : [];
+      const profilesMap = isPlainObject(program.sandbox_profiles)
+        ? (program.sandbox_profiles as Record<string, unknown>)
+        : null;
       const loopMembership = new Map<string, string>();
       for (let i = 0; i < progLoops.length; i += 1) {
         const l = progLoops[i];
@@ -4738,38 +4828,124 @@ export class ControlDOEngine {
         const rtLoop = isPlainObject(snapLoops[String(i)])
           ? (snapLoops[String(i)] as Record<string, unknown>)
           : null;
+        const workerTel = telemetryByBase.get(workerStage);
+        const curIter = Math.max(Number(rtLoop?.iteration ?? 0), workerTel?.dispatches ?? 0);
         loops.push({
           id: loopId,
           worker_stage: workerStage,
           reviewer_stage: reviewerStage,
-          current_iteration: Number(rtLoop?.iteration ?? 0),
+          current_iteration: curIter,
           max_iterations: Number(l.max_iterations ?? 1),
           active: rtLoop ? rtLoop.resolved === undefined : false,
         });
       }
 
+      const stageStateMap = new Map<string, string>();
       for (const [stageId, rawDef] of Object.entries(program.stages)) {
         const def = isPlainObject(rawDef) ? rawDef : {};
         const rt = isPlainObject(snapStages[stageId])
           ? (snapStages[stageId] as Record<string, unknown>)
           : null;
+        const tel = telemetryByBase.get(stageId) ?? null;
         const policies = isPlainObject(def.policies) ? def.policies : {};
         const env = isPlainObject(def.invocation_envelope) ? def.invocation_envelope : {};
-        const status = mapStageStatusForGraph(String(rt?.status ?? "pending"));
+        const op = isPlainObject(def.op) ? def.op : {};
+        const outObj = isPlainObject(rt?.output) ? (rt!.output as Record<string, unknown>) : null;
+        const outAgent = isPlainObject(outObj?.agent)
+          ? (outObj!.agent as Record<string, unknown>)
+          : null;
+        const modelReported =
+          typeof outAgent?.model_reported === "string" && outAgent.model_reported.trim().length > 0
+            ? outAgent.model_reported.trim()
+            : null;
+        const baseAgent =
+          modelReported ??
+          (typeof op.agent_label === "string" && op.agent_label.trim().length > 0
+            ? op.agent_label.trim()
+            : typeof op.agent === "string" && op.agent.trim().length > 0
+              ? op.agent.trim()
+              : typeof env.agent === "string" && env.agent.trim().length > 0
+                ? env.agent.trim()
+                : "shell");
+
+        let sandbox: string | null = tel?.lastIsolation ?? null;
+        if (!sandbox) {
+          const sbRef = isPlainObject(policies.sandbox)
+            ? (policies.sandbox as Record<string, unknown>)
+            : null;
+          let sbProfile: Record<string, unknown> | null = null;
+          if (sbRef?.kind === "inline" && isPlainObject(sbRef.data)) {
+            sbProfile = sbRef.data as Record<string, unknown>;
+          } else if (sbRef?.kind === "named" && typeof sbRef.data === "string" && profilesMap) {
+            const p = profilesMap[sbRef.data];
+            if (isPlainObject(p)) sbProfile = p;
+          }
+          if (typeof sbProfile?.isolation === "string" && sbProfile.isolation.trim().length > 0) {
+            sandbox = sbProfile.isolation.trim().toLowerCase();
+          } else if (typeof def.sandbox === "string") {
+            sandbox = def.sandbox;
+          }
+        }
+
+        const rawStatus = pendingApprovalStages.has(stageId)
+          ? "awaiting_approval"
+          : mapStageStatusForGraph(String(rt?.status ?? "pending"));
+        stageStateMap.set(stageId, rawStatus);
+
+        let durationMs: number | null = null;
+        if (tel && tel.lastStartMs !== null) {
+          const endMs =
+            tel.lastEndMs !== null
+              ? tel.lastEndMs
+              : rawStatus === "running" || rawStatus === "awaiting_approval"
+                ? nowMs
+                : row.finished_at_ms !== null
+                  ? Number(row.finished_at_ms)
+                  : nowMs;
+          durationMs = Math.max(0, endMs - tel.lastStartMs);
+        }
+
+        const iterCount = Math.max(
+          Number(rt?.iteration ?? 0),
+          tel?.dispatches ?? 0,
+          rawStatus === "completed" || rawStatus === "failed" || rawStatus === "running" ? 1 : 0,
+        );
+
         nodes.push({
           id: stageId,
-          kind: inferGraphNodeKind(def),
-          agent: typeof env.agent === "string" ? env.agent : "shell",
-          state: status,
-          iterations: Number(rt?.iteration ?? 0),
-          duration_ms: null,
-          worker_id: null,
-          attempt_id: rt?.active_runtime_stage ? String(rt.active_runtime_stage) : null,
+          kind: inferGraphNodeKind(def, stageId),
+          agent: baseAgent,
+          state: rawStatus,
+          iterations: iterCount,
+          duration_ms: durationMs,
+          worker_id: tel?.lastWorker ?? null,
+          attempt_id:
+            tel?.lastAttemptId ??
+            (rt?.active_runtime_stage ? String(rt.active_runtime_stage) : null),
           live_preview: null,
-          sandbox: typeof def.sandbox === "string" ? def.sandbox : null,
+          sandbox,
           approval_required: Boolean(policies.approval_required),
           in_loop: loopMembership.get(stageId) ?? null,
         });
+      }
+
+      // Build branch label lookup `(from, to) -> tag`.
+      const branchLabels = new Map<string, string>();
+      const branchRoutes = Array.isArray(program.branch_routes)
+        ? (program.branch_routes as Array<Record<string, unknown>>)
+        : [];
+      for (const br of branchRoutes) {
+        const cond = String(br.condition_stage ?? "");
+        const arms = Array.isArray(br.arms) ? (br.arms as Array<Record<string, unknown>>) : [];
+        for (const arm of arms) {
+          const tag = typeof arm.tag === "string" ? arm.tag : "";
+          const targets = Array.isArray(arm.targets) ? arm.targets : [];
+          for (const tgt of targets) {
+            if (cond && typeof tgt === "string" && tag) {
+              branchLabels.set(`${cond}\0${tgt}`, tag);
+            }
+          }
+        }
       }
 
       const progEdges = Array.isArray(program.edges)
@@ -4778,17 +4954,45 @@ export class ControlDOEngine {
       for (const e of progEdges) {
         const from = String(e.from ?? "");
         const to = String(e.to ?? "");
-        const fromRt = isPlainObject(snapStages[from])
-          ? (snapStages[from] as Record<string, unknown>)
-          : null;
-        const traversed = fromRt && String(fromRt.status) === "completed" ? 1 : 0;
+        const fromState = stageStateMap.get(from) ?? "pending";
+        const toState = stageStateMap.get(to) ?? "pending";
+        const branchTag = branchLabels.get(`${from}\0${to}`) ?? null;
+        const toDispatches = telemetryByBase.get(to)?.dispatches ?? 0;
+        const traversed =
+          toDispatches > 0
+            ? toDispatches
+            : fromState === "completed" && toState !== "pending" && toState !== "skipped"
+              ? 1
+              : 0;
+        const active =
+          fromState === "completed" && (toState === "running" || toState === "awaiting_approval");
         edges.push({
           from,
           to,
-          kind: "normal",
-          label: null,
-          active: traversed > 0,
+          kind: branchTag ? "branch" : "normal",
+          label: branchTag,
+          active,
           traversed_count: traversed,
+        });
+      }
+
+      // Explicit cyclic back-edges for review loops (matching native kata-control).
+      for (const l of progLoops) {
+        const workerStage = String(l.worker_stage ?? "");
+        const reviewerStage = String(l.reviewer_stage ?? "");
+        const maxIter = Number(l.max_iterations ?? 1);
+        if (!workerStage || !reviewerStage) continue;
+        const workerCount = telemetryByBase.get(workerStage)?.dispatches ?? 0;
+        const reviewerCount = telemetryByBase.get(reviewerStage)?.dispatches ?? 0;
+        const backTraversals = Math.min(Math.max(0, workerCount - 1), reviewerCount);
+        const workerRunning = stageStateMap.get(workerStage) === "running" && workerCount > 1;
+        edges.push({
+          from: reviewerStage,
+          to: workerStage,
+          kind: "loop_back",
+          label: `refine (max ${maxIter})`,
+          active: workerRunning,
+          traversed_count: backTraversals,
         });
       }
     } else {
@@ -4906,6 +5110,65 @@ export class ControlDOEngine {
         detail: String(s.guidance),
       });
     }
+    const nodeNameRows = this.sql.exec("SELECT node_id, node_name FROM nodes");
+    const nodeNameMap = new Map<string, string>();
+    for (const nr of nodeNameRows) {
+      nodeNameMap.set(String(nr.node_id), String(nr.node_name));
+    }
+    const stepperEvents = this.sql.exec(
+      `SELECT seq, event_json, recorded_at_ms
+       FROM execution_stepper_events
+       WHERE execution_id = ?
+       ORDER BY seq ASC LIMIT ?`,
+      execId,
+      limit,
+    );
+    const runtimeStageToBase = new Map<string, string>();
+    for (const se of stepperEvents) {
+      const ev = parseJsonSafe<Record<string, unknown>>(se.event_json, {});
+      const evKind = String(ev.event ?? "");
+      if (evKind === "stage_dispatched") {
+        const base = String(ev.base_stage ?? ev.runtime_stage ?? "");
+        const rtName = String(ev.runtime_stage ?? base);
+        if (base) runtimeStageToBase.set(rtName, base);
+        const nid = typeof ev.node_id === "string" ? ev.node_id : null;
+        const workerLabel = nid ? (nodeNameMap.get(nid) ?? nid) : "worker";
+        events.push({
+          seq: Number(se.seq),
+          at_ms: Number(se.recorded_at_ms),
+          kind: "stage_transition",
+          stage: base || null,
+          attempt_id: typeof ev.attempt_id === "string" ? ev.attempt_id : null,
+          state: "running",
+          tool_call_id: null,
+          model: null,
+          status: "running",
+          detail: `dispatched on ${workerLabel}${ev.isolation ? ` (${String(ev.isolation)})` : ""}`,
+        });
+      } else if (evKind === "stage_completed" || evKind === "stage_failed") {
+        const rtName = String(ev.runtime_stage ?? "");
+        const base =
+          runtimeStageToBase.get(rtName) ??
+          (rtName.includes("#") ? rtName.slice(0, rtName.indexOf("#")) : rtName);
+        events.push({
+          seq: Number(se.seq),
+          at_ms: Number(se.recorded_at_ms),
+          kind: "stage_transition",
+          stage: base || null,
+          attempt_id: null,
+          state: evKind === "stage_completed" ? "completed" : "failed",
+          tool_call_id: null,
+          model: null,
+          status: evKind === "stage_completed" ? "completed" : "failed",
+          detail:
+            evKind === "stage_completed"
+              ? "completed"
+              : typeof ev.error === "string"
+                ? ev.error
+                : "failed",
+        });
+      }
+    }
     events.sort((a, b) => Number(a.at_ms) - Number(b.at_ms));
     const filteredEvents = stageFilter
       ? events.filter((e) => e.stage === stageFilter)
@@ -4919,6 +5182,10 @@ export class ControlDOEngine {
       for (const [stName, rawSt] of Object.entries(snapshot.stages)) {
         if (stageFilter && stName !== stageFilter) continue;
         const st = isPlainObject(rawSt) ? rawSt : {};
+        const outObj = isPlainObject(st.output) ? (st.output as Record<string, unknown>) : null;
+        const outAgent = isPlainObject(outObj?.agent)
+          ? (outObj!.agent as Record<string, unknown>)
+          : null;
         const outText = st.output !== undefined && st.output !== null ? JSON.stringify(st.output) : "";
         const errText = st.error ? String(st.error) : "";
         stageLogs.push({
@@ -4932,11 +5199,12 @@ export class ControlDOEngine {
           byte_offset: outText.length,
           progress_dropped: 0,
           tool_calls: 0,
-          model_calls: 0,
+          model_calls: outAgent ? 1 : 0,
           session_events_dropped: 0,
           scratch_commits: 0,
-          model_reported: null,
-          stop_reason: null,
+          model_reported:
+            typeof outAgent?.model_reported === "string" ? outAgent.model_reported : null,
+          stop_reason: typeof outAgent?.stop_reason === "string" ? outAgent.stop_reason : null,
         });
       }
     }

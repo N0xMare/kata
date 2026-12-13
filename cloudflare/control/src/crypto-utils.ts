@@ -682,9 +682,27 @@ export function mapStageStatusForGraph(
 
 export function inferGraphNodeKind(
   stageDef: Record<string, unknown> | undefined,
+  stageId = "",
 ): "agent" | "shell" | "effect" | "sleep" | "subworkflow" | "memory" | "join" {
-  if (!stageDef) return "shell";
+  if (!stageDef) {
+    return stageId.startsWith("__parallel_join_") ? "join" : "shell";
+  }
+  const synthesized =
+    typeof stageDef.synthesized === "string" ? stageDef.synthesized.toLowerCase() : "";
+  if (
+    synthesized === "parallel_join" ||
+    synthesized === "paralleljoin" ||
+    stageId.startsWith("__parallel_join_")
+  ) {
+    return "join";
+  }
   const op = isPlainObject(stageDef.op) ? stageDef.op : null;
+  const opAgent = typeof op?.agent === "string" ? op.agent.toLowerCase() : "";
+  if (opAgent === "shell") return "shell";
+  if (opAgent === "workspace_effect") return "effect";
+  if (opAgent === "sleep") return "sleep";
+  if (opAgent === "subworkflow") return "subworkflow";
+  if (opAgent === "memory_snapshot") return "memory";
   const opKind = typeof op?.kind === "string" ? op.kind.toLowerCase() : "";
   const exec = isPlainObject(op?.execute) ? op.execute : null;
   const execKind = typeof exec?.kind === "string" ? exec.kind.toLowerCase() : "";
@@ -696,7 +714,7 @@ export function inferGraphNodeKind(
   if (opKind.includes("memory")) return "memory";
   if (opKind.includes("join") || opKind.includes("gate")) return "join";
   const env = isPlainObject(stageDef.invocation_envelope) ? stageDef.invocation_envelope : null;
-  const agent = typeof env?.agent === "string" ? env.agent : typeof op?.agent === "string" ? op.agent : "";
+  const agent = typeof env?.agent === "string" ? env.agent : opAgent;
   if (agent && agent !== "shell" && agent !== "command") return "agent";
   const cls = isPlainObject(stageDef.execution_class) ? stageDef.execution_class : null;
   if (cls && String(cls.computation ?? "").toLowerCase().includes("model")) return "agent";

@@ -776,3 +776,166 @@ export function renderComparisonTableSafe<E extends SafeDomElement<E>>(
   table.appendChild(tbody);
   container.appendChild(table);
 }
+
+export interface ReadableStageOutput {
+  primary: string;
+  stderr: string | null;
+  model: string | null;
+  tokensLabel: string | null;
+  raw: string;
+  isStructuredEnvelope: boolean;
+}
+
+/**
+ * Unwrap a raw stage output string (which on Kata / ControlDO may be a
+ * structured JSON receipt envelope containing CAS blob references) into clean,
+ * human-readable text plus optional model/token metadata.
+ */
+export function extractReadableStageOutput(raw: string | null | undefined): ReadableStageOutput {
+  const source = typeof raw === "string" ? raw : "";
+  const trimmed = source.trim();
+  if (!trimmed) {
+    return {
+      primary: "",
+      stderr: null,
+      model: null,
+      tokensLabel: null,
+      raw: source,
+      isStructuredEnvelope: false,
+    };
+  }
+  if (!trimmed.startsWith("{")) {
+    return {
+      primary: source,
+      stderr: null,
+      model: null,
+      tokensLabel: null,
+      raw: source,
+      isStructuredEnvelope: false,
+    };
+  }
+
+  let obj: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      obj = parsed as Record<string, unknown>;
+    }
+  } catch {
+    return {
+      primary: source,
+      stderr: null,
+      model: null,
+      tokensLabel: null,
+      raw: source,
+      isStructuredEnvelope: false,
+    };
+  }
+  if (!obj) {
+    return {
+      primary: source,
+      stderr: null,
+      model: null,
+      tokensLabel: null,
+      raw: source,
+      isStructuredEnvelope: false,
+    };
+  }
+
+  // Detect Kata StageOutput API wrapper `{ execution_id, stage, output: ... }`
+  const inner =
+    obj.output && typeof obj.output === "object" && !Array.isArray(obj.output) && "stage" in obj
+      ? (obj.output as Record<string, unknown>)
+      : obj;
+
+  const isEnvelope =
+    "raw_output" in inner ||
+    "parsed" in inner ||
+    "content" in inner ||
+    "exit_code" in inner ||
+    "agent" in inner;
+
+  let model: string | null = null;
+  let tokensLabel: string | null = null;
+  const agentObj =
+    inner.agent && typeof inner.agent === "object" && !Array.isArray(inner.agent)
+      ? (inner.agent as Record<string, unknown>)
+      : null;
+  if (agentObj) {
+    if (typeof agentObj.model_reported === "string" && agentObj.model_reported.trim()) {
+      model = agentObj.model_reported.trim();
+    }
+    const usage =
+      agentObj.usage && typeof agentObj.usage === "object" && !Array.isArray(agentObj.usage)
+        ? (agentObj.usage as Record<string, unknown>)
+        : null;
+    if (usage) {
+      const inp = Number(usage.input ?? 0) + Number(usage.cache_read ?? 0) + Number(usage.cache_write ?? 0);
+      const out = Number(usage.output ?? 0);
+      if (inp > 0 || out > 0) {
+        tokensLabel = `${formatTokens(inp)} in · ${formatTokens(out)} out`;
+      }
+    }
+  }
+
+  const stderrText =
+    typeof inner.stderr === "string" && inner.stderr.trim().length > 0 ? inner.stderr.trim() : null;
+
+  if (!isEnvelope) {
+    return {
+      primary: JSON.stringify(inner, null, 2),
+      stderr: stderrText,
+      model,
+      tokensLabel,
+      raw: JSON.stringify(obj, null, 2),
+      isStructuredEnvelope: false,
+    };
+  }
+
+  let primary = "";
+  if (inner.parsed !== undefined && inner.parsed !== null) {
+    primary =
+      typeof inner.parsed === "string" ? inner.parsed : JSON.stringify(inner.parsed, null, 2);
+  } else if (typeof inner.content === "string" && inner.content.trim().length > 0) {
+    primary = inner.content.trim();
+  } else if (typeof inner.raw_output === "string" && inner.raw_output.trim().length > 0) {
+    primary = inner.raw_output.trim();
+  } else if (typeof inner.stdout === "string" && inner.stdout.trim().length > 0) {
+    primary = inner.stdout.trim();
+  } else if (typeof inner.exit_code === "number") {
+    primary = inner.exit_code === 0 ? "Completed with exit code 0 (no stdout)." : `Exited with code ${inner.exit_code}.`;
+  } else {
+    primary = JSON.stringify(inner, null, 2);
+  }
+
+  return {
+    primary,
+    stderr: stderrText,
+    model,
+    tokensLabel,
+    raw: JSON.stringify(obj, null, 2),
+    isStructuredEnvelope: true,
+  };
+}
+
+export function formatRelativeTime(atMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(atMs) || atMs <= 0) return "";
+  const deltaSec = Math.max(0, Math.floor((nowMs - atMs) / 1000));
+  if (deltaSec < 10) return "just now";
+  if (deltaSec < 60) return `${deltaSec}s ago`;
+  const mins = Math.floor(deltaSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+export function formatSandboxBadge(sandbox?: string | null): string | null {
+  if (!sandbox) return null;
+  const s = sandbox.trim().toLowerCase();
+  if (!s) return null;
+  if (s === "micro_vm" || s === "microvm" || s === "kvm") return "MicroVM";
+  if (s === "oci") return "OCI";
+  return sandbox;
+}

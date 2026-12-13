@@ -597,103 +597,73 @@ workflow(
     "stored bearer token must be normalized (no leading Bearer or whitespace)",
   );
 
-  await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "execution list");
-  await cdp.waitFor(`document.querySelector('.graph-stage svg') !== null`, "DAG SVG");
-  await cdp.waitFor(`document.body.innerText.includes('SSE: connected')`, "SSE connected");
+  await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "workflow runs list");
+  await cdp.waitFor(`document.querySelector('.graph-viewport svg') !== null`, "DAG SVG");
+  await cdp.waitFor(`document.querySelector('.brand .conn-state')?.textContent === 'Live'`, "live stream connected");
 
-  // Select `cockpit-candidate-wf` and verify Timeline & Logs, Diff, Escrow, and Park.
+  // Select `cockpit-candidate-wf` and verify Overview stages, Changes (2) read-only diff, and Stage click.
   await cdp.evalJs(`(() => {
     const btn = Array.from(document.querySelectorAll('.run-item')).find((b) => b.textContent.includes('cockpit-candidate-wf'));
     btn.click();
   })()`);
   await cdp.waitFor(
-    `document.querySelector('.control-bar')?.textContent?.includes('cockpit-candidate-wf')`,
+    `document.querySelector('.run-bar')?.textContent?.includes('cockpit-candidate-wf')`,
     "candidate workflow selected",
   );
-  await cdp.waitFor(`document.querySelector('.escrow-bar:not(.hidden)') !== null`, "escrow bar");
   await cdp.waitFor(
-    `document.querySelector('.inspector-tabs')?.textContent?.includes('Diff (2)')`,
-    "Diff (2) tab",
+    `document.querySelector('.inspector-head')?.textContent?.includes('Changes (2)')`,
+    "Changes (2) toggle rendered when diff exists",
   );
 
-  const timelineText = await cdp.evalJs(`document.querySelector('.inspector-body')?.textContent || ''`);
-  assert.ok(timelineText.includes("Event & Tool-Call Timeline"), "timeline heading rendered");
-  assert.ok(timelineText.includes("stage_transition"), "stage transitions rendered");
-
-  // Switch to Candidate Diff tab.
+  // Switch to read-only Changes diff view.
   await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.tab-btn')).find((b) => b.textContent.startsWith('Diff')).click();
+    Array.from(document.querySelectorAll('.inspector-head button')).find((b) => b.textContent.startsWith('Changes')).click();
   })()`);
   await cdp.waitFor(`document.querySelector('.diff-viewer') !== null`, "diff viewer");
   const diffLines = await cdp.evalJs(`document.querySelectorAll('.diff-viewer .diff-line').length`);
   assert.ok(diffLines > 0, `expected >0 rendered diff lines, got ${diffLines}`);
 
-  // Switch to Escrow tab.
-  await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.tab-btn')).find((b) => b.textContent === 'Escrow').click();
-  })()`);
-  await cdp.waitFor(
-    `(document.querySelector('.inspector-body')?.textContent || '').includes('slice-cock')`,
-    "escrow slice rendered",
+  // Verify Promote / Park / Escrow bloat are absent from the clean observability UI.
+  const barButtons = await cdp.evalJs(
+    `Array.from(document.querySelectorAll('.run-bar-actions button')).map((b) => b.textContent)`,
   );
+  assert.ok(!barButtons.includes("Promote") && !barButtons.includes("Park"), `unexpected workspace mutation buttons: ${JSON.stringify(barButtons)}`);
 
-  // Switch to Compare tab and verify side-by-side comparison table renders cleanly.
-  await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.tab-btn')).find((b) => b.textContent === 'Compare').click();
-  })()`);
-  await cdp.waitFor(
-    `document.querySelectorAll('.compare-table tbody tr').length === 2`,
-    "compare table rendered with 2 executions",
-  );
-
-  // Trigger Park mutation and verify both UI update and independent git ref creation.
-  nextPromptText = "cockpit-e2e-parked";
-  await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.control-actions button'))
-      .find((b) => b.textContent === 'Park' && !b.disabled)
-      .click();
-  })()`);
-  await cdp.waitFor(
-    `(document.querySelector('.control-bar')?.textContent || '').includes('parked:')`,
-    "parked badge",
-  );
-  const gitRefs = execFileSync("git", ["show-ref"], { cwd: repoDir }).toString();
-  assert.ok(
-    gitRefs.includes(`${candSha} refs/heads/parked/cockpit-e2e-parked`),
-    `expected parked ref in git:\n${gitRefs}`,
-  );
-
-  // Select `cockpit-live-dag` and verify Pause -> Stop REST mutations + UI updates.
+  // Select `cockpit-live-dag` and verify global active safety pill + per-run Pause -> Stop REST mutations.
   await cdp.evalJs(`(() => {
     Array.from(document.querySelectorAll('.run-item'))
       .find((b) => b.textContent.includes('cockpit-live-dag'))
       .click();
   })()`);
   await cdp.waitFor(
-    `document.querySelector('.control-bar')?.textContent?.includes('cockpit-live-dag')`,
+    `document.querySelector('.run-bar')?.textContent?.includes('cockpit-live-dag')`,
     "live dag selected",
   );
+  await cdp.waitFor(
+    `document.querySelector('.global-safety:not(.hidden)') !== null`,
+    "global safety pill visible while run is active",
+  );
   await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.control-actions button'))
+    Array.from(document.querySelectorAll('.run-bar-actions button'))
       .find((b) => b.textContent === 'Pause')
       .click();
   })()`);
   await cdp.waitFor(
-    `(document.querySelector('.control-bar')?.textContent || '').includes('paused')`,
+    `(document.querySelector('.run-bar')?.textContent || '').includes('paused')`,
     "paused badge",
   );
   await cdp.evalJs(`(() => {
-    Array.from(document.querySelectorAll('.control-actions button'))
+    Array.from(document.querySelectorAll('.run-bar-actions button'))
       .find((b) => b.textContent === 'Stop')
       .click();
   })()`);
   await cdp.waitFor(
-    `(document.querySelector('.control-bar')?.textContent || '').includes('cancelled')`,
+    `(document.querySelector('.run-bar')?.textContent || '').includes('cancelled')`,
     "cancelled badge",
   );
 
-  const finalSse = await cdp.evalJs(`document.querySelector('.brand .run-meta')?.textContent`);
-  assert.equal(finalSse, "SSE: connected");
+  const finalSse = await cdp.evalJs(`document.querySelector('.brand .conn-state')?.textContent`);
+  assert.equal(finalSse, "Live");
 
   // Security proof: with real `kata.web.apiUrl` + `kata.web.token` persisted in
   // localStorage, visiting `?api=https://attacker.invalid` MUST NOT auto-connect,
@@ -709,7 +679,7 @@ workflow(
     urlInput: document.querySelector('#api-url')?.value,
     tokenInput: document.querySelector('#api-token')?.value,
     storedUrl: localStorage.getItem('kata.web.apiUrl'),
-    sse: document.querySelector('.brand .run-meta')?.textContent,
+    sse: document.querySelector('.brand .conn-state')?.textContent,
   }))()`);
   assert.equal(attackerState.urlInput, "https://attacker.invalid");
   assert.equal(attackerState.tokenInput, "", "saved bearer token must NOT populate under ?api=");
@@ -718,7 +688,7 @@ workflow(
     ctrl.url,
     "localStorage kata.web.apiUrl must NOT be overwritten by ?api= before Connect",
   );
-  assert.equal(attackerState.sse, "SSE: disconnected", "?api= must NOT auto-connect");
+  assert.equal(attackerState.sse, "Offline", "?api= must NOT auto-connect");
   assert.deepEqual(
     allRequestUrls.filter((u) => {
       try {
@@ -740,19 +710,23 @@ workflow(
   const badSchemeState = await cdp.evalJs(`(() => ({
     urlInput: document.querySelector('#api-url')?.value,
     tokenInput: document.querySelector('#api-token')?.value,
-    sse: document.querySelector('.brand .run-meta')?.textContent,
+    sse: document.querySelector('.brand .conn-state')?.textContent,
   }))()`);
   assert.equal(badSchemeState.urlInput, ctrl.url, "javascript: ?api= must be rejected");
   assert.equal(badSchemeState.tokenInput, "", "invalid ?api= must not pre-populate token");
-  assert.equal(badSchemeState.sse, "SSE: disconnected", "invalid ?api= must not auto-connect");
+  assert.equal(badSchemeState.sse, "Offline", "invalid ?api= must not auto-connect");
 
   // Same-origin embedded Cockpit proof: restart kata-control with ZERO CORS
   // configuration (`KATA_CORS_ORIGIN` unset) and load `http://127.0.0.1:<port>/`
   // directly in headless Chromium to verify embedded assets, strict CSP, ETag
   // 304, same-origin default `#api-url`, and authenticated API/SSE with zero
   // CORS headers needed.
+  const exited = new Promise((resolve) => {
+    if (ctrl.proc.exitCode !== null || ctrl.proc.signalCode !== null) resolve();
+    else ctrl.proc.once("exit", resolve);
+  });
   ctrl.proc.kill("SIGTERM");
-  await new Promise((r) => setTimeout(r, 500));
+  await exited;
   const embeddedCtrl = await spawnControl("");
 
   const htmlRes = await fetch(`${embeddedCtrl.url}/`);
@@ -798,13 +772,13 @@ workflow(
     `document.querySelector('.modal-backdrop.hidden') !== null`,
     "embedded same-origin connect modal closed",
   );
-  await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "embedded execution list");
-  await cdp.waitFor(`document.querySelector('.graph-stage svg') !== null`, "embedded DAG SVG");
-  await cdp.waitFor(`document.body.innerText.includes('SSE: connected')`, "embedded SSE connected");
+  await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "embedded workflow runs list");
+  await cdp.waitFor(`document.querySelector('.graph-viewport svg') !== null`, "embedded DAG SVG");
+  await cdp.waitFor(`document.querySelector('.brand .conn-state')?.textContent === 'Live'`, "embedded live stream connected");
   assert.deepEqual(
     sameOriginCorsHeaders,
     [],
-    `same-origin embedded cockpit must require zero CORS headers: ${JSON.stringify(sameOriginCorsHeaders)}`,
+    `same-origin embedded web UI must require zero CORS headers: ${JSON.stringify(sameOriginCorsHeaders)}`,
   );
 
   const realFailedRequests = failedRequests.filter(
@@ -816,7 +790,7 @@ workflow(
   assert.deepEqual(httpErrors, [], `HTTP >= 400 errors: ${JSON.stringify(httpErrors)}`);
 
   console.log(
-    `web browser_smoke: PASS (diffLines=${diffLines}, parkedRef=refs/heads/parked/cockpit-e2e-parked, sse=${finalSse}, apiQueryGuarded=true, embeddedSameOrigin=true, corsHeadersOnSameOrigin=0, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
+    `web browser_smoke: PASS (diffLines=${diffLines}, live=${finalSse}, apiQueryGuarded=true, embeddedSameOrigin=true, corsHeadersOnSameOrigin=0, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
   );
 } finally {
   if (cdp) cdp.close();

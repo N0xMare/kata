@@ -1,11 +1,13 @@
 import type { ExecutionGraph, GraphEdge, GraphLoop, GraphNode } from "./api";
 
-export const NODE_W = 204;
-export const NODE_H = 82;
-const COL_GAP = 88;
-const ROW_GAP = 42;
-const PAD_X = 48;
-const PAD_Y = 54;
+export const NODE_W = 216;
+export const NODE_H = 84;
+export const JOIN_W = 84;
+export const JOIN_H = 34;
+const COL_GAP = 56;
+const ROW_GAP = 28;
+const PAD_X = 32;
+const PAD_Y = 48;
 
 export interface PositionedNode {
   node: GraphNode;
@@ -39,10 +41,14 @@ export interface GraphLayout {
   loopBoxes: LoopBox[];
 }
 
+export function isCompactJoinNode(node: GraphNode): boolean {
+  return node.kind === "join" || node.id.startsWith("__parallel_join_");
+}
+
 /**
- * Deterministic left-to-right layered layout supporting both acyclic DAGs and
- * cyclic review loops (`loop_back` edges are ignored during layering and drawn
- * as smooth sweeping return arcs underneath the loop span).
+ * Deterministic left-to-right layered layout supporting acyclic DAGs, parallel
+ * fan-out/fan-in joins, and cyclic review loops (`loop_back` edges are ignored
+ * during layering and drawn as smooth sweeping return arcs underneath).
  */
 export function computeGraphLayout(graph: ExecutionGraph): GraphLayout {
   const nodeMap = new Map<string, GraphNode>();
@@ -82,14 +88,13 @@ export function computeGraphLayout(graph: ExecutionGraph): GraphLayout {
       if (rem === 0) queue.push(next);
     }
   }
-  // Fallback for any disconnected or cycle-locked node
   for (const n of graph.nodes) {
     if (!visited.has(n.id)) {
       layerOf.set(n.id, layerOf.get(n.id) ?? 0);
     }
   }
 
-  // Group nodes by layer
+  // Group nodes by layer (sorted deterministically so fan-out lanes stay ordered)
   const columns = new Map<number, GraphNode[]>();
   let maxLayer = 0;
   for (const n of graph.nodes) {
@@ -100,44 +105,79 @@ export function computeGraphLayout(graph: ExecutionGraph): GraphLayout {
     columns.set(l, list);
   }
 
-  let maxRows = 1;
-  for (const list of columns.values()) {
-    if (list.length > maxRows) maxRows = list.length;
-  }
-
-  const contentHeight = maxRows * NODE_H + (maxRows - 1) * ROW_GAP;
-  const posById = new Map<string, PositionedNode>();
-  const positionedNodes: PositionedNode[] = [];
-
+  const colWidths: number[] = [];
+  const colHeights: number[] = [];
+  let contentHeight = NODE_H;
   for (let col = 0; col <= maxLayer; col++) {
     const list = columns.get(col) ?? [];
-    const colHeight = list.length * NODE_H + Math.max(0, list.length - 1) * ROW_GAP;
-    const offsetY = PAD_Y + (contentHeight - colHeight) / 2;
-    list.forEach((node, idx) => {
-      const x = PAD_X + col * (NODE_W + COL_GAP);
-      const y = offsetY + idx * (NODE_H + ROW_GAP);
-      const pn: PositionedNode = { node, x, y, w: NODE_W, h: NODE_H, layer: col };
-      posById.set(node.id, pn);
-      positionedNodes.push(pn);
+    let cw = 0;
+    let ch = 0;
+    list.forEach((n, idx) => {
+      const compact = isCompactJoinNode(n);
+      cw = Math.max(cw, compact ? JOIN_W : NODE_W);
+      ch += compact ? JOIN_H : NODE_H;
+      if (idx > 0) ch += ROW_GAP;
     });
+    colWidths.push(cw || NODE_W);
+    colHeights.push(ch);
+    contentHeight = Math.max(contentHeight, ch);
   }
 
-  // Loop group frames
+  const colX: number[] = [];
+  let cursorX = PAD_X;
+  for (let col = 0; col <= maxLayer; col++) {
+    colX.push(cursorX);
+    cursorX += colWidths[col] + COL_GAP;
+  }
+
+  const posById = new Map<string, PositionedNode>();
+  const positionedNodes: PositionedNode[] = [];
+  for (let col = 0; col <= maxLayer; col++) {
+    const list = columns.get(col) ?? [];
+    const offsetY = PAD_Y + (contentHeight - colHeights[col]) / 2;
+    let cursorY = offsetY;
+    for (const node of list) {
+      const compact = isCompactJoinNode(node);
+      const w = compact ? JOIN_W : NODE_W;
+      const h = compact ? JOIN_H : NODE_H;
+      const x = colX[col] + (colWidths[col] - w) / 2;
+      const pn: PositionedNode = { node, x, y: cursorY, w, h, layer: col };
+      posById.set(node.id, pn);
+      positionedNodes.push(pn);
+      cursorY += h + ROW_GAP;
+    }
+  }
+
+  // Loop group frames (include all stages tagged with this loop id as well as worker/reviewer)
   const loopBoxes: LoopBox[] = [];
   for (const loop of graph.loops) {
-    const wNode = posById.get(loop.worker_stage);
-    const rNode = posById.get(loop.reviewer_stage);
-    if (!wNode || !rNode) continue;
-    const minX = Math.min(wNode.x, rNode.x) - 18;
-    const maxX = Math.max(wNode.x + wNode.w, rNode.x + rNode.w) + 18;
-    const minY = Math.min(wNode.y, rNode.y) - 24;
-    const maxY = Math.max(wNode.y + wNode.h, rNode.y + rNode.h) + 18;
+    const members: PositionedNode[] = [];
+    for (const pn of positionedNodes) {
+      if (
+        pn.node.in_loop === loop.id ||
+        pn.node.id === loop.worker_stage ||
+        pn.node.id === loop.reviewer_stage
+      ) {
+        members.push(pn);
+      }
+    }
+    if (members.length === 0) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const m of members) {
+      minX = Math.min(minX, m.x);
+      maxX = Math.max(maxX, m.x + m.w);
+      minY = Math.min(minY, m.y);
+      maxY = Math.max(maxY, m.y + m.h);
+    }
     loopBoxes.push({
       loop,
-      x: minX,
-      y: minY,
-      w: maxX - minX,
-      h: maxY - minY,
+      x: minX - 22,
+      y: minY - 34,
+      w: maxX - minX + 44,
+      h: maxY - minY + 56,
     });
   }
 
@@ -149,15 +189,14 @@ export function computeGraphLayout(graph: ExecutionGraph): GraphLayout {
     if (!from || !to) continue;
 
     if (edge.kind === "loop_back") {
-      // Smooth curved arc sweeping underneath from reviewer -> worker
       const startX = from.x + from.w / 2;
       const startY = from.y + from.h;
       const endX = to.x + to.w / 2;
       const endY = to.y + to.h;
-      const arcDepth = 68;
+      const arcDepth = 74;
       const ctrlY = Math.max(startY, endY) + arcDepth;
-      extraBottom = Math.max(extraBottom, arcDepth + 36);
-      const path = `M ${startX} ${startY} C ${startX} ${ctrlY}, ${endX} ${ctrlY}, ${endX} ${endY + 4}`;
+      extraBottom = Math.max(extraBottom, arcDepth + 44);
+      const path = `M ${startX} ${startY} C ${startX} ${ctrlY}, ${endX} ${ctrlY}, ${endX} ${endY + 5}`;
       positionedEdges.push({
         edge,
         path,
@@ -169,26 +208,26 @@ export function computeGraphLayout(graph: ExecutionGraph): GraphLayout {
       const startY = from.y + from.h / 2;
       const endX = to.x;
       const endY = to.y + to.h / 2;
-      const dx = Math.max(42, Math.abs(endX - startX) * 0.48);
+      const dx = Math.max(40, Math.abs(endX - startX) * 0.48);
       const path = `M ${startX} ${startY} C ${startX + dx} ${startY}, ${endX - dx} ${endY}, ${endX - 4} ${endY}`;
       positionedEdges.push({
         edge,
         path,
         labelX: (startX + endX) / 2,
-        labelY: (startY + endY) / 2 - 10,
+        labelY: (startY + endY) / 2 - 11,
       });
     }
   }
 
-  const width = Math.max(
-    640,
-    PAD_X * 2 + (maxLayer + 1) * NODE_W + maxLayer * COL_GAP,
-  );
-  const height = Math.max(320, PAD_Y * 2 + contentHeight + extraBottom);
+  const totalW =
+    graph.nodes.length === 0
+      ? 640
+      : Math.max(520, cursorX - COL_GAP + PAD_X);
+  const totalH = Math.max(300, PAD_Y * 2 + contentHeight + extraBottom);
 
   return {
-    width,
-    height,
+    width: totalW,
+    height: totalH,
     nodes: positionedNodes,
     edges: positionedEdges,
     loopBoxes,

@@ -3159,21 +3159,45 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
 
   const graph = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/graph", viewerTok)).json()) as {
     status: string;
-    nodes: Array<{ id: string; state: string }>;
-    edges: Array<{ from: string; to: string }>;
+    nodes: Array<{
+      id: string;
+      state: string;
+      iterations: number;
+      worker_id: string | null;
+      duration_ms: number | null;
+      sandbox: string | null;
+    }>;
+    edges: Array<{ from: string; to: string; active: boolean; traversed_count: number }>;
   };
   assert.equal(graph.status, "completed");
   assert.equal(graph.nodes.length, 3);
   assert.equal(graph.edges.length, 2);
   assert.ok(graph.nodes.every((n) => n.state === "completed"));
+  assert.ok(graph.nodes.every((n) => n.iterations >= 1), "completed stages must report >=1 iteration");
+  assert.ok(
+    graph.nodes.every((n) => typeof n.worker_id === "string" && n.worker_id.length > 0),
+    `dispatched stages must report friendly worker name: ${JSON.stringify(graph.nodes)}`,
+  );
+  assert.ok(
+    graph.nodes.every((n) => typeof n.duration_ms === "number" && n.duration_ms >= 0),
+    `completed stages must report duration_ms: ${JSON.stringify(graph.nodes)}`,
+  );
+  assert.ok(
+    graph.edges.every((e) => e.active === false && e.traversed_count >= 1),
+    `completed edges must not remain active: ${JSON.stringify(graph.edges)}`,
+  );
 
   const timeline = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/timeline", viewerTok)).json()) as {
     execution_id: string;
-    events: unknown[];
+    events: Array<{ stage?: string | null; detail?: string | null }>;
     stage_logs: unknown[];
   };
   assert.equal(timeline.execution_id, "exec-dag-1");
   assert.ok(timeline.events.length >= 2);
+  assert.ok(
+    timeline.events.some((e) => e.stage === "deploy" && String(e.detail ?? "").includes("dispatched")),
+    `timeline must include stage-attributed dispatch events: ${JSON.stringify(timeline.events)}`,
+  );
   assert.equal(timeline.stage_logs.length, 3);
 
   const stageOut = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/stages/deploy/output", viewerTok)).json()) as {

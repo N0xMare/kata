@@ -27,12 +27,15 @@ export interface ExecutionSummary {
   finished_at_ms?: number | null;
   worker_id: string;
   running_cost_micro_usd?: number;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
   error?: string | null;
   pause_reason?: string | null;
 }
 
 export interface WorkerSnapshot {
   id: string;
+  name?: string | null;
   transport: string;
   capabilities: string[];
   alive: boolean;

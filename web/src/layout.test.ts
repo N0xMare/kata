@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { computeGraphLayout, NODE_H, NODE_W } from "./layout.ts";
+import { computeGraphLayout, JOIN_H, JOIN_W, NODE_H, NODE_W } from "./layout.ts";
 import type { ExecutionGraph, GraphNode } from "./api.ts";
 
 function makeNode(id: string, overrides: Partial<GraphNode> = {}): GraphNode {
@@ -181,5 +181,48 @@ describe("computeGraphLayout", () => {
     assert.equal(layout.nodes.length, 0);
     assert.equal(layout.edges.length, 0);
     assert.ok(layout.width > 0 && layout.height > 0);
+  });
+
+  it("renders synthetic parallel join nodes using compact pill geometry", () => {
+    const graph: ExecutionGraph = {
+      execution_id: "exec-join",
+      workflow_name: "fanout",
+      status: "completed",
+      paused: false,
+      pause_reason: null,
+      submitted_at_ms: 1000,
+      started_at_ms: 1000,
+      finished_at_ms: 2000,
+      elapsed_ms: 1000,
+      running_cost_micro_usd: 0,
+      error: null,
+      is_cyclic: false,
+      nodes: [
+        makeNode("lane_0", { state: "completed" }),
+        makeNode("lane_1", { state: "completed" }),
+        makeNode("__parallel_join_0", { kind: "join", state: "completed" }),
+      ],
+      edges: [
+        { from: "lane_0", to: "__parallel_join_0", kind: "normal", label: null, active: false, traversed_count: 1 },
+        { from: "lane_1", to: "__parallel_join_0", kind: "normal", label: null, active: false, traversed_count: 1 },
+      ],
+      loops: [],
+      pending_approvals: [],
+      stats: {
+        total_stages: 3,
+        active_stages: 0,
+        completed_stages: 3,
+        failed_stages: 0,
+        workers_alive: 1,
+        slots_total: 2,
+        active_assignments: 0,
+      },
+    };
+
+    const layout = computeGraphLayout(graph);
+    const join = layout.nodes.find((n) => n.node.id === "__parallel_join_0")!;
+    assert.equal(join.w, JOIN_W);
+    assert.equal(join.h, JOIN_H);
+    assert.equal(join.layer, 1);
   });
 });

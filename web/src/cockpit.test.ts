@@ -12,8 +12,11 @@ import {
   createCockpitStreamState,
   createSseBuffer,
   DEFAULT_API_URL,
+  extractReadableStageOutput,
   feedSseChunk,
   formatBurnRate,
+  formatRelativeTime,
+  formatSandboxBadge,
   formatTokens,
   formatUsd,
   MAX_LIVE_EVENTS,
@@ -1059,5 +1062,45 @@ describe("connect flow hygiene: token normalization, same-origin default, error 
       (globalThis as { WebSocket?: unknown }).WebSocket = prevWs;
       (globalThis as { fetch?: unknown }).fetch = prevFetch;
     }
+  });
+});
+
+describe("readable stage output unwrapping and compact display helpers", () => {
+  it("unwraps structured Kata agent/shell receipt envelopes into clean output + model + tokens", () => {
+    const raw = JSON.stringify({
+      agent: {
+        adapter: "nanocode_anthropic",
+        model_reported: "claude-sonnet-5-5",
+        usage: { input: 4, cache_write: 8617, cache_read: 0, output: 22 },
+      },
+      content: '{"ok": true, "env": "prod-stack-b"}',
+      parsed: { env: "prod-stack-b", ok: true },
+      raw_output: '{"ok": true, "env": "prod-stack-b"}',
+      exit_code: 0,
+      ok: true,
+    });
+    const out = extractReadableStageOutput(raw);
+    assert.equal(out.isStructuredEnvelope, true);
+    assert.equal(out.model, "claude-sonnet-5-5");
+    assert.equal(out.tokensLabel, "8.6k in · 22 out");
+    assert.ok(out.primary.includes('"env": "prod-stack-b"'));
+    assert.ok(!out.primary.includes("nanocode_anthropic"), "clean view hides internal envelope metadata");
+    assert.ok(out.raw.includes("nanocode_anthropic"), "raw view preserves full JSON");
+
+    const plain = extractReadableStageOutput("hello stdout");
+    assert.equal(plain.isStructuredEnvelope, false);
+    assert.equal(plain.primary, "hello stdout");
+    assert.equal(plain.model, null);
+  });
+
+  it("formats relative timestamps and sandbox isolation badges cleanly", () => {
+    const now = 1_700_000_000_000;
+    assert.equal(formatRelativeTime(now - 3_000, now), "just now");
+    assert.equal(formatRelativeTime(now - 42_000, now), "42s ago");
+    assert.equal(formatRelativeTime(now - 5 * 60_000, now), "5m ago");
+    assert.equal(formatRelativeTime(now - 3 * 3600_000, now), "3h ago");
+    assert.equal(formatSandboxBadge("micro_vm"), "MicroVM");
+    assert.equal(formatSandboxBadge("oci"), "OCI");
+    assert.equal(formatSandboxBadge(null), null);
   });
 });
