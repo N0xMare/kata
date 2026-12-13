@@ -1692,8 +1692,8 @@ fn program_hash_is_stable_at_schema_11() {
     let program = build_program(PROGRAM_HASH_GOLDEN_FIXTURE);
     assert_eq!(
         program.program_hash.to_string(),
-        "58e9ac0b21e25e8d22cb7d74a9593d7c80208cf7b81b21fec7d1deb13272cbac",
-        "program_hash rotated unexpectedly — after the deliberate schema-11 / v0.0.3 re-baseline, \
+        "70bd2247ec1c5d3383aef6c40928f33fa7c819d7def582da6e8fefea23e815b3",
+        "program_hash rotated unexpectedly — after the deliberate schema-11 / v0.0.4 re-baseline, \
          only an intended IR/schema/version change may rotate this pin; recheck that no field was \
          added and no placement brand leaked into the hash material"
     );

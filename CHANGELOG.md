@@ -16,6 +16,67 @@ between releases to accumulate changes as they land.
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-12
+
+Production-hardened hybrid Cloudflare Edge `ControlDO` + Linux fleet execution,
+first-class Cloudflare Access authentication across browser, CLI, and MCP surfaces,
+unified `ControlDO` `/api/v1/ops/*` MCP/SDK bridge, native NixOS 26.11 containment
+compatibility, and a redesigned graph-first **Kata Web UI**.
+
+### Added
+
+- **Redesigned graph-first Kata Web UI (`web/`, embedded `crates/api/web-dist`):**
+  - Replaced the cluttered internal Cockpit debugger with a calm, Linear-inspired
+    3-zone live workflow monitor (`Runs` sidebar, dot-grid interactive pan/zoom/auto-fit
+    DAG & cyclic-loop canvas, and contextual Stage/Overview inspector).
+  - First-class visual loop frames (`LOOP · iter X / Y`), sweeping return arcs,
+    iteration badges (`×N`), compact `Join` pills for parallel fan-in, automatic
+    unwrapping of structured stage receipt JSON (with a `Raw JSON` toggle), and a
+    quiet topbar `Workers` popover.
+  - Restrained safety controls: per-run **Pause / Resume** and **Stop**, global
+    **Pause all / Stop all** pill only while runs are active, and contextual
+    **Approve / Reject** cards only when a stage is waiting on a human gate.
+- **Cloudflare Access Service Auth in `KataClient`, `kata` CLI, and `kata mcp`:**
+  - Added secret-redacting `CfAccessServiceToken` and `KataClient::with_auth`, plus
+    `cf_access_client_id_file` / `cf_access_client_secret_file` on saved contexts
+    (`kata context set --cf-access-client-id-file ... --cf-access-client-secret-file ...`)
+    and `KATA_CF_ACCESS_CLIENT_{ID,SECRET}_FILE` environment overrides (fail-closed on
+    half-configured pairs).
+  - All `kata` operator subcommands (`status`, `workers`, `approvals`, `list`, `run`,
+    `watch`, `report`, `explain`, etc.) and `kata mcp` inherit saved context credentials
+    automatically.
+- **Fail-closed Cloudflare Access browser owner-email auth (`ControlDO` + Web UI):**
+  - `KATA_CF_ACCESS_OWNER_EMAILS` with HMAC-SHA256 edge-to-DO header signing allows
+    authenticated browser sessions behind Cloudflare Access to enter the Web UI and
+    `/api/v1/events/ws` directly with zero secondary bearer token while refusing header
+    spoofing and privilege escalation.
+- **`ControlDO` unified `POST /api/v1/ops/:operation` MCP/SDK bridge & live telemetry:**
+  - Added per-operation `/api/v1/ops/*` WASM RBAC rules in `kata-control-core` and
+    implemented `cluster_status`, `list`, `observe`, `run`, `wait`, `pause`, `resume`,
+    `cancel`, `stage_output`, `candidate_diff`, `check`, `approve`, and `reject` plus
+    `GET /api/v1/system/status` in `ControlDO`.
+  - Wired live `ControlDO` ↔ `kata-gateway` model slices (`KATA_GATEWAY_CONTROL_TOKEN`,
+    `KATA_GATEWAY_TUNNEL_DATA_URLS`, `KATA_AGENTS_JSON`, fail-closed pre-dispatch grant
+    + pre-settlement revoke, `adopted_gateway_marks`, and scope freeze on unknown usage).
+  - Upgraded `ControlDO` `/graph` and `/timeline` projections with per-stage dispatch
+    telemetry (`duration_ms`, friendly worker names, `OCI`/`MicroVM` sandbox isolation,
+    `model_reported`, `iterations`, `join` node kind, branch tags, and `loop_back` arcs).
+
+### Fixed
+
+- **Cloudflare `ControlDO` microVM placement, R2 CAS `429` bursts, and edge animation:**
+  - Fixed `ControlDO` microVM containment placement to read `policies.sandbox.isolation`
+    and deduplicated concurrent CAS uploads via `208 Already Reported` with bounded
+    worker retry backoff.
+  - Fixed completed graph edges remaining `active: true` on `ControlDO`.
+- **Native NixOS containment and CI release workflow portability:**
+  - Resolved host commands portably via `PATH` (`cat`, `strace`, `true`), preserved
+    `NIX_LD` in `drift_env`, matched `oci_runtime_live` AppArmor assertions to actual
+    kernel userns posture, promoted the `A1-capability-regain` live OCI proof to `Runs`,
+    and removed `/bin/sleep` from `hostile_interpreter`.
+  - Fixed release CI toolchain channel selection, PyPI trusted-publishing gating, and
+    `gh release upload --repo` flag.
+
 ## [0.0.3] - 2026-12-09
 
 Zero-trust in-capsule agent execution (ADR 0003 S4), full-capability Cloudflare Edge
