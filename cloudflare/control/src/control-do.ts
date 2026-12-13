@@ -162,6 +162,7 @@ export class ControlDOEngine {
   readonly wsHost: WebSocketHostAdapter | null;
 
   private readonly nowFn: () => number;
+  private readonly bootedAtMs: number;
   private readonly rngHexFn: () => string;
   private readonly socketMeta = new WeakMap<WebSocketLike, WsSessionMeta>();
   // Used ONLY when `wsHost === null` (non-hibernating test mode without DO WebSocket host).
@@ -238,6 +239,7 @@ export class ControlDOEngine {
     this.alarmScheduler = alarmScheduler;
     this.wsHost = wsHost;
     this.nowFn = config.nowFn ?? (() => Date.now());
+    this.bootedAtMs = this.nowFn();
     this.rngHexFn = config.rngHexFn ?? defaultRngHex32;
     this.initSchema();
   }
@@ -6049,6 +6051,8 @@ export class ControlDOEngine {
         events_ws: true,
         schema_version: CONTROL_DO_SCHEMA_VERSION,
         version: CONTROL_VERSION,
+        last_updated_millis: nowMs,
+        subsystems: [],
       });
     }
 
@@ -6134,6 +6138,17 @@ export class ControlDOEngine {
         version: CONTROL_VERSION,
         schema_version: CONTROL_DO_SCHEMA_VERSION,
         expected_release: this.config.expectedRelease,
+      });
+    }
+
+    // ── GET /api/v1/system/status (Viewer — KataClient::system_status / `kata status`) ──
+    if (request.method === "GET" && path === "/api/v1/system/status") {
+      return jsonResponse({
+        node_id: "control-do",
+        process_mode: "cloudflare-do",
+        recovery_state: "ready",
+        ready: true,
+        uptime_seconds: Math.max(0, Math.floor((nowMs - this.bootedAtMs) / 1000)),
       });
     }
 

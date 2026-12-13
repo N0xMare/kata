@@ -3212,6 +3212,14 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   assert.equal((await apiCall("GET", "/api/v1/escrow", viewerTok)).status, 200);
   assert.equal((await apiCall("GET", "/api/v1/executions/exec-dag-1/escrow", viewerTok)).status, 200);
   assert.equal((await apiCall("GET", "/api/v1/agents", viewerTok)).status, 200);
+  const sysStatus = (await (await apiCall("GET", "/api/v1/system/status", viewerTok)).json()) as {
+    node_id: string;
+    ready: boolean;
+    uptime_seconds: number;
+  };
+  assert.equal(sysStatus.node_id, "control-do");
+  assert.equal(sysStatus.ready, true);
+  assert.ok(typeof sysStatus.uptime_seconds === "number");
 
   // 9. Verify unified POST /api/v1/ops/:operation MCP/SDK contract + RBAC enforcement.
   const csEnv = (await (await apiCall("POST", "/api/v1/ops/cluster_status", viewerTok, {})).json()) as {

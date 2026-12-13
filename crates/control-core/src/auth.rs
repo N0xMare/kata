@@ -114,6 +114,7 @@ pub fn normalize_api_route(raw_path: &str) -> String {
     match segs.as_slice() {
         ["api", "v1", "health"] => "/api/v1/health".to_owned(),
         ["api", "v1", "version"] => "/api/v1/version".to_owned(),
+        ["api", "v1", "system", "status"] => "/api/v1/system/status".to_owned(),
         ["api", "v1", "cluster", "status"] => "/api/v1/cluster/status".to_owned(),
         ["api", "v1", "nodes"] => "/api/v1/nodes".to_owned(),
         ["api", "v1", "nodes", "admit"] => "/api/v1/nodes/admit".to_owned(),
@@ -183,6 +184,7 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             "GET",
             "/api/v1/health"
             | "/api/v1/version"
+            | "/api/v1/system/status"
             | "/api/v1/cluster/status"
             | "/api/v1/nodes"
             | "/api/v1/workers"
@@ -765,6 +767,12 @@ mod tests {
                 "POST",
                 "/api/v1/ops/cluster_status",
                 "/api/v1/ops/cluster_status",
+                ApiScope::Viewer,
+            ),
+            (
+                "GET",
+                "/api/v1/system/status",
+                "/api/v1/system/status",
                 ApiScope::Viewer,
             ),
             (

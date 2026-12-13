@@ -88,7 +88,7 @@ fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T
 }
 
 fn client(api_url: &str) -> Result<KataClient> {
-    KataClient::new_with_env_token(api_url.to_string()).context("building the kata API client")
+    super::context::client_for_url(api_url).context("building the kata API client")
 }
 
 /// Map a terminal execution record onto the process exit contract.

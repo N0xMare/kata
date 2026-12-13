@@ -1902,7 +1902,7 @@ async fn resolve_facts(
 ) -> Result<Option<DeploymentFacts>> {
     if let Some(target) = against {
         if target.starts_with("http://") || target.starts_with("https://") {
-            let client = KataClient::new_with_env_token(target)?;
+            let client = context::client_for_url(target)?;
             let facts = client.deployment_facts().await?;
             return Ok(Some(facts));
         }

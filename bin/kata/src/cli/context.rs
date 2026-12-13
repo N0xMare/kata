@@ -224,6 +224,68 @@ impl ClientConfig {
             context_name: None,
         })
     }
+
+    /// Resolve credentials for an already-selected API URL: if any saved
+    /// context matches `api_url` (preferring `default_context`), inherit its
+    /// `token_file` and Cloudflare Access service-token files unless overridden
+    /// by explicit environment variables.
+    pub fn resolve_for_url(
+        &self,
+        api_url: &str,
+        env_token: Option<&str>,
+        env_cf_id_file: Option<&Path>,
+        env_cf_secret_file: Option<&Path>,
+    ) -> Result<ResolvedEndpoint> {
+        let normalized = api_url.trim().trim_end_matches('/').to_owned();
+        let env_token = env_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let env_cf_access = read_optional_cf_access(env_cf_id_file, env_cf_secret_file)?;
+
+        let matched = self
+            .default_context
+            .as_deref()
+            .and_then(|name| {
+                self.contexts
+                    .get(name)
+                    .filter(|e| e.api_url.trim().trim_end_matches('/') == normalized)
+                    .map(|e| (name, e))
+            })
+            .or_else(|| {
+                self.contexts
+                    .iter()
+                    .find(|(_, e)| e.api_url.trim().trim_end_matches('/') == normalized)
+                    .map(|(name, e)| (name.as_str(), e))
+            });
+
+        if let Some((name, entry)) = matched {
+            let token = match env_token {
+                Some(t) => Some(t),
+                None => read_optional_token(entry.token_file.as_deref())?,
+            };
+            let cf_access = match env_cf_access {
+                Some(cf) => Some(cf),
+                None => read_optional_cf_access(
+                    entry.cf_access_client_id_file.as_deref(),
+                    entry.cf_access_client_secret_file.as_deref(),
+                )?,
+            };
+            return Ok(ResolvedEndpoint {
+                api_url: normalized,
+                bearer_token: token,
+                cf_access,
+                context_name: Some(name.to_owned()),
+            });
+        }
+
+        Ok(ResolvedEndpoint {
+            api_url: normalized,
+            bearer_token: env_token,
+            cf_access: env_cf_access,
+            context_name: None,
+        })
+    }
 }
 
 fn read_optional_token(path: Option<&Path>) -> Result<Option<String>> {
@@ -306,6 +368,26 @@ pub fn resolve_current_endpoint(
         env_cf_id.as_deref(),
         env_cf_secret.as_deref(),
     )
+}
+
+/// Build an authenticated [`KataClient`] for `api_url`, automatically
+/// inheriting saved bearer-token and Cloudflare Access files when `api_url`
+/// matches a configured context in `~/.config/kata/config.toml`.
+pub fn client_for_url(api_url: &str) -> Result<KataClient> {
+    let cfg = config_path()
+        .ok()
+        .and_then(|p| ClientConfig::load_from(&p).ok())
+        .unwrap_or_default();
+    let env_token = std::env::var(KATA_API_TOKEN_ENV).ok();
+    let env_cf_id = optional_env_path(KATA_CF_ACCESS_CLIENT_ID_FILE_ENV);
+    let env_cf_secret = optional_env_path(KATA_CF_ACCESS_CLIENT_SECRET_FILE_ENV);
+    cfg.resolve_for_url(
+        api_url,
+        env_token.as_deref(),
+        env_cf_id.as_deref(),
+        env_cf_secret.as_deref(),
+    )?
+    .to_client()
 }
 
 #[cfg(test)]
@@ -391,5 +473,21 @@ mod tests {
                 .resolve(None, Some("missing"), None, None, None, None)
                 .is_err()
         );
+
+        // resolve_for_url matches saved context by normalized URL and inherits bearer + CF Access.
+        let r_by_url = loaded
+            .resolve_for_url("http://100.114.225.41:8080/", None, None, None)
+            .unwrap();
+        assert_eq!(r_by_url.context_name.as_deref(), Some("prod"));
+        assert_eq!(r_by_url.bearer_token.as_deref(), Some("secret-token-123"));
+        assert!(r_by_url.cf_access.is_some());
+
+        // Unmatched URL does not leak another context's token or CF Access credentials.
+        let r_other = loaded
+            .resolve_for_url("http://127.0.0.1:8400", None, None, None)
+            .unwrap();
+        assert_eq!(r_other.context_name, None);
+        assert_eq!(r_other.bearer_token, None);
+        assert_eq!(r_other.cf_access, None);
     }
 }
